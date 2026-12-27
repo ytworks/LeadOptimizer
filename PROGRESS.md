@@ -14,7 +14,7 @@ evaluation budget. Write all, selected and FEP-executed CSVs per generation.
 The [implementation plan](docs/plans/2026-12-27-lead-optimization.md) is active.
 The run command now connects input checks, RDKit generation, template docking,
 fixed-pose mapping, native preflight, MD reservation, analysis and CSV export.
-The CPU suite passed 342 contracts. The pinned TYK2 seed generated
+The CPU suite passed over 430 contracts. The pinned TYK2 seed generated
 30,000 distinct proposals across the initial and resampling quotas in a
 CPU-only test. This does not measure full-scale GPU throughput.
 The combined Docker entrypoint docked 12 proposals and one control on CUDA.
@@ -29,13 +29,22 @@ contracts (one optional checkout missing) and reconstructed all three
 generation tables from read-only GPU evidence.
 The [FLOWR.ROOT worker](docs/flowr.md), [layout measurements](docs/gpu-benchmarks.md)
 and [release checks](docs/release.md) have CPU coverage. The TYK2 intermediate
-test recovered the same two edges from FastMapper after a restart. GPU
-inference, multi-generation validation, large docking and the full SPDX
-inventory still need verification.
+test recovered the same two edges from FastMapper after a restart. An
+independent two-generation run promoted one off-range parent and retained
+zero final hits. The latest standard image passed replay of both generations
+and an SPDX inventory check. Full model inference and large docking are in
+validation.
 No image has been published. The [CI workflow](.github/workflows/ci.yml)
 covers the development harness and CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Complete a two-generation search and verify its outputs
+
+[Both TYK2 edges](docs/engine-contracts.md) passed QC. The second candidate
+lost affinity against its actual generating parent. The offline replay
+checked both generations without repeating docking or MD. The build produced
+an SPDX inventory and checked 13 license and notice files.
 
 ### 2026-12-27 — Check the intermediate route and retain the original decision
 
