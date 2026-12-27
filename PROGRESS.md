@@ -9,12 +9,22 @@ improvement plus all final constraints for the cross-generation shortlist.
 Screen generated proposals before docking and dock only survivors. Stop
 generation at the global evaluation budget. Write all, selected and
 FEP-executed CSVs per generation, retaining every screened proposal and reason.
+When enabled, use BioIsosterHopping products as both candidates and generation
+seeds. Keep the generation's original parent for docking and RBFE.
 
 ## Current Status
 
-[BioHop integration](docs/plans/2026-12-27-biohop.md) is in progress. Use
-multiple generation seeds within each original parent's budget and retain
-that parent for docking and RBFE. The small GPU test is pending.
+[BioHop integration](docs/plans/2026-12-27-biohop.md) supports fixed cores,
+direct products and descendants under shared limits. Each stereo mode passed
+758 CPU tests with six skips. On eight GPUs, 0d1b661 docked 24 TYK2 proposals
+and one control. Four preflight element mismatches left the run partial.
+One alternative passed both legs and QC but failed the improvement gate.
+Resume preserved all candidate tables and the single MD charge. The rebuilt
+0c7b4c5 image passed fixed-core previews and read-only Docker replay.
+Its hybrid build ran FLOWR.ROOT on CUDA for the template and two replacements,
+docked 16 proposals plus a control and stopped before MD at the wall budget.
+The inventory check verified 14 license and notice files. BioHop has no
+full-scale or multi-generation production run yet.
 
 [Follow-up fixes](docs/plans/2026-12-27-review-recovery.md) recover pending
 CPU analysis after GPU exhaustion, reconsider paths when their actual edge
@@ -70,6 +80,12 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Complete BioHop generation and GPU verification
+
+The [integration](docs/plans/2026-12-27-biohop.md) keeps the comparison
+parent and generation limits stable across seeds. Replay verified the
+rejected preflights, single admitted edge, lineage and generation tables.
 
 ### 2026-12-27 — Start BioHop integration
 

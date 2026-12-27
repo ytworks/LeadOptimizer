@@ -74,6 +74,12 @@ cp examples/leadopt.biohop.smoke.yaml input/constraints.yaml
 事前フィルターを通過した分子だけをドッキングします。ドッキングの参照ポーズと
 昇格判定の RBFE 比較親は、すべての枝で世代開始時の親です。
 
+準備で原子対応が合わない場合は次順位の候補を試します。未解決の候補は
+`all.csv` の `fep_reason=preparation_rejected` で確認できます。別の候補で
+本計算と解析を完了しても、この未解決分があると実行全体は `partial` になります。
+本計算の件数と品質検査の合格数は `summary.json` の `generations` に記録します。
+[TYK2 の検証結果](docs/plans/2026-12-27-biohop.md#検証結果) も参照してください。
+
 ## シードの骨格を全世代で固定する
 
 YAML の既存の `generation` に固定部分を指定します。次の例は TYK2 の
