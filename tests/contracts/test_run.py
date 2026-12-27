@@ -525,3 +525,47 @@ def test_no_native_preflight_when_even_the_shutdown_margin_exceeds_budget(
     result = _invoke(example.argv, capsys)
     assert result["stop_reason"] == "max_gpu_hours"
     assert result["budget_used"]["rbfe_edges"] == 0
+
+
+def test_no_charge_if_gpu_budget_expires_before_docking_admission(example, monkeypatch, capsys):
+    example.config.write_text(
+        example.config.read_text().replace("budget:", "budget:\n  max_gpu_hours: 1")
+    )
+
+    def check(self, gpus=0):
+        if gpus:
+            raise runtime.BudgetStop("max_gpu_hours")
+
+    monkeypatch.setattr(runtime.Runtime, "check", check)
+    result = _invoke(example.argv, capsys)
+    assert result["stop_reason"] == "max_gpu_hours"
+    assert result["budget_used"]["docking_evaluations"] == 0
+    assert example.calls == {}
+    assert search.DockingBudget(example.out / "state.sqlite", 5).counts().reserved == 0
+    assert {r["docking_reason"] for r in _rows(example.out / "compounds.csv")} == {
+        "docking_incomplete"
+    }
+
+
+def test_rejected_draws_observe_wall_deadline_before_the_batch_fills(example, monkeypatch, capsys):
+    example.config.write_text(
+        example.config.read_text().replace("budget:", "budget:\n  max_wall_hours: 1")
+    )
+    draws = []
+
+    def generate(*args, progress, **kwargs):
+        for i in range(1, 513):
+            draws.append(i)
+            progress(i)
+        yield from ()
+
+    def check(self, gpus=0):
+        if draws:
+            raise runtime.BudgetStop("max_wall_hours")
+
+    monkeypatch.setattr(runtime.Runtime, "check", check)
+    monkeypatch.setattr(search, "generate", generate)
+    result = _invoke(example.argv, capsys)
+    assert result["stop_reason"] == "max_wall_hours"
+    assert 0 < len(draws) < 512
+    assert result["budget_used"]["docking_evaluations"] == 0

@@ -44,7 +44,7 @@ def test_reconsider_two_edge_route_only_when_other_parent_releases_its_share(
     controller._compute = lambda job, *args: launched.append(job.endpoints) or True
     controller._evaluate(1, parents, records, queues, "first", 2, 2)
     assert launched == ([("Y",)] if alternate_cost else [("X",)])
-    assert len(set(t[2] for t in attempts)) == len(attempts)
+    assert len({t[2] for t in attempts}) == len(attempts)
     assert [(p, k) for p, k, _ in attempts[:2]] == [("A", 1), ("B", 2)]
     if not alternate_cost:
         assert attempts[-1][:2] == ("A", 2)
@@ -64,7 +64,7 @@ def test_later_shortlisted_candidate_can_use_a_validated_anchor(tmp_path, monkey
     controller.observations = [object()]
     controller._fit = lambda: SimpleNamespace(nodes=("seed", "A"))
     controller.poses = {"seed": "existing pose"}
-    for name, record in records.items():
+    for name in records:
         records[name] = GenerationRecord(Candidate(name, name, "A", 2, "A", name), name, "b", -8.0)
     monkeypatch.setattr(search, "extension", lambda p, m, *a: "seed" if m == "Y" else None)
     launches = []

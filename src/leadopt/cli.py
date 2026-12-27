@@ -268,6 +268,8 @@ def _run(args, summary):
                 summary["status"] = "partial"
                 code = 3
         summary["warnings"] = list(dict.fromkeys(summary["warnings"]))
+        if search is not None and summary["status"] == "completed":
+            search.budget.release_pending()
         runtime.emit("finished", status=summary["status"], reason=summary["stop_reason"])
         outputs = [out / k for k in summary["artifacts"].values() if (out / k).is_file()]
         outputs.extend((out / "generations").glob("*/*.csv"))

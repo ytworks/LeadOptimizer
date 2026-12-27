@@ -144,6 +144,11 @@ class Search:
             raise DockingError(name, failure["reason"])
         for retry in range(self.config.budget.max_transient_retries + 1):
             batch = name if not retry else f"{name}-retry{retry}"
+            limits = self.config.budget
+            if limits.max_wall_hours is not None or limits.max_gpu_hours is not None:
+                # Cached results above need no GPU. Check admission before
+                # converting the reserved batch into charged evaluations.
+                self.runtime.check(1)
             if retry and not self.budget.reserve_extra(
                 batch, kind="retry", input_ids=[control, *mols]
             ):
@@ -214,6 +219,10 @@ class Search:
         return None
 
     def _attempted(self, pid, used):
+        if self.config.budget.max_wall_hours is not None and (
+            used // 64 > (self.attempts[pid] - self.offsets[pid]) // 64
+        ):
+            self.runtime.check()
         self.attempts[pid] = max(self.attempts[pid], self.offsets[pid] + used)
 
     def _generate(self, generation, parents, resample, records):

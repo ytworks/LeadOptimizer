@@ -149,6 +149,14 @@ class DockingBudget:
             ).fetchone()
             return tuple(json.loads(row[0])[: row[1]]) if row else ()
 
+    def release_pending(self) -> None:
+        """Release unused slots only when the run is terminal."""
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE docking_batches SET admitted = 0, state = 'released' "
+                "WHERE state = 'reserved'"
+            )
+
     def release(self, batch_id: str) -> int:
         """Cancel only unstarted work. Replays cannot resurrect this reservation."""
         with self._transaction() as db:
