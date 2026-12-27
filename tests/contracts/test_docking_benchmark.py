@@ -56,14 +56,18 @@ def test_device_sampling_excludes_other_gpus(monkeypatch, bench):
     assert usage == {"peak_device_memory_MiB": 120, "idle_samples": 1, "samples": 1}
 
 
-def test_same_proposals_with_control_costs_and_no_mapping(tmp_path, monkeypatch, bench, capsys):
+def _pilot(tmp_path, monkeypatch, bench, *, bromines=0):
     protein, ligand, config = (tmp_path / p for p in ("target.pdb", "seed.sdf", "config.yaml"))
     protein.write_text(
         "ATOM      1  CA  ALA A   1      -4.000  26.000 -22.000  1.00  0.00           C  \nEND\n"
     )
     data = Path(__file__).parents[1] / "fixtures/tyk2/ligands.sdf"
+    seed = Chem.SDMolSupplier(str(data), removeHs=False)[0]
+    chlorines = [atom for atom in seed.GetAtoms() if atom.GetAtomicNum() == 17]
+    for atom in chlorines[:bromines]:
+        atom.SetAtomicNum(35)
     with Chem.SDWriter(str(ligand)) as writer:
-        writer.write(Chem.SDMolSupplier(str(data), removeHs=False)[0])
+        writer.write(seed)
     config.write_text("schema_version: 1\n")
     out = tmp_path / "pilot"
     args = [
@@ -106,6 +110,11 @@ def test_same_proposals_with_control_costs_and_no_mapping(tmp_path, monkeypatch,
     monkeypatch.setattr(search.docking, "dock_batch", mock_dock)
     monkeypatch.setattr(search.native, "plan", pytest.fail)
     monkeypatch.setattr(search.native, "execute", pytest.fail)
+    return args, out
+
+
+def test_same_proposals_with_control_costs_and_no_mapping(tmp_path, monkeypatch, bench, capsys):
+    args, out = _pilot(tmp_path, monkeypatch, bench)
     assert bench.main(args) == 0
     result = json.loads(capsys.readouterr().out)
     assert result == json.loads((out / "comparison.json").read_text())
@@ -134,10 +143,57 @@ def test_same_proposals_with_control_costs_and_no_mapping(tmp_path, monkeypatch,
         bench.main(args)
 
 
+def test_screened_proposals_are_not_docking_failures(tmp_path, monkeypatch, bench):
+    # Only the edit removing Br can enter docking. Its parent control still runs.
+    args, out = _pilot(tmp_path, monkeypatch, bench, bromines=1)
+    assert bench.main(args) == 0
+    result = json.loads((out / "comparison.json").read_text())
+    assert result["comparisons"]["1_vs_2"]["accepted_both"] == 1
+    for stats in result["runs"].values():
+        assert stats["generated"] == 6
+        assert stats["predock_filtered"] == 5
+        assert stats["filter_reasons"] == {"unstable_structure": 5}
+        assert stats["docking_eligible"] == stats["raw_scores"] == stats["accepted"] == 1
+        assert stats["total_evaluations"] == 2
+        assert stats["rejected_fraction"] == 0
+        assert stats["failures"] == {}
+
+
+def test_fully_screened_run_reports_no_gpu_comparison(tmp_path, monkeypatch, bench):
+    args, out = _pilot(tmp_path, monkeypatch, bench, bromines=2)
+    monkeypatch.setattr(search.docking, "dock_batch", pytest.fail)
+    assert bench.main(args) == 3
+    result = json.loads((out / "comparison.json").read_text())
+    assert result["comparisons"]["1_vs_2"]["max_abs_score_difference"] is None
+    for stats in result["runs"].values():
+        assert stats["generated"] == stats["predock_filtered"] == 6
+        assert stats["docking_eligible"] == stats["total_evaluations"] == 0
+        assert stats["rejected_fraction"] is None
+        assert stats["failures"] == stats["actual_gpus_per_launch"] == {}
+        assert "All generated candidates were filtered before docking" in stats["warnings"]
+    offline = tmp_path / "offline"
+    offline.mkdir()
+    check = Path(__file__).parents[1] / "integration/test_docking_replay.py"
+    runpy.run_path(str(check))["replay"](out / "gpu-2", offline)
+
+
 def test_never_compare_different_inputs(tmp_path, bench):
     for n in [1, 2]:
         dest = tmp_path / f"gpu-{n}/generations/0001"
         dest.mkdir(parents=True)
-        (dest / "all.csv").write_text(f"proposal_id,smiles,docking_score\nC{n},C,-1\n")
+        (dest / "all.csv").write_text(
+            f"proposal_id,smiles,docking_score,docking_reason\nC{n},C,-1,\n"
+        )
+    with pytest.raises(ValueError, match="identical proposals"):
+        bench._compare(tmp_path, 1, 2)
+
+
+def test_never_compare_different_screening_decisions(tmp_path, bench):
+    for n, reason in [(1, "predock_filtered"), (2, "no_pose")]:
+        dest = tmp_path / f"gpu-{n}/generations/0001"
+        dest.mkdir(parents=True)
+        (dest / "all.csv").write_text(
+            f"proposal_id,smiles,docking_score,docking_reason\nC1,C,,{reason}\n"
+        )
     with pytest.raises(ValueError, match="identical proposals"):
         bench._compare(tmp_path, 1, 2)

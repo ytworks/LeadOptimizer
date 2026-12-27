@@ -35,6 +35,10 @@ docker run --rm --init --network none --gpus all --shm-size=16g \
   バッチの対照を 1 回だけ計上し、受容体 DMS は実行単位でハッシュを確認する。
 - `comparison.json` には目標数と生成数、実際の GPU 枚数、対照等を含む消費数、
   生スコア取得数、検査通過数、棄却理由、準備込み時間、GPU 割当時間を記録する。
+  `generated` は事前除外も含む。`predock_filtered` は除外数、`filter_reasons`
+  は条件別件数で、複数理由があると合計は除外数を上回る。`failures` と
+  `rejected_fraction` の対象は通過した `docking_eligible` 件だけとする。
+  全件除外時は比率を null とし、GPU 配分を比較できないためこの試験は終了コード 3 を返す。
   準備済み受容体、シード、順序付き候補が変わった場合は比較を拒否する。
   枚数による採否の変化と、両方で採用されたポーズのスコア差を分ける。
 - `gpu-N/generations/0001/all.csv` に全候補の物性・スコア・棄却理由を残す。

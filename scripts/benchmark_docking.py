@@ -6,6 +6,8 @@ Mount this file read-only in the GPU image. For example, run with
 --out /results/docking-test --gpu-counts 1 2 4 --proposals 512 --batch-size 512.
 Omit --proposals for a development check of up to 128 candidates per layout.
 Each GPU count has its own budget. This harness never starts mapping or MD.
+Generated counts include screened proposals. Rejection rates and score comparisons
+cover only proposals eligible for docking. A layout with no raw scores returns 3.
 """
 
 from __future__ import annotations
@@ -103,6 +105,7 @@ def _run(args, config):
     summary = {"run_id": uuid4().hex, "warnings": [], "artifacts": {}}
     with Runtime(out, config) as runtime:
         seed, core, box, _ = _prepare_inputs(args, config, out, summary)
+        runtime.emit("inputs_checked", run_id=summary["run_id"])
         env = runtime.diagnose()
         write_json(out / "environment.json", env)
         records = {}
@@ -132,21 +135,24 @@ def _run(args, config):
         for event in events:
             if event.get("status") in {"completed", "failed"}:
                 durations[event["stage"]] += event.get("elapsed_seconds", 0)
-        successful = sum(row.docking_score is not None for row in records.values())
-        failures = Counter(
-            row.docking_reason for row in records.values() if row.docking_score is None
-        )
         ordered = list(records.values())
+        eligible = [row for row in ordered if row.docking_reason != "predock_filtered"]
+        filter_reasons = Counter(reason for row in ordered for reason in row.filter_reasons)
+        successful = sum(row.docking_score is not None for row in eligible)
+        failures = Counter(row.docking_reason for row in eligible if row.docking_score is None)
         expected = min(
             config.generation.proposals_per_generation, config.generation.proposals_per_parent
         )
         summary.update(
             requested=expected,
             generated=len(records),
+            predock_filtered=len(ordered) - len(eligible),
+            filter_reasons=dict(filter_reasons),
+            docking_eligible=len(eligible),
             accepted=successful,
-            raw_scores=sum(bool(row.raw_docking) for row in ordered),
+            raw_scores=sum(bool(row.raw_docking) for row in eligible),
             failures=dict(failures),
-            rejected_fraction=(1 - successful / len(records)) if records else None,
+            rejected_fraction=failures.total() / len(eligible) if eligible else None,
             total_evaluations=search.budget.counts().started,
             rbfe_edges=0,
             wall_seconds_including_preparation=seconds,
@@ -166,7 +172,9 @@ def _run(args, config):
         )
         if len(records) < expected:
             summary["warnings"].append("Generated fewer candidates than requested")
-        if not any(len(e["logical_gpus"]) == n for e in launches):
+        if records and not eligible:
+            summary["warnings"].append("All generated candidates were filtered before docking")
+        elif not any(len(e["logical_gpus"]) == n for e in launches):
             summary["warnings"].append("Requested GPU count not reached by any batch")
         write_json(out / "summary.json", summary)
     return summary
@@ -180,11 +188,12 @@ def _compare(directory, first, count):
                 if r["docking_score"]
                 else None
                 for r in csv.DictReader(f)
+                if r["docking_reason"] != "predock_filtered"
             }
 
     a, b = scores(first), scores(count)
     if a.keys() != b.keys():
-        raise ValueError("GPU comparison requires identical proposals")
+        raise ValueError("GPU comparison requires identical proposals after screening")
     deltas = [abs(a[k] - b[k]) for k in a if a[k] is not None and b[k] is not None]
     return {
         "accepted_both": len(deltas),
