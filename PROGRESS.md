@@ -14,6 +14,10 @@ seeds. Keep the generation's original parent for docking and RBFE.
 
 ## Current Status
 
+[Preflight recovery](docs/plans/2026-12-27-preflight-helpers.md) is in
+progress. Reproduce both lost shortlist positions and missing bridge poses
+after a preparation failure outside the mapping error list.
+
 [Rescue follow-up](docs/plans/2026-12-27-rescue-followup.md) is complete.
 Replanning drops stale deferrals and provisional reasons. Uncharged rejected
 preflights no longer block CPU analysis. Screening counts molecules and
@@ -77,8 +81,6 @@ new MD. Native preflight validated a separate two-edge intermediate route.
 All four FLOWR.ROOT modes ran on CUDA. Hybrid mode docked 24 proposals and
 stopped at the configured time budget before MD.
 
-Before PR review, the CPU suite passed 599 tests. It covers cycle quarantine, an independent
-verification edge, sparse generator recovery and parallel CSV equivalence.
 The 1/2/4 GPU docking pilot compared 512 proposals per layout. The user
 requested small development tests. We stopped the optional 30,000-candidate
 trial after two complete batches, retaining the production YAML limits.
@@ -92,6 +94,12 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Preserve shortlisted bridges after preparation failures
+
+[Recovery plan](docs/plans/2026-12-27-preflight-helpers.md) covers two
+cases from the review of 6fbf724 and the separate roles of endpoints
+and bridge candidates during a retry.
 
 ### 2026-12-27 — Verify rescue retries and analysis recovery
 
@@ -119,36 +127,3 @@ Kartograf before MD, tries paid prefixes and accepted poses before docking
 virtual intermediates, and records bridge-only participation separately.
 Review fixes cover core thresholds, BioHop selection, stereochemistry,
 provenance, and build integrity. The previous CSV format still replays.
-
-### 2026-12-27 — Investigate four rejected transformations
-
-The [plan](docs/plans/2026-12-27-mapping-rescue.md) covers strict mapping
-checks, intermediate routes, generation quotas and the ten review findings.
-
-### 2026-12-27 — Complete BioHop generation and GPU verification
-
-The [integration](docs/plans/2026-12-27-biohop.md) keeps the comparison
-parent and generation limits stable across seeds. Replay verified the
-rejected preflights, single admitted edge, lineage and generation tables.
-
-### 2026-12-27 — Start BioHop integration
-
-The [plan](docs/plans/2026-12-27-biohop.md) adds direct replacements and their
-descendants to each generation while keeping the configured search limits.
-
-### 2026-12-27 — Complete the three follow-up fixes
-
-The [recovery tests](docs/plans/2026-12-27-review-recovery.md) cover exhausted
-GPU and wall budgets, shared paths and the hashes of verified files. CPU-only
-recovery rejects changed inputs before charging extra time.
-
-### 2026-12-27 — Start the second PR review fixes
-
-The [plan](docs/plans/2026-12-27-review-recovery.md) covers the three
-remaining cases in the review of 77a93a0.
-
-### 2026-12-27 — Verify the reviewed GPU image end to end
-
-The [eight-GPU test](docs/plans/2026-12-27-reviewed-gpu-smoke.md) used one
-production edge and verified both legs, all three CSVs and resume. Fixed
-non-root cache access and historical replay. Kept pytest out of production.

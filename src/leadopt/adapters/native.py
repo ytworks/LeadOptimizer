@@ -256,6 +256,7 @@ def _select(
     intermediate_pose,
     namespace,
     blocked=(),
+    helper_only: frozenset[str] = frozenset(),
 ):
     poses = {parent_id: parent}
     views = {parent_id: _fixed_pose(parent_id, parent)}
@@ -309,7 +310,9 @@ def _select(
         existing[atoms.identity(view)] = name
     used = set()
     for target in candidates:
-        if target in rejected:
+        # Keep bridge poses in 'existing' for repair, even when a paid prefix
+        # would otherwise let the bridge become a zero-cost endpoint.
+        if target in rejected or target in helper_only:
             continue
         remaining = cfg.budget - len(used)
         if len(paths) >= limit:
@@ -400,10 +403,14 @@ def plan(
     audit: Callable | None = None,
     excluded=(),
     prefer_history=False,
+    helper_only: frozenset[str] = frozenset(),
 ) -> NativePlan | None:
     """Plan one parent in priority order. max_closures is the remaining repair
-    allowance before this job's intermediate overhead. Resume reopens the original plan.
+    allowance before this job's intermediate overhead. Candidates in helper_only
+    can connect targets but cannot become endpoints. Resume reopens the original plan.
     """
+    if not helper_only.issubset(candidates):
+        raise ValueError("Missing pose for a bridge-only candidate")
     if parent_id in candidates or max_edges < 0 or (max_closures is not None and max_closures < 0):
         raise ValueError("Invalid native planning inputs")
     work = work.resolve()
@@ -415,6 +422,8 @@ def plan(
     settings = config.model_dump(mode="json")
     blocked = {frozenset(e) for e in excluded}
     identity = [receptor_hash, signature, settings]
+    if helper_only:
+        identity.append({"helper_only": sorted(helper_only)})
     if audit is not None:
         identity.extend(
             [
@@ -483,6 +492,7 @@ def plan(
                     dock,
                     namespace,
                     blocked,
+                    helper_only=helper_only,
                 )
             closures = _closures(paths, active, pocket, cfg, allowance, blocked)
             with TemporaryDirectory(dir=work) as tmp:

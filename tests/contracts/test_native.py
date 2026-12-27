@@ -222,6 +222,44 @@ def test_existing_endpoint_supplies_one_shared_route_before_helper_docking(input
     assert len(job.calculations) == 2
 
 
+@pytest.fixture
+def surviving_route(inputs):
+    inputs["candidates"]["I"] = posed("Fc1ccc(Cl)cc1")
+    return dict(
+        inputs,
+        config=Config(mapping={"intermediates": "off"}),
+        excluded={("P", "C")},
+        helper_only=frozenset({"I"}),
+        max_edges=2,
+        max_endpoints=2,
+    )
+
+
+def test_recovery_reuses_shortlisted_bridge_without_promoting_paid_prefix(surviving_route):
+    job = native.plan(**surviving_route)
+    assert job.paths == {"C": ("P", "I", "C")}
+    assert job.endpoints == ("C",)
+    assert job.rejected == {"I": "intermediate_only"}
+    assert len(job.calculations) == 2
+
+
+def test_unaffordable_recovery_never_substitutes_bridge_as_endpoint(surviving_route):
+    assert native.plan(**dict(surviving_route, max_edges=1, max_endpoints=1)) is None
+
+
+def test_recovery_requires_a_pose_for_each_shortlisted_bridge(surviving_route):
+    del surviving_route["candidates"]["I"]
+    with pytest.raises(ValueError, match="Missing pose"):
+        native.plan(**surviving_route)
+
+
+def test_recovery_resume_checks_bridge_role_even_when_poses_match(surviving_route):
+    job = native.plan(**surviving_route)
+    assert native.plan(**surviving_route).calculations == job.calculations
+    with pytest.raises(ValueError, match="inputs changed"):
+        native.plan(**dict(surviving_route, helper_only=frozenset()))
+
+
 def test_disconnected_endpoints_need_budget_for_the_whole_bridge(inputs):
     target = inputs["candidates"]["C"].GetConformer()
     target.SetPositions(target.GetPositions() + [1.8, 0, 0])

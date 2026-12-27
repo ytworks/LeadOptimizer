@@ -1,3 +1,36 @@
+### 2026-12-27 — Investigate four rejected transformations
+
+The [plan](docs/plans/2026-12-27-mapping-rescue.md) covers strict mapping
+checks, intermediate routes, generation quotas and the ten review findings.
+
+### 2026-12-27 — Complete BioHop generation and GPU verification
+
+The [integration](docs/plans/2026-12-27-biohop.md) keeps the comparison
+parent and generation limits stable across seeds. Replay verified the
+rejected preflights, single admitted edge, lineage and generation tables.
+
+### 2026-12-27 — Start BioHop integration
+
+The [plan](docs/plans/2026-12-27-biohop.md) adds direct replacements and their
+descendants to each generation while keeping the configured search limits.
+
+### 2026-12-27 — Complete the three follow-up fixes
+
+The [recovery tests](docs/plans/2026-12-27-review-recovery.md) cover exhausted
+GPU and wall budgets, shared paths and the hashes of verified files. CPU-only
+recovery rejects changed inputs before charging extra time.
+
+### 2026-12-27 — Start the second PR review fixes
+
+The [plan](docs/plans/2026-12-27-review-recovery.md) covers the three
+remaining cases in the review of 77a93a0.
+
+### 2026-12-27 — Verify the reviewed GPU image end to end
+
+The [eight-GPU test](docs/plans/2026-12-27-reviewed-gpu-smoke.md) used one
+production edge and verified both legs, all three CSVs and resume. Fixed
+non-root cache access and historical replay. Kept pytest out of production.
+
 ### 2026-12-27 — Start the post-review GPU test
 
 Rebuild the [reviewed image](docs/plans/2026-12-27-reviewed-gpu-smoke.md)
