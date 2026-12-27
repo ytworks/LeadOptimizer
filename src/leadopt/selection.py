@@ -35,6 +35,7 @@ class Candidate:
 @dataclass(frozen=True)
 class Decision:
     candidate: Candidate
+    values: dict[str, int | float]
     properties: PropertyEvaluation
     pains: tuple[str, ...]
     parent: Contrast
@@ -114,6 +115,7 @@ def assess(candidate: Candidate, fit: NetworkFit, config: Config) -> Decision:
         final.append(f"seed:{vs_seed.status}" if vs_seed.ddg is None else "no_seed_gain")
     return Decision(
         candidate,
+        values,
         properties,
         pains,
         vs_parent,

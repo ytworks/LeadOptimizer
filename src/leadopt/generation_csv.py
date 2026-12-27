@@ -1,0 +1,193 @@
+"""One generation of proposal-level CSVs, with the same columns in every view."""
+
+import csv
+import json
+from collections.abc import Iterable
+from contextlib import ExitStack
+from dataclasses import dataclass
+from math import isfinite
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import get_args
+
+from rdkit import Chem
+
+from leadopt.config import Config, PropertyName
+from leadopt.network import NetworkFit
+from leadopt.selection import Candidate, assess
+
+_PROPERTIES = get_args(PropertyName)
+_COLUMNS = (
+    "generation",
+    "batch_id",
+    "proposal_id",
+    "structure_id",
+    "pose_id",
+    "parent_pose_id",
+    "lineage",
+    "smiles",
+    *_PROPERTIES,
+    "docking_score",
+    "docking_reason",
+    "fep_executed",
+    "fep_reused",
+    "fep_attempt_ids",
+    "fep_reason",
+    "ddg_vs_parent",
+    "se_vs_parent",
+    "parent_qc",
+    "ddg_vs_seed",
+    "se_vs_seed",
+    "seed_qc",
+    "is_template",
+    "is_final",
+    "selected",
+    "promotion_failures",
+    "final_failures",
+    "pains",
+    "final_penalty",
+    "target_penalty",
+    *(f"{name}_{mode}_penalty" for mode in ("final", "target") for name in _PROPERTIES),
+)
+
+
+@dataclass(frozen=True)
+class GenerationRecord:
+    """One origin of a generated structure. Never join by SMILES or path alone.
+
+    is_template records the historical selection, even if a later network
+    overturns the evidence. fep_attempt_ids refers to started MD only.
+    """
+
+    candidate: Candidate
+    proposal_id: str
+    batch_id: str
+    docking_score: float | None
+    docking_reason: str = ""
+    fep_attempt_ids: tuple[str, ...] = ()
+    fep_reused: bool = False
+    fep_reason: str = ""
+    is_template: bool = False
+
+
+def _array(items: tuple[str, ...]) -> str:
+    return json.dumps(items, ensure_ascii=False, separators=(",", ":")) if items else ""
+
+
+def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_ids: set[str]):
+    c = record.candidate
+    executed = bool(record.fep_attempt_ids)
+    has_fep = executed or record.fep_reused
+    if not record.proposal_id or not record.batch_id or not c.structure_id:
+        raise ValueError("Missing generated proposal identity")
+    if record.docking_score is None:
+        if not record.docking_reason or has_fep or c.pose_id:
+            raise ValueError("A failed docking needs a reason and cannot supply an FEP pose")
+    elif not isfinite(record.docking_score) or not c.pose_id:
+        raise ValueError("Expected a finite docking score and its pose ID")
+    if any(not key for key in record.fep_attempt_ids):
+        raise ValueError("Empty FEP attempt ID")
+
+    decision = assess(c, fit, config)
+    final = c.pose_id in final_pose_ids
+    if (final or record.is_template) and not has_fep:
+        raise ValueError("Cannot select a proposal without FEP evidence")
+    if final and decision.final_failures:
+        raise ValueError("Final flag conflicts with the latest network or constraints")
+    if not has_fep and decision.seed.ddg is not None:
+        raise ValueError("Missing FEP provenance for a connected pose")
+    mol = Chem.RemoveHs(c.mol)
+    for atom in mol.GetAtoms():
+        atom.SetAtomMapNum(0)
+    props = decision.properties
+    reason = record.fep_reason
+    if not has_fep:
+        reason = reason or "not_run"
+    elif decision.seed.ddg is None:
+        reason = reason or decision.seed.status
+    return {
+        "generation": c.generation,
+        "batch_id": record.batch_id,
+        "proposal_id": record.proposal_id,
+        "structure_id": c.structure_id,
+        "pose_id": c.pose_id,
+        "parent_pose_id": c.parent_pose_id,
+        "lineage": c.lineage,
+        "smiles": Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True),
+        **decision.values,
+        "docking_score": record.docking_score,
+        "docking_reason": record.docking_reason,
+        "fep_executed": int(executed),
+        "fep_reused": int(record.fep_reused),
+        "fep_attempt_ids": _array(record.fep_attempt_ids),
+        "fep_reason": reason,
+        "ddg_vs_parent": decision.parent.ddg,
+        "se_vs_parent": decision.parent.se,
+        "parent_qc": decision.parent.status if has_fep else "",
+        "ddg_vs_seed": decision.seed.ddg,
+        "se_vs_seed": decision.seed.se,
+        "seed_qc": decision.seed.status if has_fep else "",
+        "is_template": int(record.is_template),
+        "is_final": int(final),
+        "selected": int(record.is_template or final),
+        "promotion_failures": _array(decision.promotion_failures),
+        "final_failures": _array(decision.final_failures),
+        "pains": _array(decision.pains),
+        "final_penalty": props.final.total,
+        "target_penalty": props.target.total,
+        **{f"{name}_final_penalty": score for name, score in props.final.penalties.items()},
+        **{f"{name}_target_penalty": score for name, score in props.target.penalties.items()},
+    }
+
+
+def write_generation_csv(
+    out: Path,
+    generation: int,
+    records: Iterable[GenerationRecord],
+    *,
+    fit: NetworkFit,
+    config: Config,
+    final_pose_ids: set[str],
+) -> dict[str, Path]:
+    """Write all rows once, routing identical rows to both applicable subsets.
+
+    Rebuild on resume. Prepare all three files before replacing any previous view.
+    CSV units are Å-based RDKit descriptors and kcal/mol for RBFE values.
+    """
+    if generation < 1 or "" in final_pose_ids:
+        raise ValueError("Expected positive generation and nonempty final pose IDs")
+    directory = out / "generations" / f"{generation:04d}"
+    directory.mkdir(parents=True, exist_ok=True)
+    files = {key: directory / f"{key}.csv" for key in ("all", "selected", "fep")}
+
+    def identity(r):
+        return r.candidate.parent_pose_id, r.batch_id, r.proposal_id
+
+    seen, posed = set(), set()
+    with TemporaryDirectory(dir=directory) as tmp:
+        with ExitStack() as stack:
+            writers = {}
+            for key, path in files.items():
+                handle = stack.enter_context(
+                    (Path(tmp) / path.name).open("w", encoding="utf-8", newline="")
+                )
+                writers[key] = csv.DictWriter(handle, fieldnames=_COLUMNS, lineterminator="\n")
+                writers[key].writeheader()
+            for record in sorted(records, key=identity):
+                c = record.candidate
+                if c.generation != generation or c.role != "candidate":
+                    raise ValueError("Only generated candidates from this generation are allowed")
+                if identity(record) in seen or (c.pose_id and c.pose_id in posed):
+                    raise ValueError("Duplicate proposal or ambiguous pose ID")
+                seen.add(identity(record))
+                if c.pose_id:
+                    posed.add(c.pose_id)
+                row = _row(record, fit, config, final_pose_ids)
+                writers["all"].writerow(row)
+                if row["selected"]:
+                    writers["selected"].writerow(row)
+                if row["fep_executed"]:
+                    writers["fep"].writerow(row)
+        for path in files.values():
+            (Path(tmp) / path.name).replace(path)
+    return files
