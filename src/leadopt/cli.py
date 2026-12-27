@@ -19,6 +19,7 @@ from rdkit import rdBase
 from leadopt.chemistry.generate import RULESET_VERSION, canonical, generate
 from leadopt.chemistry.poses import fixed_core, read_seed, seed_box
 from leadopt.chemistry.properties import calculate_properties
+from leadopt.chemistry.screening import screen
 from leadopt.config import Config, load_config
 from leadopt.runtime import BudgetStop, DiagnosticError, Runtime
 from leadopt.state import digest, key, write_json
@@ -45,7 +46,16 @@ def _preview(out, cfg, seed, core):
     path = out / "preview.csv"
     generated = 0
     with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["smiles", "site", *calculate_properties(seed)])
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "smiles",
+                "site",
+                "predock_filtered",
+                "filter_reasons",
+                *calculate_properties(seed),
+            ],
+        )
         writer.writeheader()
         for proposal in generate(
             seed,
@@ -56,10 +66,13 @@ def _preview(out, cfg, seed, core):
             limit=min(128, cfg.docking.max_candidates_per_parent),
             max_attempts=min(cfg.generation.max_attempts_per_parent, 4096),
         ):
+            reasons = screen(proposal.mol, cfg.predock_filter)
             writer.writerow(
                 {
                     "smiles": proposal.smiles,
                     "site": proposal.site,
+                    "predock_filtered": int(bool(reasons)),
+                    "filter_reasons": json.dumps(reasons, separators=(",", ":")) if reasons else "",
                     **calculate_properties(proposal.mol),
                 }
             )

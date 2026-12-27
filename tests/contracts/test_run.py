@@ -40,7 +40,7 @@ def example(tmp_path, monkeypatch):
     )
     seed, final, off_range = records[0], records[1], records[2]
     other = Chem.Mol(seed)
-    next(a for a in other.GetAtoms() if a.GetSymbol() == "Cl").SetAtomicNum(35)
+    next(a for a in other.GetAtoms() if a.GetSymbol() == "Cl").SetAtomicNum(9)
     protein, sdf, yaml = (tmp_path / path for path in ("protein.pdb", "seed.sdf", "limits.yaml"))
     protein.write_text(
         "ATOM      1  CA  ALA A   1      -4.000  26.000 -22.000  1.00  0.00           C  \nEND\n"
@@ -453,6 +453,8 @@ def test_generation_counts_separate_generated_proposals_from_executed_edges(exam
         "generation": 1,
         "completed": True,
         "generated": 2,
+        "predock_filtered": 0,
+        "filter_reasons": {},
         "docking_accepted": 1,
         "fep_endpoints": 1,
         "new_edges": 1,
@@ -569,3 +571,103 @@ def test_rejected_draws_observe_wall_deadline_before_the_batch_fills(example, mo
     assert result["stop_reason"] == "max_wall_hours"
     assert 0 < len(draws) < 512
     assert result["budget_used"]["docking_evaluations"] == 0
+
+
+def test_screened_first_slot_survives_interruption_without_docking_or_fep(
+    example, monkeypatch, capsys
+):
+    example.config.write_text(
+        example.config.read_text().replace("max_generations: 2", "max_generations: 1")
+    )
+    excluded = Chem.Mol(example.final)
+    next(a for a in excluded.GetAtoms() if a.GetSymbol() == "Cl").SetAtomicNum(35)
+
+    def generate(*args, **kwargs):
+        for i, mol in enumerate((excluded, example.final), 1):
+            yield Proposal(mol, canonical(mol), (), "replace:1", i)
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    plan = search.native.plan
+    monkeypatch.setattr(search, "generate", generate)
+    monkeypatch.setattr(search.native, "plan", interrupt)
+    stopped = _invoke(example.argv, capsys, expected=3)
+    assert stopped["budget_used"]["docking_evaluations"] == 2
+    monkeypatch.setattr(search.native, "plan", plan)
+    summary = _invoke([*example.argv, "--resume"], capsys)
+    assert summary["budget_used"]["docking_evaluations"] == 2
+    assert example.calls == {"dock": 1, "execute": 1}
+    (stats,) = summary["generations"]
+    assert stats["generated"] == 2 and stats["predock_filtered"] == 1
+    assert stats["filter_reasons"] == {"unstable_structure": 1}
+    folder = example.out / "generations/0001"
+    rejected, accepted = _rows(folder / "all.csv")
+    assert rejected["smiles"] == canonical(excluded) and rejected["qed"] and rejected["mw"]
+    assert rejected["predock_filtered"] == "1" and rejected["selected"] == "0"
+    assert json.loads(rejected["filter_reasons"]) == ["unstable_structure"]
+    assert rejected["fep_reason"] == rejected["docking_reason"] == "predock_filtered"
+    assert rejected["docking_score"] == rejected["raw_best_docking_score"] == ""
+    assert not json.loads(rejected["docking_poses"]) and rejected["fep_executed"] == "0"
+    assert accepted["smiles"] == canonical(example.final) and accepted["docking_score"]
+    assert accepted["predock_filtered"] == "0" and accepted["filter_reasons"] == ""
+    assert _rows(folder / "selected.csv") == _rows(folder / "fep.csv") == [accepted]
+
+
+def test_no_docking_even_after_all_filtered_resample(example, monkeypatch, capsys):
+    text = example.config.read_text().replace(
+        "max_resamples_without_promotion: 0", "max_resamples_without_promotion: 1"
+    )
+    example.config.write_text(text + "predock_filter: {minimums: {mw: 500}}\n")
+    draws = []
+
+    def generate(*args, limit, **kwargs):
+        assert limit == 1
+        mol = (example.off_range, example.final)[len(draws)]
+        draws.append(canonical(mol))
+        yield Proposal(mol, canonical(mol), (), "grow:2", 1)
+
+    monkeypatch.setattr(search, "generate", generate)
+    monkeypatch.setattr(search.docking, "dock_batch", pytest.fail)
+    monkeypatch.setattr(search.native, "plan", pytest.fail)
+    summary = _invoke(example.argv, capsys)
+    assert summary["stop_reason"] == "all_filtered"
+    assert (
+        summary["budget_used"]["docking_evaluations"] == summary["budget_used"]["rbfe_edges"] == 0
+    )
+    assert summary["best"] is None and summary["generations"][0]["predock_filtered"] == 2
+    assert search.DockingBudget(example.out / "state.sqlite", 5).counts().remaining == 5
+    folder = example.out / "generations/0001"
+    assert _rows(folder / "selected.csv") == _rows(folder / "fep.csv") == []
+    rows = _rows(folder / "all.csv")
+    assert len(draws) == len(rows) == 2
+    assert all(json.loads(r["filter_reasons"]) == ["min_mw"] for r in rows)
+    assert _invoke([*example.argv, "--resume"], capsys) == summary
+
+
+def test_filtered_intermediate_is_never_reserved(example):
+    cfg = cli.load_config(example.config)
+    engine = search.Search(
+        example.out.parent,
+        cfg,
+        SimpleNamespace(emit=lambda *a, **kw: None),
+        example.final,
+        (),
+        None,
+        None,
+        "test",
+    )
+    assert engine._bridge(engine.seed, "I", Chem.MolFromSmiles("CCBr")) is None
+    assert engine.budget.counts().remaining == 5
+
+
+def test_dry_run_reports_the_same_reasons(example, capsys):
+    example.config.write_text(
+        example.config.read_text() + "predock_filter: {minimums: {mw: 500}}\n"
+    )
+    result = _invoke([*example.argv, "--dry-run"], capsys)
+    rows = _rows(example.out / "preview.csv")
+    assert len(rows) == result["preview_count"] == 2
+    assert all(
+        r["predock_filtered"] == "1" and "min_mw" in json.loads(r["filter_reasons"]) for r in rows
+    )

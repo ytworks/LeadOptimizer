@@ -3,6 +3,7 @@
 import base64
 import sqlite3
 import subprocess
+from collections import Counter
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from itertools import pairwise
@@ -20,6 +21,7 @@ from leadopt.allocation import DockingBatch, fep_limits, reserve_generation
 from leadopt.artifacts import publish
 from leadopt.chemistry.generate import canonical, generate
 from leadopt.chemistry.poses import core_rmsd
+from leadopt.chemistry.screening import screen
 from leadopt.docking_budget import DockingBudget
 from leadopt.generation import GenerationResult, finish_generation
 from leadopt.generation_csv import GenerationRecord, outside_neighborhood, write_generation_csv
@@ -106,6 +108,8 @@ class Search:
                     "generation": generation,
                     "completed": generation in self.history,
                     "generated": len(rows),
+                    "predock_filtered": sum(bool(r.filter_reasons) for r in rows),
+                    "filter_reasons": dict(Counter(k for r in rows for k in r.filter_reasons)),
                     "docking_accepted": sum(r.docking_score is not None for r in rows),
                     "fep_endpoints": sum(bool(r.fep_attempt_ids) for r in rows),
                     "new_edges": len(charged),
@@ -192,6 +196,15 @@ class Search:
         raise DockingError(name, "docking_retry_exhausted")
 
     def _bridge(self, parent, name, mol):
+        reasons = screen(mol, self.config.predock_filter)
+        if reasons:
+            self.runtime.emit(
+                "intermediate_rejected",
+                intermediate=name,
+                reason="predock_filtered",
+                filter_reasons=reasons,
+            )
+            return None
         core = ()
         if parent.core:
             query = Chem.MolFromSmarts(
@@ -232,7 +245,7 @@ class Search:
 
     def _draw(self, generation, parents, resample, records, outside):
         cfg = self.config
-        # Preserve the original draw sizes before trim() frees unused docking
+        # Preserve the original draw sizes before filtering frees unused docking
         # slots. A sparse (even empty) batch can consume the entire attempt
         # budget. Replaying it must use the same model requests and offsets.
         checkpoint = f"generation-slots-{generation:04d}-r{int(resample)}"
@@ -289,28 +302,51 @@ class Search:
             pid = batch.parent_pose_id
             parent = parents[pid]
             proposed = {}
+            rejected = Counter()
+            generated = set()
             # Keep every proposal even if the generator or its docking process is interrupted.
             for name, item in zip(batch.proposal_ids, streams[pid], strict=False):
                 structure = "S" + key(item.smiles)[:24]
                 candidate = Candidate(
                     structure, "", pid, generation, parent.lineage or structure, item.mol
                 )
+                reasons = screen(item.mol, cfg.predock_filter)
+                generated.add(item.smiles)
                 records[name] = GenerationRecord(
                     candidate,
                     name,
                     batch.batch_id,
                     None,
-                    "docking_incomplete",
+                    "predock_filtered" if reasons else "docking_incomplete",
+                    filter_reasons=reasons,
+                    fep_reason="predock_filtered" if reasons else "",
                     edit_site=item.site,
                     attempt=item.attempt + self.offsets[pid],
                 )
-                proposed[name] = item
+                if reasons:
+                    rejected.update(reasons)
+                else:
+                    proposed[name] = item
                 self._attempted(pid, item.attempt)
-            if self.budget.trim(batch.batch_id, len(proposed)) != tuple(proposed):
+            self.seen.update(generated)
+            retained = (
+                self.budget.retain(batch.batch_id, tuple(proposed))
+                if cfg.predock_filter.enabled
+                else self.budget.trim(batch.batch_id, len(proposed))
+            )
+            if retained != tuple(proposed):
                 raise ValueError("Generated IDs differ from reserved slots")
+            if rejected:
+                self.runtime.emit(
+                    "predock_filtered",
+                    generation=generation,
+                    batch=batch.batch_id,
+                    excluded=len(generated) - len(proposed),
+                    admitted=len(proposed),
+                    filter_reasons=dict(rejected),
+                )
             if not proposed:
                 continue
-            self.seen.update(item.smiles for item in proposed.values())
             cores = {k: v.fixed for k, v in proposed.items()}
             self.cores.update(cores)
             try:
@@ -353,7 +389,8 @@ class Search:
                 "docked",
                 generation=generation,
                 batch=batch.batch_id,
-                generated=len(proposed),
+                generated=len(generated),
+                docking_eligible=len(proposed),
                 remaining_docking=self.budget.counts().remaining,
             )
         queues = {}
@@ -839,6 +876,8 @@ class Search:
                 return "max_docking_evaluations"
             if not self.result.records:
                 return "candidates_exhausted"
+            if all(r.filter_reasons for r in self.result.records):
+                return "all_filtered"
             if not parents:
                 return "no_promotion"
         return "max_generations"

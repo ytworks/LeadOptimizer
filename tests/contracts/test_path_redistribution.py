@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+from rdkit import Chem
 
 from leadopt import search
 from leadopt.config import Config
@@ -92,5 +93,5 @@ def test_failed_optional_intermediate_docking_defers_to_alternatives(tmp_path):
         raise search.DockingError("test_mid", "docking_retry_exhausted")
 
     controller._dock = reject
-    assert controller._bridge(parents["A"], "test_mid", None) is None
+    assert controller._bridge(parents["A"], "test_mid", Chem.MolFromSmiles("CCO")) is None
     assert events[-1][1]["reason"] == "docking_retry_exhausted"

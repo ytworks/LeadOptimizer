@@ -48,7 +48,7 @@ def test_sparse_model_replays_draw_sizes_and_exhausted_attempts(tmp_path, monkey
         with Chem.SDWriter(request["output"]) as writer:
             if written:
                 child = Chem.SDMolSupplier(request["ligand"])[0]
-                next(a for a in child.GetAtoms() if a.GetSymbol() == "Cl").SetAtomicNum(35)
+                next(a for a in child.GetAtoms() if a.GetSymbol() == "Cl").SetAtomicNum(9)
                 child.SetProp("job_index", "0")
                 child.SetProp("sample_index", "0")
                 child.SetProp("mode", job["mode"])

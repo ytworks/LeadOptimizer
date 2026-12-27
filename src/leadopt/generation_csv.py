@@ -74,6 +74,8 @@ _COLUMNS = (
     "generator",
     "edit_site",
     "generation_attempt",
+    "predock_filtered",
+    "filter_reasons",
     "fep_path",
     "fep_reused_ids",
     "promotion_ddg_vs_parent",
@@ -129,6 +131,7 @@ class GenerationRecord:
     reused_ids: tuple[str, ...] = ()
     promotion_ddg: float | None = None
     promotion_se: float | None = None
+    filter_reasons: tuple[str, ...] = ()
 
 
 def _array(items: tuple[str, ...]) -> str:
@@ -139,6 +142,10 @@ def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_i
     c = record.candidate
     executed = bool(record.fep_attempt_ids)
     has_fep = executed or record.fep_reused
+    if bool(record.filter_reasons) != (record.docking_reason == "predock_filtered") or (
+        record.filter_reasons and (record.raw_docking or record.docking_score is not None)
+    ):
+        raise ValueError("Inconsistent pre-docking filter record")
     if not record.proposal_id or not record.batch_id or not c.structure_id:
         raise ValueError("Missing generated proposal identity")
     if record.docking_score is None:
@@ -180,6 +187,8 @@ def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_i
         else "",
         "edit_site": record.edit_site,
         "generation_attempt": record.attempt,
+        "predock_filtered": int(bool(record.filter_reasons)),
+        "filter_reasons": _array(record.filter_reasons),
         "fep_path": _array(record.fep_path),
         "fep_reused_ids": _array(record.reused_ids),
         "promotion_ddg_vs_parent": record.promotion_ddg,

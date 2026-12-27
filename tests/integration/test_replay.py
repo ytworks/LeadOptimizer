@@ -16,7 +16,7 @@ from rdkit import Chem
 from leadopt.adapters import native
 from leadopt.adapters.results import read_summary
 from leadopt.chemistry.poses import read_seed, seed_box
-from leadopt.config import Config, load_config
+from leadopt.config import Config, PredockFilter, load_config
 from leadopt.generation import finish_generation
 from leadopt.search import Parent, Search
 from leadopt.state import digest
@@ -59,15 +59,22 @@ class _RecordedDocking:
         shutil.copyfile(source / "poses.sdf", cwd / "poses.sdf")
 
 
-def _replay_settings(saved, config):
-    if Config.model_validate(saved) != config:
+def _replay_config(saved, config):
+    legacy = "predock_filter" not in saved
+    if Config.model_validate(saved) != config or (
+        legacy and "predock_filter" in config.model_fields_set
+    ):
         raise ValueError("Stored settings differ from the original constraints")
-    return saved
+    if legacy:
+        return config.model_copy(update={"predock_filter": PredockFilter(enabled=False)})
+    return config
 
 
 def _inspect(source, out):
-    config = load_config(source / "inputs/constraints.yaml")
-    settings = _replay_settings(_read(source / "resolved.json"), config)
+    # Native request hashes must use the original settings, including any
+    # omissions. Only the in-memory generation config gets the old behavior.
+    settings = _read(source / "resolved.json")
+    config = _replay_config(settings, load_config(source / "inputs/constraints.yaml"))
     assert config.search.max_generations in (1, 2)
     assert config.budget.max_rbfe_edges_per_generation == 1
     seed = read_seed(source / "inputs/seed.sdf")
@@ -155,6 +162,11 @@ def test_replay_from_actual_pose_dump_and_native_results(tmp_path):
                 assert {k: now[k] for k in before} == before
                 assert now["smiles"] and all(now[k] for k in search.config.properties)
                 assert now["raw_best_docking_score"] or now["docking_reason"]
+                if not search.config.predock_filter.enabled:
+                    assert now["predock_filtered"] == "0" and not now["filter_reasons"]
+                if now["predock_filtered"] == "1":
+                    assert now["docking_reason"] == "predock_filtered"
+                    assert json.loads(now["filter_reasons"]) and not now["raw_best_docking_score"]
         assert len(_rows(files["fep"])) == 1
     assert len(result.finals) == summary["n_final"]
     assert search.db.count() == 0
@@ -162,10 +174,14 @@ def test_replay_from_actual_pose_dump_and_native_results(tmp_path):
 
 def test_older_rdkit_only_runs_keep_their_original_settings():
     # Read-only evidence inspection is distinct from continuing a changed run.
-    reference = Config().model_dump(mode="json")
+    reference = Config().model_dump(mode="json", exclude={"predock_filter"})
     for field in ("flowr_mode", "flowr_batch_size", "hybrid_flowr_fraction"):
         del reference["generation"][field]
-    assert _replay_settings(reference, Config()) == reference
+    original = json.dumps(reference)
+    assert not _replay_config(reference, Config()).predock_filter.enabled
+    assert json.dumps(reference) == original
+    with pytest.raises(ValueError, match="settings"):
+        _replay_config(reference, Config(predock_filter={"enabled": True}))
     reference["generation"]["min_parent_tanimoto"] = 0.8
     with pytest.raises(ValueError, match="settings"):
-        _replay_settings(reference, Config())
+        _replay_config(reference, Config())
