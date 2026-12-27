@@ -3,6 +3,7 @@
 import csv
 import importlib.util
 import json
+import runpy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -114,6 +115,11 @@ def test_same_proposals_with_control_costs_and_no_mapping(tmp_path, monkeypatch,
             assert all(r["smiles"] and r["qed"] and r["docking_score"] for r in csv.DictReader(f))
         assert len((tables / "fep.csv").read_text().splitlines()) == 1
         assert len((tables / "selected.csv").read_text().splitlines()) == 1
+    check = Path(__file__).parents[1] / "integration/test_docking_replay.py"
+    offline = tmp_path / "offline"
+    offline.mkdir()
+    monkeypatch.setattr(search.docking, "dock_batch", pytest.fail)
+    runpy.run_path(str(check))["replay"](out / "gpu-2", offline)
     with pytest.raises(FileExistsError):
         bench.main(args)
 

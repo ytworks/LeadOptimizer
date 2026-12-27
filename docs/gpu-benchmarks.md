@@ -40,6 +40,21 @@ YAML が上限になる。各枚数ごとに独立した台帳を持ち、同じ
   MD を行わないため `selected.csv` と `fep.csv` はヘッダーだけになる。
   枚数、生成数、スコア取得の確認が不足したときは終了コード 3 を返す。
 
+### 計算済みバッチから CSV を検証する
+
+完了した試験の `gpu-N` を読み取り専用で渡す。次の例では上記の 4 GPU の結果を
+使用する。SQLite の台帳を作業先に複製し、生成を同じ順に再生してから
+チェックポイントの得点とポーズを照合する。エンジンを呼び出そうとした場合や、
+消費枠、候補順、3 表の SHA-256 のいずれかに差がある場合は失敗する。
+
+```bash
+docker run --rm --init --network=none --pull=never \
+  --user "$(id -u):$(id -g)" -v "$PWD/tests:/checks/tests:ro" \
+  -v "$PWD/results:/results:ro" -e LEADOPT_REPLAY_DOCKING=/results/docking-pilot/gpu-4 \
+  --entrypoint /opt/leadopt/env/bin/python leadopt:dev-gpu \
+  -m pytest -q -p no:cacheprovider /checks/tests/integration/test_docking_replay.py
+```
+
 ## RBFE
 
 この比較専用に準備した、未実行の独立したネットワークを入力にする。
