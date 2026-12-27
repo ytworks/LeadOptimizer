@@ -1,6 +1,6 @@
 # 最小限の開発ハーネス
 
-Status: In progress
+Status: Done
 
 ## 背景
 
