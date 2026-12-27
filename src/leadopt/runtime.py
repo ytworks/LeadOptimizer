@@ -182,10 +182,39 @@ class Runtime:
         if seconds <= 0:
             raise BudgetStop(reason)
 
-    def check_rbfe(self, gpus: int):
+    def check_rbfe(self, gpus: int, *, work: Path | None = None):
         """Call before reserving an MD path. Recheck before launching cuFEP."""
         seconds, reason = self._deadline(gpus)
-        if seconds <= _RBFE_GRACE or math.isclose(seconds, _RBFE_GRACE, rel_tol=1e-12):
+        needed = _RBFE_GRACE
+        if work is not None:
+            folder = work / "map/cufep"
+            devices = self._uuids[:gpus]
+            stages = {}
+            if (
+                not (folder / "report.json").is_file()
+                or not (folder.parent / "common/charges/cufep.json").is_file()
+            ):
+                stages["prepare"] = workload("prepare", work, devices)
+            stages["rbfe"] = workload("rbfe", folder, devices)
+            estimates = {
+                name: self._history.estimate(name, inputs) for name, inputs in stages.items()
+            }
+            durations = [e.get("estimated_seconds") for e in estimates.values()]
+            # Never treat a partial checkpoint or missing observations as a
+            # prediction for an entire route. The hard clock still applies.
+            duration = sum(durations) if None not in durations else None
+            if duration is not None:
+                needed += duration
+            self.emit(
+                "rbfe_estimate",
+                network=work.name,
+                stages=estimates,
+                estimated_seconds=duration,
+                estimated_gpu_hours=None if duration is None else duration * gpus / 3600,
+                shutdown_seconds=_RBFE_GRACE,
+                reason=reason if seconds <= needed else None,
+            )
+        if seconds <= needed or math.isclose(seconds, needed, rel_tol=1e-12):
             raise BudgetStop(reason)
 
     def _stop(self, process, stage, deadline):

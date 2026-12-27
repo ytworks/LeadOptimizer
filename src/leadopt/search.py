@@ -364,7 +364,7 @@ class Search:
 
         # Replaying an existing production marker never incurs a second charge.
         def reserve(active):
-            self.runtime.check_rbfe(self.config.resources.rbfe_gpu_limit)
+            self.runtime.check_rbfe(self.config.resources.rbfe_gpu_limit, work=active.work)
             self.db.reserve(generation, active, self.protocol)
             self.runtime.emit(
                 "admitted",
@@ -378,7 +378,7 @@ class Search:
             # Reading a finished job does not require a fresh production window.
             # A new one must fit the shutdown margin even before GPU preflight.
             if not (job.work / "production.json").is_file():
-                self.runtime.check_rbfe(self.config.resources.rbfe_gpu_limit)
+                self.runtime.check_rbfe(self.config.resources.rbfe_gpu_limit, work=job.work)
             report = native.execute(
                 job, config=self.config, protocol=self.protocol, run=self.runtime, reserve=reserve
             )

@@ -10,7 +10,7 @@ import pytest
 
 from leadopt.config import Config
 from leadopt.docking_budget import DockingBudget
-from leadopt.runtime import Runtime
+from leadopt.runtime import BudgetStop, Runtime
 from leadopt.state import State
 from leadopt.telemetry import DeviceActivity, History, remaining_work, workload
 
@@ -200,3 +200,41 @@ def test_cold_receptor_preparation_cannot_distort_warm_batch_estimates(tmp_path)
     stamp.parent.mkdir(parents=True)
     stamp.touch()
     assert workload("docking_prepare", folder, [])["count"] == 2
+
+
+@pytest.mark.parametrize("reason", ["max_gpu_hours", "max_wall_hours"])
+def test_matching_route_estimate_protects_budget_before_preflight(tmp_path, reason):
+    # 500 s would fit sampling and shutdown alone but not preparation too.
+    limits = {reason: 500 * (2 if reason == "max_gpu_hours" else 1) / 3600}
+    unit = tmp_path / "work"
+    folder = unit / "map/cufep"
+    folder.mkdir(parents=True)
+    (folder.parent / "pairs.csv").write_text("a,b\nP,I\nI,C\n")
+    with Runtime(tmp_path, Config(budget=limits)) as rt:
+        rt._uuids = ["GPU-1", "GPU-2"]
+        rt.check_rbfe(2, work=unit)
+        assert events(tmp_path)[-1]["estimated_gpu_hours"] is None
+        for stage, seconds in (("prepare", 125), ("rbfe", 225)):
+            rt.emit(
+                stage,
+                status="completed",
+                elapsed_seconds=seconds,
+                workload={"unit": "edges", "count": 2, "devices": rt._uuids},
+            )
+        with pytest.raises(BudgetStop, match=reason):
+            rt.check_rbfe(2, work=unit)
+        event = events(tmp_path)[-1]
+        assert event["stage"] == "rbfe_estimate"
+        assert event["reason"] == reason
+        assert event["estimated_gpu_hours"] == pytest.approx(700 / 3600)
+        assert event["estimated_seconds"] == 350
+        # A prepared route only needs MD. Partial sampling has unknown remaining cost.
+        (folder / "report.json").touch()
+        charges = folder.parent / "common/charges"
+        charges.mkdir(parents=True)
+        (charges / "cufep.json").touch()
+        rt.check_rbfe(2, work=unit)
+        assert events(tmp_path)[-1]["estimated_seconds"] == 225
+        (folder / "runs/0001/edges/P~I/repeat_0").mkdir(parents=True)
+        rt.check_rbfe(2, work=unit)
+        assert events(tmp_path)[-1]["estimated_seconds"] is None
