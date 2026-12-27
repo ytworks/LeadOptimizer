@@ -201,6 +201,32 @@ def test_changed_constraints_cannot_reuse_finished_run(example, capsys):
     assert example.calls == {"dock": 2, "execute": 2}
 
 
+def test_shortlisted_but_unfunded_pose_keeps_its_own_reason(example, monkeypatch, capsys):
+    example.config.write_text(
+        example.config.read_text().replace("max_generations: 2", "max_generations: 1")
+    )
+    original = search.native.plan
+
+    def generate(*args, **kwargs):
+        for i, mol in enumerate((example.off_range, example.final), 1):
+            yield Proposal(mol, canonical(mol), (), f"replace:{i}", i)
+
+    def first_only(work, *, candidates, max_endpoints, **kwargs):
+        assert len(candidates) == 2 and max_endpoints == 1
+        first = next(iter(candidates))
+        return original(work, candidates={first: candidates[first]}, **kwargs)
+
+    monkeypatch.setattr(search, "generate", generate)
+    monkeypatch.setattr(search.native, "plan", first_only)
+    _invoke(example.argv, capsys)
+    directory = example.out / "generations/0001"
+    rows = _rows(directory / "all.csv")
+    assert rows == _rows(example.out / "compounds.csv")
+    (skipped,) = [row for row in rows if row["fep_executed"] == "0"]
+    assert skipped["docking_score"] and skipped["fep_reason"] == "shortlisted_not_run"
+    assert _rows(directory / "fep.csv") == [row for row in rows if row["fep_executed"] == "1"]
+
+
 def test_multiple_seed_records_fail_before_dispatch(example, capsys):
     example.sdf.write_bytes(example.sdf.read_bytes() * 2)
     _invoke(example.argv, capsys, expected=2)

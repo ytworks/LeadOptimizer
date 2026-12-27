@@ -16,7 +16,7 @@ from leadopt.adapters.ankyra import DockingScore
 from leadopt.adapters.history import extension, prefix, same_pose
 from leadopt.adapters.replan import surviving_endpoints
 from leadopt.adapters.results import QCReport
-from leadopt.allocation import fep_limits, reserve_generation
+from leadopt.allocation import DockingBatch, fep_limits, reserve_generation
 from leadopt.artifacts import publish
 from leadopt.chemistry.generate import canonical, generate
 from leadopt.docking_budget import DockingBudget
@@ -205,9 +205,19 @@ class Search:
 
     def _generate(self, generation, parents, resample, records):
         cfg = self.config
-        batches = reserve_generation(
-            cfg, self.budget, generation=generation, parents=list(parents), resample=resample
-        )
+        # Preserve the original draw sizes before trim() frees unused docking
+        # slots. A sparse (even empty) batch can consume the entire attempt
+        # budget. Replaying it must use the same model requests and offsets.
+        checkpoint = f"generation-slots-{generation:04d}-r{int(resample)}"
+        request = [sorted(parents), self.offsets, cfg.model_dump(mode="json")]
+        saved = self.db.get(checkpoint, request)
+        if saved is None:
+            batches = reserve_generation(
+                cfg, self.budget, generation=generation, parents=list(parents), resample=resample
+            )
+            self.db.put(checkpoint, request, [asdict(batch) for batch in batches])
+        else:
+            batches = [DockingBatch(**row) for row in saved]
         streams = {}
         for pid, p in parents.items():
             total = sum(len(b.proposal_ids) for b in batches if b.parent_pose_id == pid)
@@ -314,6 +324,8 @@ class Search:
             queues[pid] = shortlist(
                 group, parent=parent.mol, controls=controls, sites=sites, config=cfg
             )
+            for name in queues[pid]:
+                records[name] = replace(records[name], fep_reason="shortlisted_not_run")
         self.offsets = self.attempts.copy()
         return queues
 
@@ -600,12 +612,14 @@ class Search:
     def _docking_exhausted(self, next_generation):
         if self.budget.counts().started + 2 <= self.config.budget.max_docking_evaluations:
             return False
-        # Completed docking checkpoints for the next generation may have spent
-        # the last slots before an interrupted FEP. Reading them costs nothing.
+        # The final affordable batch can be interrupted between charging the
+        # ledger and writing its checkpoint. Revisit it to report the original
+        # proposals even when a fresh retry would exceed the remaining budget.
         with closing(sqlite3.connect(self.db.path)) as db:
             return (
                 db.execute(
-                    "SELECT 1 FROM checkpoints WHERE id GLOB ? LIMIT 1",
+                    "SELECT 1 FROM docking_batches WHERE state='started' "
+                    "AND kind='candidate' AND batch_id GLOB ? LIMIT 1",
                     (f"g{next_generation:04d}-p*-r0-b*",),
                 ).fetchone()
                 is None

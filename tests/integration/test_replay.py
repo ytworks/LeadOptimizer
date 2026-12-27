@@ -129,12 +129,27 @@ def test_replay_from_actual_pose_dump_and_native_results(tmp_path):
         assert digest(source / name) == expected
     search, result = _inspect(source, tmp_path)
     assert len(result.files) == summary["generations_completed"]
+    # Each stored request was checked against the regenerated shortlist in
+    # _inspect. Older CSVs called even the unfunded part of it not_shortlisted.
+    unfunded = {
+        pose
+        for path in (source / "networks").glob("*/map/leadopt-plan.json")
+        for pose, reason in _read(path)["rejected"].items()
+        if reason == "allocation_limit"
+    }
     for n, files in result.files.items():
         original = source / "generations" / f"{n:04d}"
         for name, path in files.items():
             previous = _rows(original / f"{name}.csv")
             actual = _rows(path)
             for before, now in zip(previous, actual, strict=True):
+                if (
+                    "generator" not in before
+                    and before["pose_id"] in unfunded
+                    and before["fep_reason"] == "not_shortlisted"
+                    and before["fep_executed"] == "0"
+                ):
+                    before = {**before, "fep_reason": "shortlisted_not_run"}
                 assert {k: now[k] for k in before} == before
                 assert now["smiles"] and all(now[k] for k in search.config.properties)
                 assert now["raw_best_docking_score"] or now["docking_reason"]
