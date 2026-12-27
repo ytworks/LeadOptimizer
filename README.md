@@ -2,7 +2,7 @@
 
 受容体 PDB、結合ポーズ付きの単一分子 SDF、制約 YAML の 3 ファイルから
 低分子リードを探索する開発中の CLI です。[実装計画](docs/plans/2026-12-27-lead-optimization.md)
-と [進捗](PROGRESS.md) を参照してください。
+と [結合試験・依存の版](docs/engine-contracts.md)、[進捗](PROGRESS.md) を参照してください。
 
 ## GPU で 1 世代を実行する
 

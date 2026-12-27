@@ -1,0 +1,56 @@
+# leadopt の結合試験と版の固定
+
+2026-12-27 に各リポジトリの main を再確認した。調査時と比較して ankyra、
+FastMapper、cuFEP の各 HEAD に差分はなかった。下記の組合せで検査する。
+依存先のソース変更は不要。固定値は [ロックファイル](../docker/dependencies.lock.json)
+で確認できる。
+
+| 依存先 | 採用コミット | 再利用する実装 | leadopt が責任を持つ処理 |
+|---|---|---|---|
+| [ankyra](https://github.com/ytworks/ankyra/tree/e0348fca188e142d584fa483067e52cdf0c78f33) | `e0348fca188e142d584fa483067e52cdf0c78f33` | `prep.template.filter_by_common_core`、`prep.ligand.write_sdf_files`、`engines.unidock2.build_config` | 準備後の原子順、親対照、固定部、共有 SDF の各ポーズと得点を照合 |
+| [FastMapper](https://github.com/ytworks/FastMapper/tree/8aa244f228a5b3fa1554ddca71122afa368fbba2) | `8aa244f228a5b3fa1554ddca71122afa368fbba2` | `planner._assess`、`intermediates.suggest/choose`、`output.export`、`fep.load_bundle`、`fastmapper-fep prepare` | 位置決め済みの重原子ビューを与え、実行する経路と補修辺を限定。失敗した束の一部分をそのまま起動しない |
+| [cuFEP](https://github.com/ytworks/cuFEP/tree/d2fe912b2a01f69135640e07753b3e1c7ebd88b8) | `d2fe912b2a01f69135640e07753b3e1c7ebd88b8` | `prep.protein.prepare_protein`、`rbfe.prep.prepared_edge`、`cufep rbfe run`、生成された `analyze.sh` | 準備済みの両脚を照合し、暗黙の代替を禁止。各辺の品質を検査して世代をまたぐ推定を再計算 |
+| [FLOWR.ROOT](https://github.com/jule-c/flowr_root/tree/739a33c2aab74d074dd24605b9a2e34dc809ae9c) | `739a33c2aab74d074dd24605b9a2e34dc809ae9c` | 調査対象のみ | 実行イメージに推論環境と重みを未収録。指定時は開始前に停止 |
+
+## どのイメージで何を確認したか
+
+以下は Linux/amd64 で確認したローカルのイメージ ID。公開レジストリの取得先や
+再ビルド時の同一ダイジェストを保証する値としては扱わない。
+
+| 対象 | SHA-256 | 確認範囲 |
+|---|---|---|
+| ankyra GPU ベース | `276b1b295179a96cc494d8a6c634ea96306e29d41d42f9c801454952d7a85400` | Dockerfile 内で固定した取得用 digest |
+| cuFEP ベース | `0579bc22a694190c936bd93a2fa21a9bd29122bd5bd0b46f5538a48b8275570e` | ビルドスクリプトで CUDA と micromamba の版を固定したローカルビルド |
+| `7d534e5d34d2775e5a604741e5e42e5fcd2e82b9` | `d205ca63b825dedab42649e1b56019842902ee854c6540c21e56cbe4a4d291ca` | 指定 SHA の上流 cuFEP Dockerfile から組み合わせた 3 入力の GPU 実行 |
+| `e1a9de0f282fcb1f8265c5e3144534062bf12bf8` | `366a7f156b18f830184e937ce34c5b5aed1f29c11dfe562685543a04d7059d69` | 公式ビルドスクリプト、CPU 契約試験、ドライランと再開、既存ポーズと計算入力の再照合 |
+
+生成・物性評価は RDKit 2026.09.3、ankyra は RDKit 2026.09.2、
+FastMapper のネイティブ準備と cuFEP は RDKit 2026.03.1、OpenMM 8.6.1。
+別々の Python で実行する。版をまたいで SDF の出力順や化学構造の一致を仮定しない。
+ダウンロードした依存の利用条件は配布前に個別に確認する。[cuFEP の案内](https://github.com/ytworks/cuFEP/blob/d2fe912b2a01f69135640e07753b3e1c7ebd88b8/docs/LICENSING.md)
+とイメージ内の `/licenses` を参照。レジストリ公開は行っていない。
+
+## 監査の順序
+
+1. `inputs.json` の原本ハッシュ、`resolved.json`、`versions.json` と実行 ID を確認する。
+   `environment.json` と `events.jsonl` で GPU UUID と子プロセス内の番号を対応させる。
+2. `docking/<batch>/ankyra/` の候補 CSV、準備結果と、`batch-000000/poses.sdf` の
+   元ファイル・分子添字・ポーズ番号を照合する。コア RMSD は受容体の座標系で測る。
+   採用得点と検査前の最低得点には異なるポーズが対応し得る。
+3. `networks/<job>/map/` の `leadopt-plan.json`、`pairs.csv` と
+   `common/manifest.json` を突き合わせる。仮想中間体があれば `intermediates.csv`
+   とも照合する。仮想中間体や閉路を追加しても比較親と新規終点の定義は変わらない。
+4. `cufep/report.json` の採用辺、電荷、Kartograf 対応、両脚と成分を再検査し、
+   `validated.json` の全ハッシュを検証する。FastMapper の
+   `mapping.allow_partial_fused_rings=false` を保持し、`backend.fallback=none`
+   だけを追記した別設定をネイティブローダーで読み直す。
+5. 本計算は同じフォルダで `cufep rbfe run leadopt-strict.yaml --gpus …` を起動する。
+   `run.sh` の既定の代替設定を避けるためこの起動方法を採る。割り当てと MPS は
+   cuFEP が管理する。既定のチェックポイント間隔はシミュレーション時間で 250 ps。
+   停止前に実時間で 195 秒の余裕を取る。強制停止時は最後の保存点以降の進捗を失い得る。
+   `eta_scope=rbfe_sampling` は各脚の反復速度から見積もった同時サンプリングの残時間で、
+   未着手の世代や解析時間を含まない。速度が不明な脚があれば推定は null になる。
+6. `runs/0001/resolved_config.yaml`、両脚の `result.json`、`summary.json` の
+   `edges` と解析後のハッシュを確認する。負の ΔΔG は終点が有利という予測を表す。
+   重み付き最小二乗の SE は独立な辺誤差を仮定し、共通経路の共分散を含む。
+   系統的な力場誤差や結合様式の誤りは含まない。閉路がない比較は `unchecked` とする。
