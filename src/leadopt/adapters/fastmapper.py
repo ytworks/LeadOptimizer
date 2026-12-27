@@ -70,6 +70,24 @@ def assess_pairs(mols, pairs, pocket, cfg: Settings):
         return candidates, metrics, dict(search.stats)
 
 
+def closure_targets(paths, a, b):
+    """An independent check must reach the seed-side parent on another branch."""
+    if a not in paths or b not in paths or not set(paths[a][1:]).isdisjoint(paths[b][1:]):
+        return ()
+    return tuple(k for k in (a, b) if len(paths[k]) >= 3)
+
+
+def closure_quality(row, cfg: Settings) -> bool:
+    # Kartograf's pinned atom_max_distance_A is tighter than FastMapper's
+    # geometry gate. Avoid risking a good primary route for a difficult chord.
+    return (
+        "quality" in row
+        and row["quality"] >= cfg.hard_quality
+        and row["max_distance"] <= 0.95
+        and not row["timeout"]
+    )
+
+
 def _fixed_plan(series, pocket, cfg, inputs, pairs, paths, original) -> Plan:
     n = len(series.ids)
     candidates, metrics, stats = assess_pairs(series.mols, pairs, pocket, cfg)
@@ -138,6 +156,7 @@ def export_routes(
     destination: Path,
     paths: Mapping[str, tuple[str, ...]],
     cfg: Settings,
+    closures: tuple[tuple[str, str], ...] = (),
 ) -> dict:
     """Keep original ligands first, with shared virtual nodes and edges stored once."""
     if fastmapper.__version__ != "0.2.2":
@@ -164,13 +183,20 @@ def export_routes(
         )
     ):
         raise ValueError("Invalid fixed-pose paths")
-    pairs = sorted(
-        {
-            (min(index[a], index[b]), max(index[a], index[b]))
-            for route in paths.values()
-            for a, b in pairwise(route)
-        }
-    )
+    required = {
+        (min(index[a], index[b]), max(index[a], index[b]))
+        for route in paths.values()
+        for a, b in pairwise(route)
+    }
+    chords = set()
+    for a, b in closures:
+        if a >= b or not closure_targets(paths, a, b):
+            raise ValueError("Invalid verification closure")
+        pair = (index[a], index[b])
+        if pair in required or pair in chords:
+            raise ValueError("Duplicate closure")
+        chords.add(pair)
+    pairs = sorted(required | chords)
     if cfg.budget is None or len(pairs) > cfg.budget:
         raise ValueError("Fixed-pose network exceeds edge limit")
     mols = [_fixed_pose(name, poses[name]) for name in ids]
@@ -180,6 +206,8 @@ def export_routes(
     series = Series(ids, mols, ref=0, aliases={}, undefined=set())
     pocket = read_pocket(receptor, mols[0])
     plan = _fixed_plan(series, pocket, cfg, poses, pairs, paths, len(originals))
+    if any(not closure_quality(plan.candidates[pair], cfg) for pair in chords):
+        raise ValueError("Closure failed the fixed-pose mapping quality gate")
 
     # Check the same on-disk representation fastmapper-fep will consume. Only
     # expose the directory once the common and per-edge SDFs pass readback.

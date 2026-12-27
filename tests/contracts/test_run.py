@@ -360,3 +360,27 @@ def test_partial_preparation_only_replans_complete_paths_once(
     assert len(set(attempts)) == len(attempts) == 2
     assert result["budget_used"]["rbfe_edges"] == int(not still_fails)
     assert len(_rows(example.out / "generations/0001/fep.csv")) == int(not still_fails)
+
+
+def test_verification_allowance_is_shared_across_parents_and_waves(tmp_path, monkeypatch):
+    plans = []
+
+    def plan(work, *, parent_id, candidates, max_closures, max_edges, **kwargs):
+        endpoint = next(iter(candidates))
+        plans.append((parent_id, max_closures))
+        cost = 2 if max_closures and max_edges >= 2 else 1
+        return SimpleNamespace(endpoints=(endpoint,), edges=range(cost), rejected={})
+
+    monkeypatch.setattr(search.native, "plan", plan)
+    controller = object.__new__(search.Search)
+    controller.out = tmp_path
+    controller.config = SimpleNamespace()
+    controller.receptor = None
+    controller.repair_remaining = 2
+    controller._compute = lambda *args: True
+    parents = dict.fromkeys("AB", SimpleNamespace(mol=None))
+    records = dict.fromkeys("XYZ", SimpleNamespace(candidate=SimpleNamespace(mol=None)))
+    queues = {"A": ["X"], "B": ["Y"]}
+    controller._evaluate(1, parents, records, queues, "first", 2, 4)
+    controller._evaluate(1, parents, records, {"A": ["Z"], "B": []}, "next", 1, 1)
+    assert plans == [("A", 1), ("B", 1), ("A", 0)]

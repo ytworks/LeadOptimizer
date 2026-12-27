@@ -351,3 +351,97 @@ def test_rejects_inconsistent_or_non_leg_failure_summary(partial_run, invalid):
     with pytest.raises(subprocess.CalledProcessError):
         native.execute(job, config=config, protocol="v1", run=run, reserve=lambda _: None)
     assert not (job.work / "production.json").exists()
+
+
+def _shifted(smiles, x):
+    mol = posed(smiles)
+    conf = mol.GetConformer()
+    conf.SetPositions(conf.GetPositions() + [x, 0, 0])
+    return mol
+
+
+def _branch(inputs, **options):
+    # C is too far from P, so A supplies its second step. B is independent
+    # of this branch and has a good fixed-pose mapping to C.
+    return {
+        **inputs,
+        "candidates": {
+            "A": _shifted("Fc1ccc(Cl)cc1", 0.65),
+            "C": _shifted("Clc1ccc(Cl)cc1", 1.3),
+            "B": _shifted("Brc1ccc(Cl)cc1", 0.8),
+        },
+        "max_edges": 5,
+        "config": Config(mapping={"intermediates": "off"}),
+        **options,
+    }
+
+
+def test_one_independent_closure_verifies_long_path_and_is_charged_once(inputs, monkeypatch):
+    args = _branch(inputs)
+    job = native.plan(**args)
+    assert job.paths == {"A": ("P", "A"), "C": ("P", "A", "C"), "B": ("P", "B")}
+    assert job.closures == (("B", "C"),)
+    assert set(job.edges) == {("P", "A"), ("P", "B"), ("A", "C"), ("B", "C")}
+    assert len(job.calculations) == 4
+    assert set(job.calculations.values()) == set(job.edges)
+    root = job.work / "map"
+    units = json.loads((root / "leadopt-plan.json").read_text())
+    assert units["closures"][0]["targets"] == ["C"]
+    assert units["closures"][0]["reason"] == "independent_path"
+    manifest = json.loads((root / "common/manifest.json").read_text())
+    assert manifest["budget"] == 4 and manifest["alternatives"] == []
+    replay = native.plan(**dict(args, max_edges=0, max_closures=0))
+    assert replay.calculations == job.calculations and replay.closures == job.closures
+    prepare(root, "cufep", adapter_class=FakeAdapter, smoke=True)
+    monkeypatch.setattr(native, "_verify_native", lambda *_: None)
+    _, expected = native._guard(replay)
+    assert {(edge.a, edge.b) for edge in expected.values()} == set(job.edges)
+
+
+@pytest.mark.parametrize("reason", ["star", "no_edges", "no_repair", "low_quality"])
+def test_no_gratuitous_or_low_quality_closure(inputs, reason):
+    args = _branch(inputs)
+    if reason == "star":
+        args["candidates"]["C"] = posed("Clc1ccc(Cl)cc1")
+    elif reason == "no_edges":
+        args["max_edges"] = 3
+    elif reason == "no_repair":
+        args["max_closures"] = 0
+    elif reason == "low_quality":
+        args["config"] = Config(mapping={"intermediates": "off", "hard_quality": 0.99})
+    job = native.plan(**args)
+    assert job.closures == ()
+    assert len(job.edges) == len(job.endpoints) == 3
+
+
+@pytest.mark.parametrize("allowance,count", [(1, 0), (2, 1)])
+def test_intermediate_consumes_repair_allowance_before_closure(inputs, allowance, count):
+    args = _branch(
+        inputs, max_closures=allowance, config=Config(mapping={"intermediates": "bridge"})
+    )
+    helper = args["candidates"].pop("A")
+    args["intermediate_pose"] = lambda _, m: (
+        helper if Chem.MolToSmiles(m) == "Fc1ccc(Cl)cc1" else None
+    )
+    job = native.plan(**args)
+    assert len(job.paths["C"]) == 3 and len(job.endpoints) == 2
+    assert len(job.edges) == 3 + count
+    assert len(job.closures) == count
+
+
+@pytest.mark.parametrize("change", ["duplicate", "unplanned", "missing"])
+def test_replay_requires_the_declared_closures_exactly_once(inputs, change):
+    args = _branch(inputs)
+    job = native.plan(**args)
+    path = job.work / "map/leadopt-plan.json"
+    data = json.loads(path.read_text())
+    closures = data["closures"]
+    if change == "duplicate":
+        closures.append(closures[0])
+    elif change == "unplanned":
+        closures[0]["a"] = "A"
+    else:
+        closures.clear()
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="closure|routes"):
+        native.plan(**args)

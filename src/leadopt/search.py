@@ -351,6 +351,7 @@ class Search:
                     candidates={k: records[k].candidate.mol for k in targets},
                     config=self.config,
                     max_edges=ceil(edges / count),
+                    max_closures=0 if recovering else ceil(self.repair_remaining / count),
                     max_endpoints=limit,
                     intermediate_pose=lambda name, mol, p=p: self._bridge(p, name, mol),
                 )
@@ -369,6 +370,8 @@ class Search:
                 if self._compute(job, n, records):
                     endpoints -= len(job.endpoints)
                     edges -= len(job.edges)
+                    overhead = len(job.edges) - len(job.endpoints)
+                    self.repair_remaining = max(0, self.repair_remaining - overhead)
                 elif not recovering and (survivors := surviving_endpoints(job)):
                     retry[pid] = survivors
                     queue[:0] = survivors
@@ -386,6 +389,7 @@ class Search:
         self.cores = {}
         cfg = self.config
         limits = fep_limits(cfg, remaining_edges=cfg.budget.max_rbfe_edges_total - len(self.edges))
+        self.repair_remaining = limits.repair_priority
         self.runtime.emit("generation", generation=n, parents=list(parents), limits=asdict(limits))
         queues = self._generate(n, parents, False, records)
         self._evaluate(

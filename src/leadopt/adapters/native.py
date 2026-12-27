@@ -18,7 +18,13 @@ from fastmapper.publication import digest, engine_lock
 from rdkit import Chem
 
 from leadopt.adapters.cufep import _audit
-from leadopt.adapters.fastmapper import _fixed_pose, assess_pairs, export_routes
+from leadopt.adapters.fastmapper import (
+    _fixed_pose,
+    assess_pairs,
+    closure_quality,
+    closure_targets,
+    export_routes,
+)
 from leadopt.adapters.results import ExpectedEdge, QCReport, read_summary
 from leadopt.config import Config
 
@@ -37,6 +43,7 @@ class NativePlan:
     rejected: dict[str, str]
     calculations: dict[str, tuple[str, str]]
     manifest_sha256: str
+    closures: tuple[tuple[str, str], ...] = ()
 
 
 def _key(value) -> str:
@@ -54,12 +61,57 @@ def _read(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _load(work: Path, request: str) -> NativePlan | None:
+def _primary_edges(paths):
+    return {frozenset(pair) for path in paths.values() for pair in pairwise(path)}
+
+
+def _closure_limit(paths, budget: int, allowance: int) -> int:
+    primary = len(_primary_edges(paths))
+    overhead = primary - len(paths)
+    return max(0, min(budget - primary, allowance - overhead))
+
+
+def _closures(paths, active, pocket, cfg, allowance):
+    """Use spare repair slots only for an independent check of a long primary route."""
+    limit = _closure_limit(paths, cfg.budget, allowance)
+    if not limit or not any(len(p) >= 3 for p in paths.values()):
+        return []
+    ids = sorted(paths)
+    pairs = [
+        (i, j)
+        for i, j in combinations(range(len(ids)), 2)
+        if closure_targets(paths, ids[i], ids[j])
+    ]
+    if not pairs:
+        return []
+    views = [_fixed_pose(name, active[name]) for name in ids]
+    rows, _, _ = assess_pairs(views, pairs, pocket, cfg)
+    options = []
+    for (i, j), row in rows.items():
+        if closure_quality(row, cfg):
+            a, b = ids[i], ids[j]
+            targets = closure_targets(paths, a, b)
+            options.append((-len(targets), -row["quality"], a, b))
+    verified = set()
+    chosen = []
+    for _, _, a, b in sorted(options):
+        targets = [k for k in closure_targets(paths, a, b) if k not in verified]
+        if targets:
+            chosen.append({"a": a, "b": b, "reason": "independent_path", "targets": targets})
+            verified.update(targets)
+            if len(chosen) == limit:
+                break
+    return chosen
+
+
+def _load(work: Path, request: str, config: Config) -> NativePlan | None:
     root = work / "map"
     data = _read(root / "leadopt-plan.json")
     if data["request"] != request:
         raise ValueError("Native plan inputs changed")
     if not data["paths"]:
+        if data.get("closures") or data["manifest_sha256"]:
+            raise ValueError("Unexpected closures or manifest without primary routes")
         return None
     if digest(root / "common/manifest.json") != data["manifest_sha256"]:
         raise ValueError("FastMapper manifest changed")
@@ -72,11 +124,39 @@ def _load(work: Path, request: str) -> NativePlan | None:
         poses[name] = mol
     paths = {endpoint: tuple(route) for endpoint, route in data["paths"].items()}
     edges = tuple((labels[e["a"]], labels[e["b"]]) for e in manifest["edges"])
-    needed = {frozenset(pair) for path in paths.values() for pair in pairwise(path)}
+    needed = _primary_edges(paths)
+    closures = []
+    verified = set()
+    qualities = {pair: e["quality"] for pair, e in zip(edges, manifest["edges"], strict=True)}
+    allowance = min(
+        data.get("repair_allowance", 0), config.rbfe.reserved_repair_edges_per_generation
+    )
+    limit = _closure_limit(paths, manifest["settings"]["budget"], allowance)
+    for row in data.get("closures", []):
+        a, b = row["a"], row["b"]
+        targets = [k for k in closure_targets(paths, a, b) if k not in verified]
+        if (
+            not targets
+            or row.get("targets") != targets
+            or row.get("reason") != "independent_path"
+            or len(closures) >= limit
+            or (a, b) not in qualities
+            or qualities[a, b] < config.mapping.hard_quality
+            or frozenset((a, b)) in needed
+        ):
+            raise ValueError("Unplanned or invalid verification closure")
+        needed.add(frozenset((a, b)))
+        closures.append((a, b))
+        verified.update(targets)
     originals = {entry["id"] for entry in manifest["ligands"].values() if not entry["intermediate"]}
     if (
-        originals != {data["parent"], *paths}
-        or any(p[0] != data["parent"] or p[-1] != target for target, p in paths.items())
+        manifest["alternatives"]
+        or len(poses) != len(labels)
+        or originals != {data["parent"], *paths}
+        or any(
+            not p or p[0] != data["parent"] or p[-1] != target or len(set(p)) != len(p)
+            for target, p in paths.items()
+        )
         or needed != {frozenset(pair) for pair in edges}
     ):
         raise ValueError("Planned routes do not match published edges")
@@ -90,6 +170,7 @@ def _load(work: Path, request: str) -> NativePlan | None:
         data["rejected"],
         calculations,
         data["manifest_sha256"],
+        tuple(closures),
     )
 
 
@@ -256,9 +337,12 @@ def plan(
     max_edges: int,
     intermediate_pose: Callable[[str, Chem.Mol], Chem.Mol | None],
     max_endpoints: int | None = None,
+    max_closures: int | None = None,
 ) -> NativePlan | None:
-    """Plan one parent in candidate priority order. Reopen an immutable plan on resume."""
-    if parent_id in candidates or max_edges < 0:
+    """Plan one parent in priority order. max_closures is the remaining repair
+    allowance before this job's intermediate overhead. Resume reopens the original plan.
+    """
+    if parent_id in candidates or max_edges < 0 or (max_closures is not None and max_closures < 0):
         raise ValueError("Invalid native planning inputs")
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -271,7 +355,7 @@ def plan(
     root = work / "map"
     with engine_lock(work, "plan"):
         if root.exists():
-            return _load(work, request)
+            return _load(work, request, config)
         limit = config.rbfe.max_new_endpoints_per_generation
         if max_endpoints is not None:
             limit = min(limit, max_endpoints)
@@ -293,6 +377,10 @@ def plan(
         paths, active, rejected = _select(
             parent_id, parent, candidates, pocket, cfg, limit, config, intermediate_pose, namespace
         )
+        allowance = config.rbfe.reserved_repair_edges_per_generation
+        if max_closures is not None:
+            allowance = min(allowance, max_closures)
+        closures = _closures(paths, active, pocket, cfg, allowance)
         with TemporaryDirectory(dir=work) as tmp:
             folder = Path(tmp) / "map"
             if paths:
@@ -303,6 +391,7 @@ def plan(
                     destination=folder,
                     paths=paths,
                     cfg=cfg,
+                    closures=tuple((c["a"], c["b"]) for c in closures),
                 )
             else:
                 folder.mkdir()
@@ -313,12 +402,14 @@ def plan(
                     "request": request,
                     "parent": parent_id,
                     "paths": paths,
+                    "closures": closures,
+                    "repair_allowance": allowance,
                     "rejected": rejected,
                     "manifest_sha256": digest(folder / "common/manifest.json") if paths else None,
                 },
             )
             folder.rename(root)
-        return _load(work, request)
+        return _load(work, request, config)
 
 
 def _verify_native(path: Path, expected: dict[tuple[str, str], ExpectedEdge]) -> None:
