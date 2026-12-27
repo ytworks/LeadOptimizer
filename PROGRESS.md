@@ -33,6 +33,12 @@ covers the development harness and CPU contracts.
 
 ## Change Log
 
+### 2026-12-27 — Start remaining GPU and release checks
+
+Extended the [active plan](docs/plans/2026-12-27-lead-optimization.md) for
+multi-generation validation, docking at scale, optional generation and
+release checks. Keep GPU validation separate from distribution.
+
 ### 2026-12-27 — Complete one real offline Docker search
 
 Verified [one full TYK2 edge](docs/engine-contracts.md) using three inputs
