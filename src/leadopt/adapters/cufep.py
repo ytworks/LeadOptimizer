@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 import networkx as nx
-from fastmapper.engines.cufep import _config, _effective, _validate_ligand
+from fastmapper.engines.cufep import _CHECK, _config, _effective, _validate_ligand
 from fastmapper.fep import _validated, load_bundle
 from fastmapper.publication import digest, engine_lock
 from rdkit import Chem
@@ -34,6 +34,16 @@ def _inventory(folder: Path, pairs: list[list[str]]) -> None:
     files = {"protein.pdb", "ligands.sdf", _CONFIG}
     if set(folder.glob("component-*.yaml")) != {folder / _CONFIG}:
         raise ValueError("Expected one cuFEP component")
+    # FastMapper hashes native inputs, but its two launchers are outside validated.json.
+    header = '#!/bin/sh\nset -eu\ncd "$(dirname "$0")"\n'
+    scripts = {
+        "run.sh": header + _CHECK + f"cufep rbfe run {_CONFIG}\n",
+        "analyze.sh": header + f"cufep rbfe analyze {_RUN}\n",
+    }
+    for name, expected in scripts.items():
+        path = folder / name
+        if path.is_symlink() or path.read_bytes() != expected.encode():
+            raise ValueError(f"Unexpected cuFEP launcher: {name}")
     for a, b in pairs:
         directory = f"{_RUN}/edges/{a}~{b}/prep"
         if {p.name for p in (folder / directory).iterdir()} != _PREP_FILES:
@@ -62,7 +72,11 @@ def _check_component(folder: Path, pairs: list[list[str]], mols: dict) -> str:
     if len(records) != len(mols):
         raise ValueError("Unexpected number of cuFEP ligands")
     for name, record in zip(sorted(mols), records, strict=True):
-        if record is None or record.GetProp("_Name") != name or record.HasProp("r_exp_dg"):
+        if (
+            record is None
+            or record.GetProp("_Name") != name
+            or any(record.HasProp(tag) for tag in ("r_exp_dg", "exp_dg", "dG_exp"))
+        ):
             raise ValueError(f"Unexpected cuFEP ligand record for {name}")
         _validate_ligand(mols[name], record)
     return shape

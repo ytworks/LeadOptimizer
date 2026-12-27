@@ -201,3 +201,24 @@ def test_rejects_non_neutral_charges_even_if_rehashed(root):
     )
     with pytest.raises(ValueError):
         validate_preparation(root, reserved=RESERVED)
+
+
+@pytest.mark.parametrize("tag", ["r_exp_dg", "exp_dg", "dG_exp"])
+def test_rejects_experimental_metadata_even_if_rehashed(root, tag):
+    folder = root / "cufep"
+    sdf = folder / "ligands.sdf"
+    sdf.write_text(sdf.read_text().replace("$$$$", f">  <{tag}>\n-7.5\n\n$$$$", 1))
+    path = folder / "validated.json"
+    checks = json.loads(path.read_text())
+    checks["ligands.sdf"] = _digest(sdf)
+    path.write_text(json.dumps(checks))
+    with pytest.raises(ValueError):
+        validate_preparation(root, reserved=RESERVED)
+
+
+@pytest.mark.parametrize("script", ["run.sh", "analyze.sh"])
+def test_rejects_launchers_targeting_other_components(root, script):
+    path = root / "cufep" / script
+    path.write_text(path.read_text().replace("0001", "0002"))
+    with pytest.raises(ValueError):
+        validate_preparation(root, reserved=RESERVED)
