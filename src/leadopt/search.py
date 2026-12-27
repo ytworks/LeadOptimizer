@@ -104,6 +104,13 @@ def _requeue(queue, targets, records):
     return pending
 
 
+def _recovery_helpers(job, survivors, queue, records):
+    """Keep unused shortlist poses in priority order. Virtual nodes have no queue entry."""
+    bridges = {k for target in survivors for k in job.paths[target][1:-1]}
+    bridges.difference_update(job.endpoints)
+    return tuple(k for k in queue if k in bridges and _unattempted(records[k]))
+
+
 class Search:
     audit = None
 
@@ -743,8 +750,10 @@ class Search:
                 work = self.out / "networks" / f"g{n:04d}-{wave}-{round_no:03d}-{pid}"
                 # A failed multi-edge preflight can still identify complete paths.
                 # Rebuild those once in isolation, with no optional new closures.
-                recovering = retry.pop(pid, ())
+                recovering, helpers = retry.pop(pid, ((), ()))
                 targets = recovering or tuple(queue)
+                if recovering:
+                    limit = min(limit, len(recovering))
                 origin, pose = pid, p.mol
                 blocked = self.audit.blocked if self.audit else set()
                 prefer_history = False
@@ -781,7 +790,8 @@ class Search:
                     receptor=self.receptor,
                     parent_id=origin,
                     parent=pose,
-                    candidates={k: records[k].candidate.mol for k in targets},
+                    candidates={k: records[k].candidate.mol for k in (*targets, *helpers)},
+                    helper_only=frozenset(helpers),
                     config=self.config,
                     max_edges=edge_cap,
                     audit=self.audit,
@@ -816,11 +826,11 @@ class Search:
                 for k in job.endpoints:
                     queue.remove(k)
                 for k, reason in job.rejected.items():
-                    if k in queue and reason != "allocation_limit":
+                    if reason in {"allocation_limit", "intermediate_only"}:
+                        continue
+                    if k in targets and k in queue:
                         queue.remove(k)
-                        # Only _record can confirm a helper's participation.
-                        if reason != "intermediate_only":
-                            records[k] = replace(records[k], fep_reason=reason)
+                        records[k] = replace(records[k], fep_reason=reason)
                 admitted = self._compute(job, n, records)
                 if not admitted and self.audit and (issues := failed_mappings(job)):
                     # No reservation has been made. Each retry must remove a
@@ -838,13 +848,17 @@ class Search:
                         if available < edges:
                             deferred.setdefault(pid, {})[k] = available
                 if admitted:
+                    # Only a committed route consumes a shortlisted bridge.
+                    queue[:] = [k for k in queue if job.rejected.get(k) != "intermediate_only"]
                     endpoints -= len(job.endpoints)
                     edges -= len(job.edges)
                     overhead = len(job.edges) - len(job.endpoints)
                     self.repair_remaining = max(0, self.repair_remaining - overhead)
                 elif not recovering and (survivors := surviving_endpoints(job)):
-                    retry[pid] = _requeue(queue, survivors, records)
-                    self.runtime.emit("preparation_replan", endpoints=retry[pid], parent=pid)
+                    pending = _requeue(queue, survivors, records)
+                    if pending:
+                        retry[pid] = pending, _recovery_helpers(job, pending, queue, records)
+                        self.runtime.emit("preparation_replan", endpoints=pending, parent=pid)
             round_no += 1
 
     def _verify_cycles(self, n, records, edge_limit):

@@ -14,16 +14,14 @@ seeds. Keep the generation's original parent for docking and RBFE.
 
 ## Current Status
 
-[Preflight recovery](docs/plans/2026-12-27-preflight-helpers.md) is in
-progress. Reproduce both lost shortlist positions and missing bridge poses
-after a preparation failure outside the mapping error list.
+[Preflight recovery](docs/plans/2026-12-27-preflight-helpers.md) is complete.
+Unused bridges retain their priority. Retried endpoints keep their bridge
+poses without promoting helpers. Both stereo modes passed 866 tests each
+including the separate TYK2 planning check. Six opt-in checks remain unrun.
 
-[Rescue follow-up](docs/plans/2026-12-27-rescue-followup.md) is complete.
-Replanning drops stale deferrals and provisional reasons. Uncharged rejected
-preflights no longer block CPU analysis. Screening counts molecules and
-generated bridge poses have the endpoint checks. Both stereo modes passed
-857 tests with six skips. Rebuilt image 9d85321 reproduced all seven saved
-edges without fresh MD. Docker passed 193 focused and 11 replay tests.
+[Rescue follow-up](docs/plans/2026-12-27-rescue-followup.md) cleared stale
+decisions, unblocked CPU analysis and fixed screening counts and pose checks.
+Image 9d85321 replayed seven edges and passed 193 focused and 11 replay tests.
 
 [Mapping rescue and the BioHop review](docs/plans/2026-12-27-mapping-rescue.md)
 are complete. Image 4bee5cd rescued all four archived TYK2 poses through
@@ -94,6 +92,13 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Recover prepared routes with their shortlisted bridges
+
+[Recovery tests](docs/plans/2026-12-27-preflight-helpers.md) verified
+the three-edge shared route, retry failures, CSV roles and ledger replay.
+Saved TYK2 results reproduced seven QC passes and all four output tables.
+No new MD or image build was performed.
 
 ### 2026-12-27 — Preserve shortlisted bridges after preparation failures
 
