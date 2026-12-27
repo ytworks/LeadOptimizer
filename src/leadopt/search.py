@@ -399,13 +399,17 @@ class Search:
                 for target in job.endpoints:
                     records[target] = replace(records[target], fep_reason="not_admitted")
             raise
-        except native.PreparationError as exc:
-            self.runtime.emit("preparation_rejected", reason=str(exc), endpoints=job.endpoints)
-            for target in job.endpoints:
-                records[target] = replace(records[target], fep_reason="preparation_rejected")
-            return False
-        except subprocess.CalledProcessError as exc:
-            self.errors.append(f"MD or analysis failed: {job.work.name} ({exc.returncode})")
+        except (subprocess.CalledProcessError, OSError, RuntimeError, ValueError) as exc:
+            # A failed process can belong to preparation, production or analysis.
+            # Only the committed path proves the MD attempt consumed the budget.
+            if not self._admitted(job, generation):
+                if not isinstance(exc, (native.PreparationError, subprocess.CalledProcessError)):
+                    raise
+                self.runtime.emit("preparation_rejected", reason=str(exc), endpoints=job.endpoints)
+                for target in job.endpoints:
+                    records[target] = replace(records[target], fep_reason="preparation_rejected")
+                return False
+            self.errors.append(f"MD or analysis failed: {job.work.name} ({exc})")
             report = QCReport((), {k: ("execution_failed",) for k in job.calculations})
         if error := getattr(report, "execution_error", None):
             self.errors.append(error)
@@ -693,10 +697,23 @@ class Search:
             self.result = finish_generation(
                 self.out, n, records.values(), previous=self.history, fit=fit, config=self.config
             )
-        except (BudgetStop, KeyboardInterrupt, RuntimeError, subprocess.CalledProcessError):
+        except (
+            BudgetStop,
+            KeyboardInterrupt,
+            RuntimeError,
+            OSError,
+            ValueError,
+            subprocess.CalledProcessError,
+        ):
             if records:
                 self._snapshot(n, records)
             raise
+        finally:
+            # Do not flag a transiently rejected bundle if isolated replanning
+            # recovered all of its endpoints. Unresolved failures stay visible.
+            failed = [k for k, r in records.items() if r.fep_reason == "preparation_rejected"]
+            if failed:
+                self.errors.append(f"Unresolved native preparation for {', '.join(failed)}")
         self.history[n] = self.result.records
         self._publish(fit)
         self.runtime.emit(

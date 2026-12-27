@@ -382,10 +382,44 @@ def test_partial_preparation_only_replans_complete_paths_once(
 
     monkeypatch.setattr(search.native, "execute", reject_bundle)
     monkeypatch.setattr(search, "surviving_endpoints", lambda job: job.endpoints, raising=False)
-    result = _invoke(example.argv, capsys)
+    result = _invoke(example.argv, capsys, expected=3 if still_fails else 0)
     assert len(set(attempts)) == len(attempts) == 2
     assert result["budget_used"]["rbfe_edges"] == int(not still_fails)
     assert len(_rows(example.out / "generations/0001/fep.csv")) == int(not still_fails)
+    if still_fails:
+        assert any("preparation" in item.lower() for item in result["warnings"])
+
+
+def test_native_output_error_retains_charged_endpoint_and_no_promotion(
+    example, monkeypatch, capsys
+):
+    def bad_report(job, *, reserve, **kwargs):
+        reserve(job)
+        raise ValueError("invalid native summary")
+
+    monkeypatch.setattr(search.native, "execute", bad_report)
+    result = _invoke(example.argv, capsys, expected=3)
+    assert result["status"] == "partial" and result["n_final"] == 0
+    assert result["budget_used"]["rbfe_edges"] == 1
+    assert any("invalid native summary" in warning for warning in result["warnings"])
+    (edge,) = _rows(example.out / "edges.csv")
+    (row,) = _rows(example.out / "generations/0001/fep.csv")
+    assert row["fep_reason"] == edge["reason"] == "execution_failed"
+    assert row["selected"] == "0" and row["ddg_vs_seed"] == ""
+
+
+def test_failed_command_before_reservation_never_creates_fake_execution(
+    example, monkeypatch, capsys
+):
+    def fail(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, ["fastmapper-fep", "prepare"])
+
+    monkeypatch.setattr(search.native, "execute", fail)
+    result = _invoke(example.argv, capsys, expected=3)
+    assert result["budget_used"]["rbfe_edges"] == 0
+    assert not _rows(example.out / "edges.csv")
+    assert not _rows(example.out / "generations/0001/fep.csv")
+    assert _rows(example.out / "compounds.csv")[0]["fep_reason"] == "preparation_rejected"
 
 
 def test_verification_allowance_is_shared_across_parents_and_waves(tmp_path, monkeypatch):
