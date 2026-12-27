@@ -446,16 +446,54 @@ def execute(
                     raise ValueError("Unowned cuFEP output before reservation")
                 _write(launch, record)
             completed = job.work / "production.json"
+
+            def read_results() -> QCReport:
+                return read_summary(
+                    summary,
+                    expected=expected,
+                    protocol=protocol,
+                    require_sufficient_samples=config.rbfe.require_sufficient_samples,
+                )
+
             if not completed.exists():
+                previous = summary.stat() if summary.is_file() else None
                 reserve(job)
                 # Explicit logical indices force cuFEP to validate the whole
                 # UUID mask instead of silently scheduling on zero devices.
-                run(
-                    ["cufep", "rbfe", "run", path.name, "--gpus", ",".join(map(str, range(gpus)))],
-                    cwd=folder,
-                    stage="rbfe",
-                    gpus=gpus,
-                )
+                try:
+                    run(
+                        [
+                            "cufep",
+                            "rbfe",
+                            "run",
+                            path.name,
+                            "--gpus",
+                            ",".join(map(str, range(gpus))),
+                        ],
+                        cwd=folder,
+                        stage="rbfe",
+                        gpus=gpus,
+                    )
+                except subprocess.CalledProcessError as error:
+                    # Exit 1 can mean either a fatal CLI error or a completed
+                    # network with failed jobs. cuFEP publishes via os.replace.
+                    # Never accept a previous invocation's summary on resume.
+                    if (
+                        error.returncode != 1
+                        or summary.is_symlink()
+                        or not summary.is_file()
+                        or (previous is not None and os.path.samestat(previous, summary.stat()))
+                    ):
+                        raise
+                    try:
+                        partial = read_results()
+                    except (OSError, TypeError, ValueError) as invalid:
+                        raise error from invalid
+                    if partial.execution_error is None:
+                        raise
+                    # Keep the run's own exclusions. Do not mark it complete
+                    # or analyze older leg files in place of the failed legs.
+                    return partial
                 _write(completed, {"summary_sha256": digest(summary)})
             if _read(completed) != {"summary_sha256": digest(summary)}:
                 raise ValueError("cuFEP summary changed after production")
@@ -469,9 +507,4 @@ def execute(
                 "summary_sha256": digest(summary)
             }:
                 raise ValueError("Unexpected analysis summary")
-            return read_summary(
-                summary,
-                expected=expected,
-                protocol=protocol,
-                require_sufficient_samples=config.rbfe.require_sufficient_samples,
-            )
+            return read_results()

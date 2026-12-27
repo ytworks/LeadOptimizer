@@ -25,6 +25,7 @@ class ExpectedEdge:
 class QCReport:
     observations: tuple[Observation, ...]
     rejected: dict[str, tuple[str, ...]]
+    execution_error: str | None = None
 
 
 # cuFEP rbfe.run.edge_result reports one scalar per leg in a repeat but
@@ -139,6 +140,46 @@ def _check_expected(expected: Mapping[tuple[str, str], ExpectedEdge]) -> None:
         raise ValueError("Expected a nonempty, unambiguous engine-to-pose mapping")
 
 
+def _failed_legs(summary, rows, expected) -> dict[tuple[str, str], list[str]]:
+    """Cross-check cuFEP rbfe.run.failed_jobs against edge_result's missing legs."""
+    failures = summary.get("failed_in_this_run", [])
+    if not isinstance(failures, list) or not all(isinstance(line, str) for line in failures):
+        raise ValueError("Malformed cuFEP failed_in_this_run")
+    if not failures:
+        return {}
+    ligands = summary.get("ligands")
+    if (
+        rows.keys() != expected.keys()
+        or not isinstance(ligands, list)
+        or sorted(ligands) != sorted({name for pair in expected for name in pair})
+    ):
+        raise ValueError("Partial summary does not cover the reserved network")
+    errors = {}
+    for line in failures:
+        # The pinned protocol has a single repeat and tags failures as
+        # L00001~L00002/r0/solvent: <reason>. Failed legs never supply ddG.
+        tag, _, reason = line.partition(": ")
+        unit, repeat, leg = tag.split("/")
+        pair = tuple(unit.split("~"))
+        if pair not in rows or repeat != "r0" or leg not in ("complex", "solvent") or not reason:
+            raise ValueError(f"Unexpected cuFEP failure: {line}")
+        row = rows[pair]
+        repeats = row.get("repeats")
+        if (
+            "ddg" in row
+            or not isinstance(repeats, list)
+            or len(repeats) != 1
+            or not isinstance(repeats[0], dict)
+            or repeats[0].get("repeat") != 0
+            or "ddg" in repeats[0]
+            or not isinstance(repeats[0].get("missing"), list)
+            or leg not in repeats[0]["missing"]
+        ):
+            raise ValueError(f"Failure conflicts with cuFEP edge {unit}")
+        errors.setdefault(pair, []).append(line)
+    return errors
+
+
 def read_summary(
     path: Path,
     *,
@@ -168,6 +209,7 @@ def read_summary(
             raise ValueError(f"Duplicate or inconsistent cuFEP edge {a}~{b}")
         rows[a, b] = row
 
+    failures = _failed_legs(summary, rows, expected)
     observations = []
     rejected = {}
     for pair, planned in sorted(expected.items()):
@@ -176,7 +218,7 @@ def read_summary(
             rejected[key] = ("missing_edge",)
             continue
         row = rows[pair]
-        reasons = _failure_reasons(row)
+        reasons = _failure_reasons(row) + failures.get(pair, [])
         if summary.get("inconsistent_edges"):
             reasons.append(f"inconsistent_edges:{summary['inconsistent_edges']}")
         if reasons:
@@ -194,4 +236,5 @@ def read_summary(
             rejected[key] = tuple(reasons)
             continue
         observations.append(Observation(key, planned.a, planned.b, edge.ddg, edge.se, protocol))
-    return QCReport(tuple(observations), rejected)
+    error = "cuFEP failed legs: " + "; ".join(summary["failed_in_this_run"]) if failures else None
+    return QCReport(tuple(observations), rejected, error)

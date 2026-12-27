@@ -256,3 +256,98 @@ def test_readback_runs_in_isolated_cufep_environment(tmp_path, monkeypatch, stat
             native._verify_native(config, expected)
     else:
         native._verify_native(config, expected)
+
+
+@pytest.fixture
+def partial_run(inputs, monkeypatch):
+    inputs["candidates"]["D"] = posed("Brc1ccc(Br)cc1")
+    inputs.update(max_edges=2, config=Config(mapping={"intermediates": "off"}))
+    job = native.plan(**inputs)
+    assert job.edges == (("P", "C"), ("P", "D"))
+    root = job.work / "map"
+    prepare(root, "cufep", adapter_class=FakeAdapter, smoke=True)
+    monkeypatch.setattr(native, "_verify_native", lambda *_: None)
+    data = {
+        "ligands": ["L00001", "L00002", "L00003"],
+        "edges": [
+            edge("L00001", "L00002"),
+            {
+                "edge": "L00001~L00003",
+                "ligand_a": "L00001",
+                "ligand_b": "L00003",
+                "repeats": [{"repeat": 0, "missing": ["solvent"]}],
+            },
+        ],
+        "failed_in_this_run": ["L00001~L00003/r0/solvent: worker stopped"],
+    }
+    return job, inputs["config"], data
+
+
+def test_failed_job_preserves_valid_sibling_only_when_fresh_and_can_resume(partial_run):
+    job, config, data = partial_run
+    summary = job.work / "map/cufep/runs/0001/summary.json"
+    charged = set()
+    calls = []
+
+    def run(argv, *, stage, **_):
+        calls.append(stage)
+        if stage == "rbfe":
+            if calls.count("rbfe") == 2:
+                # A CLI fatal error must never look like a second partial result.
+                raise subprocess.CalledProcessError(1, argv)
+            pending = summary.with_suffix(".tmp")
+            pending.write_text(json.dumps(data))
+            pending.replace(summary)
+            if data["failed_in_this_run"]:
+                raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def reserve(active):
+        charged.update(active.calculations)
+
+    kwargs = {"config": config, "protocol": "v1", "run": run, "reserve": reserve}
+    report = native.execute(job, **kwargs)
+    assert report.execution_error and "worker stopped" in report.execution_error
+    (good,) = report.observations
+    assert (good.a, good.b) == ("P", "C")
+    failed = next(k for k, pair in job.calculations.items() if pair == ("P", "D"))
+    assert "solvent" in " ".join(report.rejected[failed])
+    assert not (job.work / "production.json").exists()
+    assert not (job.work / "analysis.json").exists()
+    with pytest.raises(subprocess.CalledProcessError):
+        native.execute(job, **kwargs)
+    data["edges"][1] = edge("L00001", "L00003")
+    data["failed_in_this_run"] = []
+    recovered = native.execute(job, **kwargs)
+    assert recovered.execution_error is None and len(recovered.observations) == 2
+    assert len(charged) == 2
+    assert calls == ["rbfe", "rbfe", "rbfe", "analyze"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["empty", "wrong_leg", "unplanned", "stale_value", "ligands", "missing_edge", "exit2"],
+)
+def test_rejects_inconsistent_or_non_leg_failure_summary(partial_run, invalid):
+    job, config, data = partial_run
+    if invalid == "empty":
+        data["failed_in_this_run"] = []
+    elif invalid == "wrong_leg":
+        data["failed_in_this_run"] = ["L00001~L00003/r0/complex: error"]
+    elif invalid == "unplanned":
+        data["failed_in_this_run"] = ["L00002~L00003/r0/solvent: error"]
+    elif invalid == "stale_value":
+        data["edges"][1] = edge("L00001", "L00003")
+    elif invalid == "ligands":
+        data["ligands"].append("L00004")
+    elif invalid == "missing_edge":
+        data["edges"].pop(0)
+
+    def run(argv, *, stage, cwd, **_):
+        assert stage == "rbfe"
+        (cwd / "runs/0001/summary.json").write_text(json.dumps(data))
+        raise subprocess.CalledProcessError(2 if invalid == "exit2" else 1, argv)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        native.execute(job, config=config, protocol="v1", run=run, reserve=lambda _: None)
+    assert not (job.work / "production.json").exists()
