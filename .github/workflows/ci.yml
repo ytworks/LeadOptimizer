@@ -50,5 +50,12 @@ jobs:
         env:
           PYTHONPATH: .engines/FastMapper/src
         run: |
-          .venv/bin/ruff check src tests/contracts
+          .venv/bin/ruff check src tests/contracts tests/integration
+          .venv/bin/ruff format --check src tests/contracts tests/integration
           .venv/bin/python -m pytest -q tests/contracts
+      - name: Check legacy stereo in the FastMapper environment
+        env:
+          PYTHONPATH: .engines/FastMapper/src
+          RDK_USE_LEGACY_STEREO_PERCEPTION: "1"
+        run: |
+          .venv/bin/python -m pytest -q tests/contracts/test_fastmapper.py tests/contracts/test_pose_handoff.py tests/contracts/test_preparation.py

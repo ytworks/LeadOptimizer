@@ -19,11 +19,23 @@ The installed leadopt schema command validates the v1 YAML example.
 FastMapper's native preparation inventory is checked against reserved edges
 using simulated cuFEP systems. Native preparation, combined GPU execution
 and analysis on newly computed results have not been tested.
-The progress check and unit tests passed locally with Python 3.9.6.
+The SQLite docking ledger and YAML quotas passed a 30,000-slot allocation
+test. The network fit, promotion rules and three CSV views per generation
+passed synthetic replay. All 225 local tests passed with one native GPU test
+skipped. The 39 FastMapper-related tests also passed with legacy stereo.
+Next integrate real generation, docking, intermediate routing, MD admission,
+GPU execution and resume in leadopt run. No image has been released.
 The SessionStart command was tested in a shell, outside Claude Code.
 The [CI workflow](.github/workflows/ci.yml) runs both checks on pull requests and pushes to main.
 
 ## Change Log
+
+### 2026-12-27 — Verify selection and CSV output
+
+[Draft PR](https://github.com/ytworks/LeadOptimizer/pull/2) checks the latest
+seed-relative evidence while keeping historical template flags. CPU replay
+of existing cuFEP TYK2 and A2A summaries accepted 36 of 43 edges, excluded
+six using another backend and held one for low sample count.
 
 ### 2026-12-27 — Dock all generated proposals and report each generation
 
