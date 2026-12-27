@@ -13,13 +13,22 @@ Started the [lead optimization plan](docs/plans/2026-12-27-lead-optimization.md)
 The CPU tests use the pinned RDKit 2026.09.3 stack. TYK2 descriptors and
 the final and target constraint calculations pass locally. Shared SDF
 selection and the pinned FastMapper export and reload pass CPU tests.
-Next verify the cuFEP preparation contract and native preparation.
-The combined GPU run and analysis have not been tested.
+The installed leadopt schema command validates the v1 YAML example.
+FastMapper's native preparation inventory is checked against reserved edges
+using simulated cuFEP systems. Native preparation, combined GPU execution
+and analysis on newly computed results have not been tested.
 The progress check and unit tests passed locally with Python 3.9.6.
 The SessionStart command was tested in a shell, outside Claude Code.
 The [CI workflow](.github/workflows/ci.yml) runs both checks on pull requests and pushes to main.
 
 ## Change Log
+
+### 2026-12-27 — Audit the prepared network before any production run
+
+Added [preparation checks](src/leadopt/adapters/cufep.py) to the
+[plan](docs/plans/2026-12-27-lead-optimization.md). Tests reject substitutions,
+missing checksums, non-neutral charges and inconsistent endpoint mappings.
+An opt-in TYK2 test covers native preparation on CUDA hardware.
 
 ### 2026-12-27 — Preserve the selected pose through FastMapper
 
