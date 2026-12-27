@@ -86,4 +86,10 @@ def test_real_tyk2_intermediate_plan_and_optional_preflight(tmp_path):
             native.execute(job, config=cfg, protocol="preflight-only", run=runtime, reserve=guard)
     assert (job.work / "map/cufep/validated.json").is_file()
     assert not (job.work / "production.json").exists()
-    assert not (job.work / "map/cufep/runs").exists()
+    # Native preparation creates runs/ for its own checks. Audit process
+    # launches and production results, including an interrupted MD invocation.
+    events = (json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines())
+    started = [event["stage"] for event in events if event.get("status") == "starting"]
+    assert started.count("prepare") == 1
+    assert not {"rbfe", "analyze"}.intersection(started)
+    assert not (job.work / "map/cufep/runs/0001/summary.json").exists()
