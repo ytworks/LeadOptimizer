@@ -86,7 +86,11 @@ def _underfunded_paths(targets, job, edge_cap):
 
 
 class Search:
-    def __init__(self, out: Path, config, runtime, seed, core, box, receptor, protocol):
+    audit = None
+
+    def __init__(
+        self, out: Path, config, runtime, seed, core, box, receptor, protocol, *, audit=None
+    ):
         self.out, self.config, self.runtime = out, config, runtime
         self.seed = Parent("seed", seed, core, "")
         self.box, self.receptor, self.protocol = box, receptor, protocol
@@ -98,6 +102,7 @@ class Search:
         self.seen = {canonical(seed)}
         self.other_origins = set()
         self.seed_pools = {}
+        self.audit = audit
         self.errors = []
         self.result = None
         self.files = {}
@@ -723,10 +728,13 @@ class Search:
                     candidates={k: records[k].candidate.mol for k in targets},
                     config=self.config,
                     max_edges=edge_cap,
+                    audit=self.audit,
+                    excluded=self.audit.blocked if self.audit else (),
                     max_closures=0 if recovering else ceil(self.repair_remaining / count),
                     max_endpoints=limit,
                     intermediate_pose=lambda name, mol, p=p: self._bridge(p, name, mol),
                 )
+                reasons = self.audit.collect(work, records) if self.audit else {}
                 if job is None:
                     if (
                         not recovering
@@ -737,7 +745,9 @@ class Search:
                     ):
                         deferred.setdefault(pid, {}).update(dict.fromkeys(targets, share))
                     for k in targets:
-                        records[k] = replace(records[k], fep_reason="no_feasible_path")
+                        records[k] = replace(
+                            records[k], fep_reason=reasons.get(k, "no_feasible_path")
+                        )
                         queue.remove(k)
                     continue
                 if not job.endpoints or not set(job.endpoints) <= set(targets):
@@ -800,18 +810,23 @@ class Search:
             if not via:
                 continue
             self._verification_attempts.add((n, target))
+            work = self.out / "networks" / f"g{n:04d}-verify-{key([via, target])[:24]}"
             job = native.plan(
-                self.out / "networks" / f"g{n:04d}-verify-{key([via, target])[:24]}",
+                work,
                 receptor=self.receptor,
                 parent_id=via,
                 parent=anchors[via],
                 candidates={target: child},
                 config=self.config,
                 max_edges=1,
+                audit=self.audit,
+                excluded=self.audit.blocked if self.audit else (),
                 max_endpoints=1,
                 max_closures=0,
                 intermediate_pose=lambda *_: None,
             )
+            if self.audit:
+                self.audit.collect(work, records)
             if job is None:
                 continue
             if (
@@ -902,6 +917,8 @@ class Search:
             biohop=self.config.biohop.enabled,
         )
         self.files["generations"] = "generations"
+        if self.audit:
+            self.files.update(self.audit.publish(self.out))
         if self.config.biohop.enabled:
             n = max(self.result.files)
             pools = [pool for (generation, _), pool in self.seed_pools.items() if generation == n]

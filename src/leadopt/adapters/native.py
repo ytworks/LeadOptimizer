@@ -73,7 +73,7 @@ def _closure_limit(paths, budget: int, allowance: int) -> int:
     return max(0, min(budget - primary, allowance - overhead))
 
 
-def _closures(paths, active, pocket, cfg, allowance):
+def _closures(paths, active, pocket, cfg, allowance, blocked=()):
     """Use spare repair slots only for an independent check of a long primary route."""
     limit = _closure_limit(paths, cfg.budget, allowance)
     if not limit or not any(len(p) >= 3 for p in paths.values()):
@@ -82,7 +82,7 @@ def _closures(paths, active, pocket, cfg, allowance):
     pairs = [
         (i, j)
         for i, j in combinations(range(len(ids)), 2)
-        if closure_targets(paths, ids[i], ids[j])
+        if frozenset((ids[i], ids[j])) not in blocked and closure_targets(paths, ids[i], ids[j])
     ]
     if not pairs:
         return []
@@ -186,6 +186,7 @@ def _repair(
     remaining,
     helper,
     existing,
+    blocked=(),
 ):
     """FastMapper proposes chemical structures. Only redocked poses enter choose()."""
     mols = [poses[parent_id], poses[target]]
@@ -194,27 +195,42 @@ def _repair(
         mols, network.components(2, direct), {(0, 1): row}, direct, cfg, {0, 1}
     )
     names = [parent_id, target]
-    for smiles in sorted(proposed):
-        if smiles in existing:
-            continue
-        name = helper(smiles)
-        if name is not None:
+
+    def add(name):
+        if name is not None and name not in names:
             names.append(name)
             mols.append(poses[name])
-    if len(names) == 2:
+
+    def choose():
+        if len(names) == 2:
+            return None
+        pairs = list(combinations(range(len(names)), 2))
+        rows, _, _ = assess_pairs(mols, pairs, pocket, cfg)
+        quality = {
+            (i, j): r["quality"]
+            for (i, j), r in rows.items()
+            if "quality" in r and frozenset((names[i], names[j])) not in blocked
+        }
+        sources = {i: {(0, 1)} for i in range(2, len(names))}
+        _, decisions = intermediates.choose(2, quality, sources, remaining, cfg)
+        for decision in decisions:
+            route = tuple(names[i] for i in decision["path"])
+            if route[0] == target:
+                route = route[::-1]
+            if route[0] == parent_id and route[-1] == target:
+                return route
         return None
-    pairs = list(combinations(range(len(names)), 2))
-    rows, _, _ = assess_pairs(mols, pairs, pocket, cfg)
-    quality = {pair: r["quality"] for pair, r in rows.items() if "quality" in r}
-    sources = {i: {(0, 1)} for i in range(2, len(names))}
-    _, decisions = intermediates.choose(2, quality, sources, remaining, cfg)
-    for decision in decisions:
-        route = tuple(names[i] for i in decision["path"])
-        if route[0] == target:
-            route = route[::-1]
-        if route[0] == parent_id and route[-1] == target:
-            return route
-    return None
+
+    # A later proposal may be exactly the molecule FastMapper would synthesize.
+    # Use its QC-passing pose without another docking or a second structure ID.
+    for text in sorted(proposed):
+        add(existing.get(text))
+    if ready := choose():
+        return ready
+    for text in sorted(proposed):
+        if text not in existing:
+            add(helper(text))
+    return choose()
 
 
 def _select(
@@ -227,10 +243,11 @@ def _select(
     config,
     intermediate_pose,
     namespace,
+    blocked=(),
 ):
     poses = {parent_id: parent}
     views = {parent_id: _fixed_pose(parent_id, parent)}
-    existing = {atoms.identity(views[parent_id])}
+    existing = {atoms.identity(views[parent_id]): parent_id}
     rejected = {}
     paths = {}
     helpers = {}
@@ -277,13 +294,13 @@ def _select(
             rejected[name] = str(exc)
             continue
         views[name], poses[name] = view, mol
-        existing.add(atoms.identity(view))
+        existing[atoms.identity(view)] = name
     used = set()
     for target in candidates:
         if target in rejected:
             continue
         remaining = cfg.budget - len(used)
-        if remaining < 1 or len(paths) >= limit:
+        if len(paths) >= limit:
             rejected[target] = "allocation_limit"
             continue
         # Every selected prefix is already paid for, even when it ends
@@ -292,10 +309,21 @@ def _select(
         for path in paths.values():
             for i, name in enumerate(path[1:], 1):
                 prefixes.setdefault(name, path[: i + 1])
-        anchors = list(prefixes)
+        if target in prefixes:
+            paths[target] = prefixes[target]
+            continue
+        if remaining < 1:
+            rejected[target] = "allocation_limit"
+            continue
+        anchors = [k for k in prefixes if len(prefixes[k]) <= 1 + cfg.max_intermediates_per_path]
         mols = [*(views[k] for k in anchors), views[target]]
         pairs = [(i, len(anchors)) for i in range(len(anchors))]
         rows, _, _ = assess_pairs(mols, pairs, pocket, cfg)
+        for i, anchor in enumerate(anchors):
+            if frozenset((anchor, target)) in blocked:
+                row = rows[i, len(anchors)]
+                row.pop("quality", None)
+                row["reason"] = "native_mapping_mismatch"
         direct = rows[0, len(anchors)]
         route = (parent_id, target) if "quality" in direct else None
         minimum = anchor_quality_floor(direct.get("quality"), cfg)
@@ -311,7 +339,16 @@ def _select(
             elif remaining >= 2 and cfg.intermediates != "off":
                 route = (
                     _repair(
-                        parent_id, target, views, direct, cfg, pocket, remaining, helper, existing
+                        parent_id,
+                        target,
+                        views,
+                        direct,
+                        cfg,
+                        pocket,
+                        remaining,
+                        helper,
+                        existing,
+                        blocked,
                     )
                     or route
                 )
@@ -328,6 +365,8 @@ def _select(
         paths[target] = route
         used.update(needed)
     selected = {name: poses[name] for route in paths.values() for name in route}
+    for name in selected.keys() & candidates.keys() - paths.keys():
+        rejected[name] = "intermediate_only"
     return paths, selected, rejected
 
 
@@ -343,6 +382,8 @@ def plan(
     intermediate_pose: Callable[[str, Chem.Mol], Chem.Mol | None],
     max_endpoints: int | None = None,
     max_closures: int | None = None,
+    audit: Callable | None = None,
+    excluded=(),
 ) -> NativePlan | None:
     """Plan one parent in priority order. max_closures is the remaining repair
     allowance before this job's intermediate overhead. Resume reopens the original plan.
@@ -356,7 +397,13 @@ def plan(
     ]
     receptor_hash = digest(receptor)
     settings = config.model_dump(mode="json")
-    request = _key([receptor_hash, signature, settings])
+    blocked = {frozenset(e) for e in excluded}
+    identity = [receptor_hash, signature, settings]
+    if audit is not None:
+        identity.extend(
+            [max_edges, max_endpoints, max_closures, sorted(sorted(e) for e in blocked)]
+        )
+    request = _key(identity)
     # Admission is rechecked by the ledger even when the remaining budget
     # changed after a crash between reservation and recording the result.
     root = work / "map"
@@ -383,41 +430,66 @@ def plan(
         # A helper's docking seed and ledger entry depend on its ID. Bind
         # them to the same parent pose even if the shortlist changes.
         namespace = _key([receptor_hash, signature[0], settings])
-        paths, active, rejected = _select(
-            parent_id, parent, candidates, pocket, cfg, limit, config, intermediate_pose, namespace
-        )
         allowance = config.rbfe.reserved_repair_edges_per_generation
         if max_closures is not None:
             allowance = min(allowance, max_closures)
-        closures = _closures(paths, active, pocket, cfg, allowance)
-        with TemporaryDirectory(dir=work) as tmp:
-            folder = Path(tmp) / "map"
-            if paths:
-                export_routes(
-                    active,
-                    parent_id=parent_id,
-                    receptor=receptor,
-                    destination=folder,
-                    paths=paths,
-                    cfg=cfg,
-                    closures=tuple((c["a"], c["b"]) for c in closures),
-                )
-            else:
-                folder.mkdir()
-            _write(
-                folder / "leadopt-plan.json",
-                {
-                    "id": _key([work.name, request]),
-                    "request": request,
-                    "parent": parent_id,
-                    "paths": paths,
-                    "closures": closures,
-                    "repair_allowance": allowance,
-                    "rejected": rejected,
-                    "manifest_sha256": digest(folder / "common/manifest.json") if paths else None,
-                },
+        failures = []
+        cache = {}
+
+        def dock(name, mol):
+            if name not in cache:
+                cache[name] = intermediate_pose(name, mol)
+            return cache[name]
+
+        # Only publish a bundle that passes in its actual engine order. Every
+        # retry removes at least one edge from this finite graph.
+        while True:
+            paths, active, rejected = _select(
+                parent_id, parent, candidates, pocket, cfg, limit, config, dock, namespace, blocked
             )
-            folder.rename(root)
+            closures = _closures(paths, active, pocket, cfg, allowance, blocked)
+            with TemporaryDirectory(dir=work) as tmp:
+                folder = Path(tmp) / "map"
+                if paths:
+                    export_routes(
+                        active,
+                        parent_id=parent_id,
+                        receptor=receptor,
+                        destination=folder,
+                        paths=paths,
+                        cfg=cfg,
+                        closures=tuple((c["a"], c["b"]) for c in closures),
+                    )
+                    if audit is not None and (issues := audit(folder)):
+                        for issue in issues:
+                            pair = frozenset((issue["a"], issue["b"]))
+                            if pair in blocked or pair not in _primary_edges(paths) | {
+                                frozenset((c["a"], c["b"])) for c in closures
+                            }:
+                                raise ValueError("Unexpected rejected mapping edge")
+                            blocked.add(pair)
+                            failures.append(issue)
+                        continue
+                else:
+                    folder.mkdir()
+                _write(
+                    folder / "leadopt-plan.json",
+                    {
+                        "id": _key([work.name, request]),
+                        "request": request,
+                        "parent": parent_id,
+                        "paths": paths,
+                        "closures": closures,
+                        "repair_allowance": allowance,
+                        "rejected": rejected,
+                        **({"mapping_failures": failures} if audit is not None else {}),
+                        "manifest_sha256": digest(folder / "common/manifest.json")
+                        if paths
+                        else None,
+                    },
+                )
+                folder.rename(root)
+                break
         return _load(work, request, config)
 
 

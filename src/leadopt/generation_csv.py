@@ -89,6 +89,8 @@ _COLUMNS = (
     "fep_reused",
     "fep_attempt_ids",
     "fep_reason",
+    "direct_mapping_reason",
+    "mapping_rescued",
     "ddg_vs_parent",
     "se_vs_parent",
     "parent_qc",
@@ -137,6 +139,7 @@ class GenerationRecord:
     fep_attempt_ids: tuple[str, ...] = ()
     fep_reused: bool = False
     fep_reason: str = ""
+    direct_mapping_reason: str = ""
     is_template: bool = False
     raw_docking: tuple[DockingScore, ...] = ()
     edit_site: str = ""
@@ -206,7 +209,7 @@ def _row(
         raise ValueError("Cannot select a proposal without FEP evidence")
     if final and decision.final_failures:
         raise ValueError("Final flag conflicts with the latest network or constraints")
-    if not has_fep and decision.seed.ddg is not None:
+    if not has_fep and decision.seed.ddg is not None and record.fep_reason != "intermediate_only":
         raise ValueError("Missing FEP provenance for a connected pose")
     props = decision.properties
     reason = record.fep_reason
@@ -246,6 +249,16 @@ def _row(
         "fep_reused": int(record.fep_reused),
         "fep_attempt_ids": _array(record.fep_attempt_ids),
         "fep_reason": reason,
+        "direct_mapping_reason": record.direct_mapping_reason,
+        "mapping_rescued": int(
+            bool(
+                record.direct_mapping_reason
+                and len(record.fep_path) > 2
+                and has_fep
+                and not record.fep_reason
+                and decision.parent.status in {"checked", "unchecked"}
+            )
+        ),
         "ddg_vs_parent": decision.parent.ddg,
         "se_vs_parent": decision.parent.se,
         "parent_qc": decision.parent.status if has_fep else "",

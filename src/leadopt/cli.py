@@ -294,6 +294,7 @@ def _run(args, summary):
                     )
                 summary.update(status="dry_run", stop_reason="dry_run", preview_count=count)
             else:
+                from leadopt.adapters.mapping_audit import MappingAudit
                 from leadopt.search import Search
 
                 if runtime.pending_rbfe:
@@ -311,7 +312,17 @@ def _run(args, summary):
                 protocol = key(
                     [digest(receptor), versions, cfg.rbfe.protocol, "cupotential", "CUDA", False]
                 )
-                search = Search(out, cfg, runtime, seed, core, box, receptor, protocol)
+                search = Search(
+                    out,
+                    cfg,
+                    runtime,
+                    seed,
+                    core,
+                    box,
+                    receptor,
+                    protocol,
+                    audit=MappingAudit(runtime),
+                )
                 reason = search.run()
                 summary.update(status="completed", stop_reason=reason)
         except DiagnosticError as exc:
