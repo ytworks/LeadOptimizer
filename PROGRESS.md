@@ -20,12 +20,25 @@ CPU-only test. This does not measure full-scale GPU throughput.
 The combined Docker entrypoint docked 12 proposals and one control on CUDA.
 A read-only replay recovered all 12 raw candidate scores, nine accepted
 poses and the same one-edge FastMapper input. Both native systems passed
-validation. The solvent leg finished and the complex leg is sampling.
+validation. cuPotential ran both legs through analysis at the pinned
+production settings. The command exited successfully with one promoted
+template and no final hits. The fraction of sp3 carbons missed the lower
+bound. The completed-run resume returned identical JSON without rerunning MD.
+The rebuilt image verified cuPotential on all eight cards, passed 341 CPU
+contracts (one optional checkout missing) and reconstructed all three
+generation tables from read-only GPU evidence.
 FLOWR.ROOT, performance comparisons and release qualification remain open.
 No image has been published. The [CI workflow](.github/workflows/ci.yml)
 covers the development harness and CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Complete one real offline Docker search
+
+Verified [one full TYK2 edge](docs/engine-contracts.md) using three inputs
+and no external services. The [replay test](tests/integration/test_replay.py)
+reproduced all original CSV fields, with extra raw scores for rejected
+poses. This covers one generation and one edge, not a large GPU search.
 
 ### 2026-12-27 — Verify the native handoff on CUDA
 
