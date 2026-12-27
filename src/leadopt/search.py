@@ -512,9 +512,10 @@ class Search:
             self.errors.append(error)
         if recovering:
             self.runtime.pending_rbfe = None
-            if getattr(self.runtime, "analysis_only", None) == job.work:
+            recovery = getattr(self.runtime, "analysis_only", None)
+            if recovery and recovery.work == job.work:
                 # Publish the recovered evidence at the original budget stop.
-                raise BudgetStop("max_wall_hours")
+                raise BudgetStop(recovery.stop_reason)
         return True
 
     def _record(self, job, generation, records, report):

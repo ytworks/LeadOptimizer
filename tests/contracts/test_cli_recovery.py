@@ -150,6 +150,88 @@ def test_extra_analysis_time_cannot_restart_unfinished_md(example, monkeypatch, 
     assert example.calls == {"dock": 2, "execute": 1}
 
 
+@pytest.mark.parametrize(
+    ("target", "gpu_used", "wall_cap", "extra"),
+    [(1, 1, None, False), (2, 1.01, None, True), (2, 1, 2, False), (1, 1, 1, True)],
+)
+def test_gpu_exhaustion_recovers_only_interrupted_analysis(
+    example, monkeypatch, capsys, target, gpu_used, wall_cap, extra
+):
+    clock = [0.0]
+    monkeypatch.setattr(runtime, "time", type("Clock", (), {"monotonic": lambda: clock[0]}))
+    limits = "budget:\n  max_gpu_hours: 1"
+    if wall_cap:
+        limits += f"\n  max_wall_hours: {wall_cap}"
+    example.config.write_text(example.config.read_text().replace("budget:", limits))
+    original = search.native.execute
+    reports, analyses = {}, []
+    reason = "max_wall_hours" if wall_cap == 1 else "max_gpu_hours"
+
+    def execute(job, *, run, **kwargs):
+        if job.work not in reports:
+            reports[job.work] = original(job, run=run, **kwargs)
+            job.work.mkdir(parents=True)
+            (job.work / "production.json").write_text("{}")
+            if len(reports) == target:
+                run._account["gpu_hours"] = gpu_used
+                clock[0] = 3600
+                if target == 1:
+                    raise KeyboardInterrupt
+                raise OSError("analysis failed")
+        elif not (job.work / "analysis.json").exists():
+            analyses.append(job.work.name)
+            with pytest.raises(runtime.BudgetStop, match=reason):
+                run.check(1)
+            with pytest.raises(runtime.BudgetStop, match=reason):
+                run(["./run.sh"], cwd=job.work / "map/cufep", stage="rbfe", gpus=8)
+            run.check()
+        (job.work / "analysis.json").write_text("{}")
+        return reports[job.work]
+
+    monkeypatch.setattr(search.native, "execute", execute)
+    first = _invoke(example.argv, capsys, expected=3)
+    assert first["pending_rbfe"]["stage"] == "analysis"
+    assert first["stop_reason"] == ("interrupted" if target == 1 else "execution_failed")
+    monkeypatch.setattr(runtime.Runtime, "diagnose", lambda *_: pytest.fail("GPU probe"))
+    resume = [*example.argv, "--resume"]
+    if wall_cap == 1:
+        blocked = _invoke(resume, capsys, expected=3)
+        assert blocked["pending_rbfe"] == first["pending_rbfe"] and not analyses
+        assert blocked["stop_reason"] == "max_wall_hours"
+    result = _invoke([*resume, "--analysis-extra-hours", "0.1"] if extra else resume, capsys)
+    assert result["status"] == "completed" and result["stop_reason"] == reason
+    assert "pending_rbfe" not in result and analyses == [first["pending_rbfe"]["network"]]
+    assert result["generations_completed"] == target - 1
+    assert result["n_final"] == int(target == 2)
+    assert result["budget_used"]["gpu_hours"] == gpu_used
+    assert result["budget_used"]["rbfe_edges"] == target
+    assert example.calls == {"dock": target, "execute": target}
+    assert not _rows(example.out / "edges.csv")[-1]["reason"]
+    events = map(json.loads, (example.out / "events.jsonl").read_text().splitlines())
+    recovery = [e for e in events if e["stage"] == "resume_analysis"][-1]
+    granted = 0.1 if extra and wall_cap else 0
+    assert recovery["analysis_extra_hours"] == granted
+    assert result["budget_used"].get("analysis_extra_hours", 0) == granted
+    if extra and wall_cap is None:
+        assert any("--analysis-extra-hours" in warning for warning in result["warnings"])
+        assert "analysis_extra_hours" not in json.loads((example.out / "runtime.json").read_text())
+    assert _invoke(resume, capsys) == result
+    assert len(analyses) == 1
+
+
+def test_analysis_resume_uses_normal_path_while_both_budgets_remain(tmp_path):
+    cfg = Config(budget={"max_gpu_hours": 1})
+    work = tmp_path / "networks/g0001-first"
+    work.mkdir(parents=True)
+    (work / "production.json").write_text("{}")
+    with runtime.Runtime(tmp_path, cfg) as rt:
+        rt.resume_analysis(work, 0, previous_stop="interrupted")
+        assert rt.analysis_only is None
+        rt.check(1)
+        with pytest.raises(ValueError, match="wall limit"):
+            rt.resume_analysis(work, 0.1)
+
+
 def test_earlier_replay_timeout_preserves_pending_generation(example, monkeypatch, capsys):
     original = _interrupted(example, monkeypatch, capsys)
     paths = [example.out / file for file in ("compounds.csv", "edges.csv", "lineage.json")]
@@ -221,10 +303,11 @@ def test_frozen_partial_keeps_the_same_parent_on_replay(example, monkeypatch, ca
     assert example.calls["dock"] == 2
 
 
-def test_analysis_allowance_is_limited_to_one_cpu_script(tmp_path, monkeypatch):
+@pytest.mark.parametrize("wall_cap", [1, None])
+def test_analysis_allowance_is_limited_to_one_cpu_script(tmp_path, monkeypatch, wall_cap):
     clock = [0]
     monkeypatch.setattr(runtime, "time", type("Clock", (), {"monotonic": lambda: clock[0]}))
-    cfg = Config(budget={"max_wall_hours": 1, "max_gpu_hours": 1})
+    cfg = Config(budget={"max_wall_hours": wall_cap, "max_gpu_hours": 1})
     work = tmp_path / "networks/g0001-first"
     folder = work / "map/cufep"
     folder.mkdir(parents=True)
@@ -234,7 +317,7 @@ def test_analysis_allowance_is_limited_to_one_cpu_script(tmp_path, monkeypatch):
     script.write_text('#!/bin/sh\necho "${CUDA_VISIBLE_DEVICES}-analyzed"\n')
     script.chmod(0o755)
     with runtime.Runtime(tmp_path, cfg) as rt:
-        rt.resume_analysis(work, 0.01)
+        rt.resume_analysis(work, 0.01 if wall_cap else 0)
         for args, stage, cwd, gpus in (
             (["leadopt-flowr"], "generation_flowr", folder, 1),
             (["./analyze.sh"], "analyze", folder, 1),
@@ -247,12 +330,16 @@ def test_analysis_allowance_is_limited_to_one_cpu_script(tmp_path, monkeypatch):
         result = rt(["./analyze.sh"], cwd=folder, stage="analyze", gpus=0)
         assert result.stdout == "-analyzed\n"
         clock[0] = 36
-        with pytest.raises(runtime.BudgetStop):
-            rt(["./analyze.sh"], cwd=folder, stage="analyze", gpus=0)
+        if wall_cap:
+            with pytest.raises(runtime.BudgetStop):
+                rt(["./analyze.sh"], cwd=folder, stage="analyze", gpus=0)
+        else:
+            rt.check()
     assert rt.usage()["gpu_hours"] == 1
     assert rt.usage()["wall_hours"] == pytest.approx(1.01)
-    with runtime.Runtime(tmp_path, cfg) as again, pytest.raises(runtime.BudgetStop):
-        again.check()
+    if wall_cap:
+        with runtime.Runtime(tmp_path, cfg) as again, pytest.raises(runtime.BudgetStop):
+            again.check()
 
 
 @pytest.mark.parametrize(

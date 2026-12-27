@@ -206,18 +206,25 @@ def _run(args, summary):
             analysis = pending and pending["stage"] == "analysis"
             if extra and not analysis:
                 raise ValueError("No existing production result awaiting analysis")
-            if analysis and (extra or data["stop_reason"] == "max_wall_hours"):
+            if analysis:
                 network = pending["network"]
                 if not network or Path(network).name != network or network == "..":
                     raise ValueError("Invalid analysis network")
-                runtime.resume_analysis(out / "networks" / network, extra or 0)
+                runtime.resume_analysis(
+                    out / "networks" / network, extra or 0, previous_stop=data["stop_reason"]
+                )
         runtime.start_accounting()
         runtime.emit("inputs_checked", run_id=summary["run_id"])
-        if runtime.analysis_only:
+        if recovery := runtime.analysis_only:
+            if extra and not recovery.extra_hours:
+                summary["warnings"].append(
+                    "Ignoring --analysis-extra-hours because max_wall_hours is unlimited."
+                )
             runtime.emit(
                 "resume_analysis",
-                network=runtime.analysis_only.name,
-                analysis_extra_hours=extra or 0,
+                network=recovery.work.name,
+                analysis_extra_hours=recovery.extra_hours,
+                stop_reason=recovery.stop_reason,
             )
         search = None
         code = 0

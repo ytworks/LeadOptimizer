@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,6 +41,13 @@ class BudgetStop(Exception):
 
 class PendingExecution(RuntimeError):
     """An admitted calculation needs recovery before choosing any new parents."""
+
+
+@dataclass(frozen=True)
+class AnalysisRecovery:
+    work: Path
+    stop_reason: str
+    extra_hours: float
 
 
 def _visible(inventory: str, count: int) -> tuple[list[str], str]:
@@ -98,7 +106,7 @@ class Runtime:
         self._generation = None
         self.pending_rbfe = None
         self.replaying = False
-        self.analysis_only = None
+        self.analysis_only: AnalysisRecovery | None = None
         self._wall_cap = config.budget.max_wall_hours
 
     def __enter__(self):
@@ -143,18 +151,30 @@ class Runtime:
         self._accounting = True
         self._save()
 
-    def resume_analysis(self, work: Path, extra_hours: float):
-        """Grant only this invocation CPU time for one previously admitted network."""
-        if self._wall_cap is None or not (work / "production.json").is_file():
-            raise ValueError("Expected a wall limit and production output for analysis")
+    def resume_analysis(self, work: Path, extra_hours: float, *, previous_stop: str = ""):
+        """Restrict recovery to one CPU analysis when a limit prevents normal resume."""
+        if not (work / "production.json").is_file():
+            raise ValueError("Missing production result for pending analysis")
+        remaining = self._remaining()
+        gpu_spent = remaining["gpu_hours"] == 0
+        wall_stopped = previous_stop == "max_wall_hours" or remaining["wall_hours"] == 0
+        if not (gpu_spent or wall_stopped or extra_hours):
+            return
+        if not math.isfinite(extra_hours) or extra_hours < 0:
+            raise ValueError("Invalid extra analysis hours")
+        if self._wall_cap is None:
+            if not gpu_spent:
+                raise ValueError("Expected a wall limit for extra analysis hours")
+            extra_hours = 0.0
         if extra_hours:
             total = self._account.get("analysis_extra_hours", 0.0) + extra_hours
             cap = max(self._wall_cap, self._account["wall_hours"]) + extra_hours
-            if extra_hours <= 0 or not math.isfinite(total) or not math.isfinite(cap):
+            if not math.isfinite(total) or not math.isfinite(cap):
                 raise ValueError("Invalid extra analysis hours")
             self._account["analysis_extra_hours"] = total
             self._wall_cap = cap
-        self.analysis_only = work
+        reason = "max_gpu_hours" if gpu_spent and not wall_stopped else "max_wall_hours"
+        self.analysis_only = AnalysisRecovery(work, reason, extra_hours)
 
     def usage(self) -> dict:
         elapsed = 0 if self._start is None else (time.monotonic() - self._start) / 3600
@@ -205,7 +225,7 @@ class Runtime:
 
     def _deadline(self, gpus):
         if self.analysis_only is not None and gpus:
-            return 0, "max_wall_hours"
+            return 0, self.analysis_only.stop_reason
         limits = []
         for key, remaining in self._remaining().items():
             rate = gpus if key == "gpu_hours" else 1
@@ -321,10 +341,10 @@ class Runtime:
         if self.analysis_only is not None and (
             gpus
             or stage != "analyze"
-            or cwd != self.analysis_only / "map/cufep"
+            or cwd != self.analysis_only.work / "map/cufep"
             or argv != ["./analyze.sh"]
         ):
-            raise BudgetStop("max_wall_hours")
+            raise BudgetStop(self.analysis_only.stop_reason)
         if min(gpus, first_gpu) < 0 or first_gpu + gpus > len(self._uuids):
             raise DiagnosticError("Requested GPUs exceed the diagnosed inventory")
         check = self.check_rbfe if stage == "rbfe" else self.check
