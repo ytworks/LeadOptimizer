@@ -1,3 +1,43 @@
+### 2026-12-27 — Complete one real offline Docker search
+
+Verified [one full TYK2 edge](docs/engine-contracts.md) using three inputs
+and no external services. The [replay test](tests/integration/test_replay.py)
+reproduced all original CSV fields, with extra raw scores for rejected
+poses. This covers one generation and one edge, not a large GPU search.
+
+### 2026-12-27 — Verify the native handoff on CUDA
+
+The [draft](https://github.com/ytworks/LeadOptimizer/pull/2) now separates raw
+pose scores from accepted scores, preserves partial-generation reports and
+bounds verification closures across parents. The [readback](tests/integration/test_replay.py)
+checks recorded poses and edge identity without spending another GPU edge.
+
+### 2026-12-27 — Exercise leadopt run with three inputs
+
+Added a [Docker integration test](tests/integration/test_gpu_run.py) to the
+[draft](https://github.com/ytworks/LeadOptimizer/pull/2). The one-edge budget
+limits cost while preserving both legs and adaptive sampling. The runtime
+reserves time to stop cuFEP and MPS before charging an edge.
+
+### 2026-12-27 — Connect the runtime and Docker entrypoint
+
+Expanded the [plan](docs/plans/2026-12-27-lead-optimization.md) to distinguish
+Docker input checks and offline replay from native CUDA execution.
+
+### 2026-12-27 — Verify selection and CSV output
+
+[Draft PR](https://github.com/ytworks/LeadOptimizer/pull/2) checks the latest
+seed-relative evidence while keeping historical template flags. CPU replay
+of existing cuFEP TYK2 and A2A summaries accepted 36 of 43 edges, excluded
+six using another backend and held one for low sample count.
+
+### 2026-12-27 — Dock all generated proposals and report each generation
+
+Updated the [plan](docs/plans/2026-12-27-lead-optimization.md) after user feedback.
+Target up to 30,000 new proposals per generation across all parents.
+The 128 limit now sizes a docking batch. Each control, intermediate and
+retry counts toward the 200,000 total, including the last partial batch.
+
 ### 2026-12-27 — Audit the prepared network before any production run
 
 Added [preparation checks](src/leadopt/adapters/cufep.py) to the
