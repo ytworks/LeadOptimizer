@@ -12,8 +12,11 @@ FEP-executed CSVs per generation, retaining every screened proposal and reason.
 
 ## Current Status
 
-[PR #2 fixes](docs/plans/2026-12-27-pr2-review.md) are in progress. Use small
-CPU fixtures and recorded outputs for the 21 inline findings against f727569.
+[PR #2 fixes](docs/plans/2026-12-27-pr2-review.md) address all 21 inline findings
+against f727569. Both RDKit stereo modes passed 674 local CPU tests each, with
+five skips for CUDA or complete GPU recordings. The Docker tools stage passed
+an offline TYK2 preview and resume with identical JSON. These fixes have not
+been run on GPUs or at 30,000 proposals. No new MD was performed for this review.
 
 [Pre-docking screening](docs/plans/2026-12-27-predock-screening.md) is enabled
 by default. Candidate and intermediate rejections never start docking or MD.
@@ -35,7 +38,7 @@ new MD. Native preflight validated a separate two-edge intermediate route.
 All four FLOWR.ROOT modes ran on CUDA. Hybrid mode docked 24 proposals and
 stopped at the configured time budget before MD.
 
-The CPU suite passed 599 tests. It covers cycle quarantine, an independent
+Before PR review, the CPU suite passed 599 tests. It covers cycle quarantine, an independent
 verification edge, sparse generator recovery and parallel CSV equivalence.
 The 1/2/4 GPU docking pilot compared 512 proposals per layout. The user
 requested small development tests. We stopped the optional 30,000-candidate
@@ -50,6 +53,13 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Address all 21 PR review findings
+
+The [review fixes](docs/plans/2026-12-27-pr2-review.md) preserve stereo and
+attachment sites, check composite cycles, avoid repeat work and allow bounded
+CPU analysis after a timeout. Updated screening, ring sampling, parent selection,
+CPU allocation, runtime dependencies and CSV reuse. Production MD settings remain unchanged.
 
 ### 2026-12-27 — Start the PR review fixes
 
