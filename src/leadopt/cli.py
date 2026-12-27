@@ -4,10 +4,11 @@ import argparse
 import csv
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Sequence
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -85,6 +86,9 @@ def _prepare_inputs(args, cfg, out, summary):
             digest(inputs / k) != v for k, v in request["inputs"].items()
         ):
             raise ValueError("Input, settings or engine changed on resume")
+        for name, field in (("resolved.json", "settings"), ("versions.json", "versions")):
+            if key(json.loads((out / name).read_bytes())) != request[field]:
+                raise ValueError(f"Changed {name} on resume")
         summary["run_id"] = saved["run_id"]
     else:
         if manifest.exists() or inputs.exists():
@@ -121,6 +125,35 @@ def _prepare_inputs(args, cfg, out, summary):
     return seed, core, box, versions
 
 
+def _check_ledger(out, prior):
+    """A missing ledger must never silently open up a new set of compute slots."""
+    usage = prior.get("budget_used", {})
+    if prior or (out / "events.jsonl").exists():
+        times = json.loads((out / "runtime.json").read_bytes())
+        for name in ("wall_hours", "gpu_hours"):
+            if times[name] < usage.get(name, 0):
+                raise ValueError(f"Regressed {name} in runtime.json")
+    path = out / "state.sqlite"
+    if (
+        not path.exists()
+        and "rbfe_edges" not in usage
+        and not any(
+            (out / key).exists() for key in ("generation", "docking", "networks", "generations")
+        )
+    ):
+        return
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            (edges,) = db.execute("SELECT COUNT(*) FROM calculations").fetchone()
+            (docked,) = db.execute(
+                "SELECT COALESCE(SUM(admitted), 0) FROM docking_batches WHERE state='started'"
+            ).fetchone()
+    except sqlite3.Error as exc:
+        raise ValueError(f"Cannot read resume ledger state.sqlite: {exc}") from exc
+    if edges < usage.get("rbfe_edges", 0) or docked < usage.get("docking_evaluations", 0):
+        raise ValueError("Regressed compute counts in state.sqlite")
+
+
 def _run(args, summary):
     cfg = load_config(args.config)
     out = args.out.resolve()
@@ -128,9 +161,10 @@ def _run(args, summary):
         raise ValueError("No checkpoint to resume")
     if not args.resume and out.exists() and any(out.iterdir()):
         raise ValueError("Nonempty output directory. Choose a new directory or --resume")
-    with Runtime(out, cfg) as runtime:
+    with Runtime(out, cfg, defer_accounting=args.resume) as runtime:
         seed, core, box, versions = _prepare_inputs(args, cfg, out, summary)
         saved = out / "summary.json"
+        data = {}
         if args.resume and saved.exists():
             data = json.loads(saved.read_text())
             if data.get("run_id") != summary["run_id"]:
@@ -140,6 +174,9 @@ def _run(args, summary):
                     if digest(out / name) != expected:
                         raise ValueError(f"Output changed since completion: {name}")
                 return 0, data
+        if args.resume:
+            _check_ledger(out, data)
+        runtime.start_accounting()
         runtime.emit("inputs_checked", run_id=summary["run_id"])
         search = None
         code = 0
@@ -169,10 +206,7 @@ def _run(args, summary):
                 )
                 search = Search(out, cfg, runtime, seed, core, box, receptor, protocol)
                 reason = search.run()
-                if search.errors:
-                    code = 3
-                    summary["warnings"].extend(search.errors)
-                summary.update(status="partial" if code else "completed", stop_reason=reason)
+                summary.update(status="completed", stop_reason=reason)
                 summary["artifacts"].update(
                     {"environment.json": "environment.json", "receptor.pdb": "receptor.pdb"}
                 )
@@ -188,12 +222,20 @@ def _run(args, summary):
         except KeyboardInterrupt:
             summary.update(status="interrupted", stop_reason="interrupted")
             code = 3
-        except (subprocess.CalledProcessError, RuntimeError) as exc:
+        except Exception as exc:
+            if search is None and not isinstance(exc, (subprocess.SubprocessError, RuntimeError)):
+                raise
             code = 3 if search and search.history else 1
             summary.update(
                 status="partial" if code == 3 else "failed", stop_reason="execution_failed"
             )
             summary["warnings"].append(str(exc))
+            runtime.emit("execution_failed", reason=str(exc), exception=type(exc).__name__)
+        if search is not None and search.errors:
+            summary["warnings"].extend(search.errors)
+            if code == 0:
+                code = 3
+                summary["status"] = "partial"
         summary["budget_used"] = runtime.usage() if search is None else search.usage()
         if search is not None:
             summary["generations_completed"] = len(search.history)
@@ -211,6 +253,20 @@ def _run(args, summary):
                         "se_vs_seed": top.seed.se,
                         "unit": "kcal/mol",
                     }
+        # A retry may run out of time or fail diagnostics before replaying any
+        # generation. Keep the saved scientific results and all prior charges.
+        if data and (search is None or search.result is None):
+            for name in ("generations", "generations_completed", "n_final", "best"):
+                if name in data:
+                    summary[name] = data[name]
+            summary["artifacts"].update(data["artifacts"])
+            for name in ("rbfe_edges", "docking_evaluations"):
+                if name in data["budget_used"]:
+                    summary["budget_used"].setdefault(name, data["budget_used"][name])
+            if data["status"] == "partial" and not code:
+                summary["warnings"].extend(data["warnings"])
+                summary["status"] = "partial"
+                code = 3
         summary["warnings"] = list(dict.fromkeys(summary["warnings"]))
         runtime.emit("finished", status=summary["status"], reason=summary["stop_reason"])
         outputs = [out / k for k in summary["artifacts"].values() if (out / k).is_file()]

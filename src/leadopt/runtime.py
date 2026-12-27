@@ -79,8 +79,9 @@ def _interrupt(signum, frame):
 
 
 class Runtime:
-    def __init__(self, out: Path, config: Config):
+    def __init__(self, out: Path, config: Config, *, defer_accounting: bool = False):
         self.out = out.resolve()
+        self._accounting = not defer_accounting
         self.config = config
         self._state = self.out / "runtime.json"
         self._uuids = []
@@ -118,12 +119,18 @@ class Runtime:
 
     def __exit__(self, *args):
         try:
-            self._save()
+            if self._accounting:
+                self._save()
             self._start = None
         finally:
             if self._previous is not None:
                 signal.signal(signal.SIGTERM, self._previous)
             self._lock.close()
+
+    def start_accounting(self):
+        """Commit to this run only after validating its resume request under lock."""
+        self._accounting = True
+        self._save()
 
     def usage(self) -> dict:
         elapsed = 0 if self._start is None else (time.monotonic() - self._start) / 3600
