@@ -32,11 +32,18 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Read pinned mapping and docking revisions
+      - name: Read pinned generation, mapping and docking revisions
         id: mapper
         run: |
           jq -er '"ankyra=" + .repositories["ytworks/ankyra"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
           jq -er '"sha=" + .repositories["ytworks/FastMapper"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+          jq -er '"biohop=" + .repositories["ytworks/BioIsosterHopping"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          repository: ytworks/BioIsosterHopping
+          ref: ${{ steps.mapper.outputs.biohop }}
+          path: .engines/BioIsosterHopping
+          persist-credentials: false
       - uses: actions/checkout@v6
         with:
           repository: ytworks/FastMapper
@@ -55,14 +62,15 @@ jobs:
           uv sync --locked --no-dev --no-install-project
       - name: Check the runtime before adding development tools
         env:
-          PYTHONPATH: src:.engines/FastMapper/src
+          PYTHONPATH: src:.engines/FastMapper/src:.engines/BioIsosterHopping/src
         run: |
           .venv/bin/python -c 'from leadopt.adapters import native; import networkx, scipy'
           .venv/bin/python -m leadopt.cli schema --config examples/leadopt.example.yaml --json >/dev/null
+          .venv/bin/python -m leadopt.cli schema --config examples/leadopt.biohop.yaml --json >/dev/null
           uv sync --locked
       - name: Run CPU contracts with modern stereo perception
         env:
-          PYTHONPATH: .engines/FastMapper/src
+          PYTHONPATH: .engines/FastMapper/src:.engines/BioIsosterHopping/src
           RDK_USE_LEGACY_STEREO_PERCEPTION: "0"
         run: |
           .venv/bin/python -c 'from rdkit import Chem; assert not Chem.GetUseLegacyStereoPerception()'
@@ -71,7 +79,7 @@ jobs:
           .venv/bin/python -m pytest -q tests/contracts tests/integration
       - name: Check legacy stereo in the FastMapper environment
         env:
-          PYTHONPATH: .engines/FastMapper/src
+          PYTHONPATH: .engines/FastMapper/src:.engines/BioIsosterHopping/src
           RDK_USE_LEGACY_STEREO_PERCEPTION: "1"
         run: |
           .venv/bin/python -c 'from rdkit import Chem; assert Chem.GetUseLegacyStereoPerception()'

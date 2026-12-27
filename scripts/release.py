@@ -29,9 +29,21 @@ def inventory(root):
     lock = json.loads((root / "opt/leadopt/docker/dependencies.lock.json").read_bytes())
     require(not (root / "opt/flowr").exists(), "Checkpoint images need a separate review")
     licenses = root / "licenses"
+    biohop_license = licenses / "BioIsosterHopping-LICENSE"
+    require(
+        sha(biohop_license) == lock["sha256"][biohop_license.name],
+        "Unexpected BioIsosterHopping license",
+    )
     files = [
         licenses / f"{project}-LICENSE"
-        for project in ("leadopt", "ankyra", "FastMapper", "cuFEP", "cuPotential")
+        for project in (
+            "leadopt",
+            "ankyra",
+            "FastMapper",
+            "BioIsosterHopping",
+            "cuFEP",
+            "cuPotential",
+        )
     ]
     files.extend(
         licenses / f"cuPotential-{name}"

@@ -31,6 +31,30 @@ def parse(tmp_path, text):
     return load_config(path)
 
 
+def test_biohop_is_opt_in_and_keeps_the_parent_and_generation_limits():
+    ordinary = load_config(EXAMPLE.with_name("leadopt.smoke.yaml"))
+    assert not ordinary.biohop.enabled
+    enabled = load_config(EXAMPLE.with_name("leadopt.biohop.yaml"))
+    assert enabled == Config(biohop={"enabled": True})
+    assert enabled.biohop.max_seeds_per_parent is None
+    small = load_config(EXAMPLE.with_name("leadopt.biohop.smoke.yaml"))
+    assert small.biohop.enabled and small.biohop.max_seeds_per_parent == 2
+    assert small.biohop.template_fraction == 0.5
+    assert small.search.max_generations == small.budget.max_rbfe_edges_total == 1
+    assert small.generation.proposals_per_generation == small.generation.proposals_per_parent == 24
+    assert small.docking.max_candidates_per_parent == 24
+    assert small.resources.gpu_count == 8
+
+
+@pytest.mark.parametrize(("fraction", "conformers"), [(0, 1), (1, 64)])
+def test_biohop_accepts_boundary_values(tmp_path, fraction, conformers):
+    cfg = parse(
+        tmp_path,
+        f"biohop: {{template_fraction: {fraction}, num_conformers: {conformers}}}",
+    )
+    assert cfg.biohop.template_fraction == fraction and cfg.biohop.num_conformers == conformers
+
+
 def test_explicit_property_mapping_does_not_restore_omitted_rows(tmp_path):
     config = parse(
         tmp_path,
@@ -84,6 +108,17 @@ def test_off_is_a_string_and_scientific_notation_is_numeric(tmp_path):
         "docking: {max_candidates_per_parent: 0}",
         "generation: {proposals_per_generation: 0}",
         "generation: {resample_proposals_per_parent: 0}",
+        "biohop: {enabled: 1}",
+        "biohop: {extended: 'true'}",
+        "biohop: {reverse: yes}",
+        "biohop: {template_fraction: -0.01}",
+        "biohop: {template_fraction: 1.01}",
+        "biohop: {max_seeds_per_parent: 0}",
+        "biohop: {max_seeds_per_parent: 1.5}",
+        "biohop: {num_conformers: 0}",
+        "biohop: {num_conformers: 65}",
+        "biohop: {enabled: true, enabled: false}",
+        "biohop: {unknown: true}",
         "mapping: {max_intermediates_per_path: 3}",
         "mapping: {min_improvement: 0}",
         "mapping: {hard_quality: .nan}",

@@ -149,6 +149,42 @@ def test_optional_model_image_has_no_generic_release_approval(tmp_path):
         release.inventory(tmp_path)
 
 
+def test_changed_biohop_license_rejects_image(tmp_path):
+    folder = tmp_path / "opt/leadopt/docker"
+    folder.mkdir(parents=True)
+    lock = ROOT / "docker/dependencies.lock.json"
+    (folder / lock.name).write_bytes(lock.read_bytes())
+    (tmp_path / "licenses").mkdir()
+    (tmp_path / "licenses/BioIsosterHopping-LICENSE").write_text("changed")
+    with pytest.raises(ValueError, match="BioIsosterHopping license"):
+        release.inventory(tmp_path)
+
+
+def test_biohop_build_uses_the_same_locked_source_and_data_as_ci():
+    lock = json.loads((ROOT / "docker/dependencies.lock.json").read_bytes())
+    revision = lock["repositories"]["ytworks/BioIsosterHopping"]
+    build = (ROOT / "scripts/build-docker.sh").read_text()
+    assert f"checkout BioIsosterHopping {revision}\n" in build
+    assert 'build-context "biohop_src=$source_dir/BioIsosterHopping"' in build
+    for name in ("ci", "release"):
+        doc = yaml.load(
+            (ROOT / f".github/workflows/{name}.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        job = doc["jobs"]["contracts" if name == "ci" else "qualify"]
+        steps = job["steps"]
+        (checkout,) = [
+            s["with"]
+            for s in steps
+            if s.get("with", {}).get("repository") == "ytworks/BioIsosterHopping"
+        ]
+        assert checkout["ref"].endswith(".outputs.biohop }}")
+        assert all(
+            checkout["path"] + "/src" in step["env"]["PYTHONPATH"].split(":")
+            for step in steps
+            if "tests/contracts" in step.get("run", "")
+        )
+
+
 def test_production_mapping_dependencies_are_present_without_dev_tools():
     import tomllib
 

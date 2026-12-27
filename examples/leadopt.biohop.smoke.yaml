@@ -1,0 +1,27 @@
+# BioHop の GPU 結合試験用。元親と最大 2 変換体で 24 件の生成枠を共有する。
+schema_version: 1
+seed: 42
+search:
+  max_generations: 1
+  max_resamples_without_promotion: 0
+generation:
+  proposals_per_generation: 24
+  proposals_per_parent: 24
+  max_attempts_per_parent: 512
+biohop:
+  enabled: true
+  template_fraction: 0.5
+  max_seeds_per_parent: 2
+docking:
+  max_candidates_per_parent: 24
+  shortlist_per_parent: 8
+rbfe:
+  max_new_endpoints_per_generation: 1
+  reserved_repair_edges_per_generation: 0
+budget:
+  max_docking_evaluations: 32
+  max_rbfe_edges_per_generation: 1
+  max_rbfe_edges_total: 1
+resources:
+  gpu_count: 8
+  cpu_workers: 4

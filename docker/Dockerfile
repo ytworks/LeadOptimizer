@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# scripts/build-docker.sh supplies the pinned cuFEP base and mapping source.
+# scripts/build-docker.sh supplies the pinned cuFEP base, FastMapper and BioIsosterHopping.
 ARG CUFEP_IMAGE=leadopt-cufep:d2fe912b2a01
 FROM ${CUFEP_IMAGE} AS md
 FROM ghcr.io/ytworks/ankyra@sha256:276b1b295179a96cc494d8a6c634ea96306e29d41d42f9c801454952d7a85400 AS python_env
@@ -18,7 +18,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
  && cp /src/LICENSE /licenses/ankyra-LICENSE && cp LICENSE /licenses/leadopt-LICENSE
 COPY --from=mapper_src /src/fastmapper ./mapper/fastmapper
 COPY --from=mapper_src /LICENSE /licenses/FastMapper-LICENSE
-RUN printf '%s\n' /opt/leadopt/src /opt/leadopt/mapper > env/lib/python3.12/site-packages/leadopt.pth \
+COPY --from=biohop_src /src/biohop ./biohop/src/biohop
+COPY --from=biohop_src /LICENSE /licenses/BioIsosterHopping-LICENSE
+RUN printf '%s\n' /opt/leadopt/src /opt/leadopt/mapper /opt/leadopt/biohop/src > env/lib/python3.12/site-packages/leadopt.pth \
+ && env/bin/python -I -c 'from biohop.catalog import Catalog; from biohop.generate import select; db=Catalog(); db.validate(); assert len(list(select(db))) == 239 and len(list(select(db, extended=True, reverse=True))) == 528' \
  && printf '%s\n' '#!/bin/sh' 'exec /opt/leadopt/env/bin/python -I -m leadopt.cli "$@"' > /usr/local/bin/leadopt \
  && printf '%s\n' '#!/bin/sh' 'unset CONDA_PREFIX AMBERHOME OPENMM_PLUGIN_DIR PYTHONPATH' \
     'export PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin:/opt/micromamba/envs/ud2/bin' \

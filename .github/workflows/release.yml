@@ -31,11 +31,18 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - name: Read locked fixture and mapping engine revisions
+      - name: Read locked fixture and engine revisions
         id: pins
         run: |
           jq -er '"ankyra=" + .repositories["ytworks/ankyra"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+          jq -er '"biohop=" + .repositories["ytworks/BioIsosterHopping"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
           jq -er '.repositories | "md=" + .["ytworks/cuFEP"], "mapper=" + .["ytworks/FastMapper"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ytworks/BioIsosterHopping
+          ref: ${{ steps.pins.outputs.biohop }}
+          path: .engines/BioIsosterHopping
+          persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: ytworks/cuFEP
@@ -56,7 +63,7 @@ jobs:
           persist-credentials: false
       - name: Check CPU contracts
         env:
-          PYTHONPATH: .engines/FastMapper/src
+          PYTHONPATH: .engines/FastMapper/src:.engines/BioIsosterHopping/src
         run: |
           python3 scripts/check_progress_size.py
           python3 -m unittest discover -s tests -v

@@ -89,6 +89,7 @@ def unit(name):
     if name.startswith(("max_", "proposals_", "resample_", "edit_sites", "stop_after")) or name in {
         "shortlist_per_parent",
         "flowr_batch_size",
+        "num_conformers",
         "parents_per_generation",
         "cpu_workers",
         "reserved_repair_edges_per_generation",

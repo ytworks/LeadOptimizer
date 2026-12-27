@@ -127,6 +127,15 @@ class Generation(_Section):
         return self
 
 
+class BioHop(_Section):
+    enabled: bool = False
+    extended: bool = False
+    reverse: bool = False
+    template_fraction: Fraction = 0.5
+    max_seeds_per_parent: PositiveInt | None = None
+    num_conformers: int = Field(4, ge=1, le=64)
+
+
 class Property(_Section):
     final: Interval
     target: Interval
@@ -270,6 +279,7 @@ class Config(_Section):
     seed: int = Field(42, ge=0, le=2**31 - 1)
     search: Search = Search()
     generation: Generation = Generation()
+    biohop: BioHop = BioHop()
     properties: dict[PropertyName, Property] = _DEFAULT_PROPERTIES
     structural_filters: StructuralFilters = StructuralFilters()
     predock_filter: PredockFilter = PredockFilter()

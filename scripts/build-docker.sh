@@ -14,6 +14,7 @@ checkout() {
   test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
 }
 checkout FastMapper 8aa244f228a5b3fa1554ddca71122afa368fbba2
+checkout BioIsosterHopping 090a0ba2aac4fd64eddb711875aa22141a00845c
 md_image=leadopt-cufep:d2fe912b2a01
 if [[ "$target" == gpu ]]; then
   checkout cuFEP d2fe912b2a01f69135640e07753b3e1c7ebd88b8
@@ -25,5 +26,6 @@ if [[ "$target" == gpu ]]; then
   docker build --platform linux/amd64 -f "$source_dir/Dockerfile.cufep" -t "$md_image" "$source_dir/cuFEP"
 fi
 docker build --platform linux/amd64 --build-context "mapper_src=$source_dir/FastMapper" \
+  --build-context "biohop_src=$source_dir/BioIsosterHopping" \
   --build-arg "CUFEP_IMAGE=$md_image" -f docker/Dockerfile --target "$target" \
   --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -t "${IMAGE:-leadopt:dev-$target}" .

@@ -55,6 +55,15 @@ generation:
   min_parent_tanimoto: 0.45
   max_tanimoto_between_templates: 0.85
 
+# 親ごとの生成枠を共有する。変換体自身も評価対象に含める。
+biohop:
+  enabled: false
+  extended: false  # MMP 由来の規則を追加
+  reverse: false   # 推定した逆方向も追加
+  template_fraction: 0.5  # 元の親から直接生成する割合
+  max_seeds_per_parent: null  # 元の親を含まない変換体起点数の上限
+  num_conformers: 4  # FLOWR.ROOT 用の 3D 配置で試す配座数
+
 # finalは全項目AND・境界を含む。
 # ここから外れた分子も探索に残せる。
 # targetは優先範囲。

@@ -39,6 +39,24 @@
   終了目標は最終候補のシード比に同じ保守幅を加えた値で判定する。
   マッピングの `min_improvement` は変換品質の改善幅を指定する。
 
+## バイオアイソスターを起点とする生成
+
+`biohop.enabled: true` で、各世代の各親に BioIsosterHopping の規則を 1 回適用する。
+標準は 239 方向。`extended` で MMP 由来の規則を追加すると 266 方向、
+`reverse` のみで逆方向を加えると 474 方向、両方を有効にすると 528 方向になる。
+各変換体自身と、変換体から現行の生成器で作った候補を、元の親からの候補と合わせて評価する。
+比較親とドッキングの対照は毎回その世代の元の親とする。
+
+- `template_fraction` は親の生成枠のうち元の親から直接生成する割合。既定では半分。
+  変換体が増えても世代、親、再生成の上限は増えない。
+- `max_seeds_per_parent` は元の親を除いて展開する変換体の上限。`null` は件数を
+  制限せず、利用可能な枠の範囲で適格な変換体を使う。
+- `num_conformers` は FLOWR.ROOT に渡す変換体の 3D 配置で試す配座数。
+  `rdkit_local` では分子グラフを使う。いずれも明示固定部を維持する。
+
+[通常の設定例](../examples/leadopt.biohop.yaml) と
+[24 候補・最大 1 辺の試験例](../examples/leadopt.biohop.smoke.yaml) を用意している。
+
 ## ドッキング前の除外条件
 
 `predock_filter.enabled` の既定値は `true`。以下の有効な判定のうち一つでも
@@ -104,6 +122,12 @@ D は [rdMolDescriptors](https://www.rdkit.org/docs/source/rdkit.Chem.rdMolDescr
 | `generation.max_heavy_atom_delta_from_parent` | 整数 ≥0 | 重原子 | `5` |
 | `generation.min_parent_tanimoto` | 実数 ≥0 ≤1 | 無次元 | `0.45` |
 | `generation.max_tanimoto_between_templates` | 実数 ≥0 ≤1 | 無次元 | `0.85` |
+| `biohop.enabled` | 真偽値 | — | `false` |
+| `biohop.extended` | 真偽値 | — | `false` |
+| `biohop.reverse` | 真偽値 | — | `false` |
+| `biohop.template_fraction` | 実数 ≥0 ≤1 | 無次元 | `0.5` |
+| `biohop.max_seeds_per_parent` | 整数 >0 / null | 件 | `null` |
+| `biohop.num_conformers` | 整数 ≥1 ≤64 | 件 | `4` |
 | `structural_filters.forbidden_smarts` | 文字列 の配列 | — | `[]` |
 | `structural_filters.required_final_smarts` | 文字列 の配列 | — | `[]` |
 | `structural_filters.pains` | "report" / "exclude_final" / "off" | — | `"report"` |
