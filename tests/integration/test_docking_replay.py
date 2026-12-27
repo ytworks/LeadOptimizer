@@ -19,6 +19,10 @@ from leadopt.generation_csv import write_generation_csv
 from leadopt.search import Search, _number
 from leadopt.state import digest, key
 
+# Source digest of the b9bb5ce pilot. Before 5ee2ad0, docking-only
+# shortlists did not distinguish unfunded poses from other exclusions.
+_EARLY_PILOT = "224c8e64d7e056cfde14655e1144d952d3f513bc8eff70c3c55f76a8146dd5e9"
+
 
 def _v1_fragment_groups(rng, max_size, rules):
     """The original stream exhausted one fragment size before starting the next."""
@@ -55,7 +59,7 @@ def recorded_draws(source):
     if key(versions) != request["versions"]:
         raise ValueError("Changed recorded versions")
     if versions["rules"] == generate.RULESET_VERSION:
-        yield
+        yield versions.get("source")
         return
     if versions["rules"] != "rdkit-local/1":
         raise ValueError("Unknown recorded generator rules")
@@ -72,7 +76,7 @@ def recorded_draws(source):
         patch.object(generate, "_sites", v1_sites),
         patch.object(generate, "_fragment_groups", _v1_fragment_groups),
     ):
-        yield
+        yield versions.get("source")
 
 
 class _Offline:
@@ -94,8 +98,8 @@ def _replay_config(saved):
     return model.model_validate(saved)
 
 
-def _legacy_csv(path):
-    """Project only the two new fields out of the regenerated temporary file."""
+def _legacy_csv(path, source_hash):
+    """Write a temporary CSV using the historical columns and reason labels."""
     projected = path.with_suffix(".legacy.csv")
     with path.open(newline="") as stream, projected.open("w", newline="") as output:
         reader = csv.DictReader(stream)
@@ -108,6 +112,8 @@ def _legacy_csv(path):
         writer.writeheader()
         for row in reader:
             assert row["predock_filtered"] == "0" and row["filter_reasons"] == ""
+            if source_hash == _EARLY_PILOT and row["fep_reason"] == "shortlisted_not_run":
+                row["fep_reason"] = "not_shortlisted"
             writer.writerow(row)
     return projected
 
@@ -140,7 +146,7 @@ def replay(source, tmp_path):
     before = engine.budget.counts()
     assert before.started == summary["total_evaluations"]
     records = {}
-    with recorded_draws(source):
+    with recorded_draws(source) as source_hash:
         for resample in range(config.search.max_resamples_without_promotion + 1):
             engine._generate(1, {"seed": engine.seed}, bool(resample), records)
     assert engine.budget.counts() == before
@@ -156,7 +162,7 @@ def replay(source, tmp_path):
         tmp_path, 1, records.values(), fit=engine._fit(), config=config, final_pose_ids=set()
     )
     for name, path in tables.items():
-        actual = _legacy_csv(path) if "predock_filter" not in saved else path
+        actual = _legacy_csv(path, source_hash) if "predock_filter" not in saved else path
         if name == "all":
             assert digest(actual) == summary["all_csv_sha256"]
         assert digest(actual) == digest(source / "generations/0001" / path.name)
@@ -172,6 +178,29 @@ def test_only_legacy_docking_replays_use_the_unscreened_checkpoint_identity():
         replayed = _replay_config(current)
         assert replayed.predock_filter.enabled is enabled
         assert replayed.model_dump(mode="json") == current
+
+
+@pytest.mark.parametrize(
+    ("source_hash", "expected"),
+    [
+        ("224c8e64d7e056cfde14655e1144d952d3f513bc8eff70c3c55f76a8146dd5e9", "not_shortlisted"),
+        ("8605c55085c5be041c2678c90c7f826fce65d8e29fbbab48a62fdf32c3291efe", "shortlisted_not_run"),
+    ],
+)
+def test_legacy_pilot_uses_its_original_unfunded_reason(tmp_path, source_hash, expected):
+    path = tmp_path / "all.csv"
+    data = (
+        "proposal_id,predock_filtered,filter_reasons,fep_reason\n"
+        "A,0,,shortlisted_not_run\n"
+        "B,0,,invalid_control\n"
+    )
+    path.write_text(data)
+    projected = _legacy_csv(path, source_hash)
+    assert (
+        projected.read_bytes()
+        == f"proposal_id,fep_reason\nA,{expected}\nB,invalid_control\n".encode()
+    )
+    assert path.read_text() == data
 
 
 def test_original_tyk2_draw_order_is_scoped_to_recorded_rules(tmp_path):
