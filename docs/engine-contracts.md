@@ -72,3 +72,25 @@ FastMapper のネイティブ準備と cuFEP は RDKit 2026.03.1、OpenMM 8.6.1�
 - 同じイメージで `--resume` を実行し、標準出力の JSON がバイト単位で一致した。
   再ビルドしたイメージでは MD を追加せず、保存したポーズとエンジン結果から
   CSV の既存列の一致、全 12 件の生の得点、採用・実行フラグを確認した。
+
+## 受け渡しの再現試験
+
+[中間体の試験](../tests/integration/test_tyk2_bridge.py) は TYK2 の既知の 3D 座標を
+試験用に再生する。ejm_46 と ejm_49 の変換に対し FastMapper が提案した構造に
+ejm_31 があれば、そのポーズだけを返す。試験のマッピング改善量は 0.01 に指定し、
+製品既定値 0.10 は変更しない。経路 2 辺を出力し、再読込時の ID と経路を検査する。
+対照や橋渡しの分子を自動で探索候補に加えない。次の試験で `--gpus` と
+`LEADOPT_PREFLIGHT_BRIDGE` を省くと、CUDA を使わず変換設計まで実施する。
+
+```bash
+docker run --rm --init --pull=never --network=none --gpus device=0 --shm-size=16g \
+  --user "$(id -u):$(id -g)" -v "$PWD/results:/results:ro" \
+  -v "$PWD/tests:/checks/tests:ro" -e LEADOPT_TYK2_RECEPTOR=/results/run01/receptor.pdb \
+  -e LEADOPT_PREFLIGHT_BRIDGE=1 --entrypoint /opt/leadopt/env/bin/python leadopt:dev-gpu \
+  -m pytest -q -p no:cacheprovider /checks/tests/integration/test_tyk2_bridge.py
+```
+
+[完了結果の再読込](../tests/integration/test_replay.py) は各世代 1 辺の TYK2 試験を対象に、
+原本のハッシュ、各ポーズ、昇格後の親、準備の検証記録と解析のハッシュを照合する。
+過去版の入力署名は保存当時の解決済み設定から再構成する。この検査で実行ディレクトリは
+更新しない。製品の `--resume` はソースや設定が変わると再開を拒否する。

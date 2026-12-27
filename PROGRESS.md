@@ -27,11 +27,21 @@ bound. The completed-run resume returned identical JSON without rerunning MD.
 The rebuilt image verified cuPotential on all eight cards, passed 341 CPU
 contracts (one optional checkout missing) and reconstructed all three
 generation tables from read-only GPU evidence.
-FLOWR.ROOT, performance comparisons and release qualification remain open.
+The [FLOWR.ROOT worker](docs/flowr.md), [layout measurements](docs/gpu-benchmarks.md)
+and [release checks](docs/release.md) have CPU coverage. The TYK2 intermediate
+test recovered the same two edges from FastMapper after a restart. GPU
+inference, multi-generation validation, large docking and the full SPDX
+inventory still need verification.
 No image has been published. The [CI workflow](.github/workflows/ci.yml)
 covers the development harness and CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Check the intermediate route and retain the original decision
+
+Extended the [evidence tests](docs/engine-contracts.md) for two generations
+and a two-edge intermediate route. Generation exports preserve the original
+promotion estimate and the route used to evaluate the endpoint.
 
 ### 2026-12-27 — Start remaining GPU and release checks
 

@@ -115,6 +115,10 @@ QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_al
 
 ## 開発者向け検証
 
+[GPU 配分の比較](docs/gpu-benchmarks.md) と
+[中間体の受け渡し試験](docs/engine-contracts.md#受け渡しの再現試験) は
+通常運用の外で明示的に実行します。
+
 固定した [依存先](docker/dependencies.lock.json) のうち、CPU 試験には FastMapper の
 ソースを使います。新しい作業用チェックアウトで次を実行します。
 
