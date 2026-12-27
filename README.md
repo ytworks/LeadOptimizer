@@ -44,6 +44,28 @@ docker run --rm --init --stop-timeout 210 --network=none --gpus all --shm-size=1
 通常版で指定すると開始前の診断で停止します。
 配置や結合の良否は予測であり、実測活性を示すものではありません。
 
+## シードの骨格を全世代で固定する
+
+YAML の既存の `generation` に固定部分を指定します。次の例は TYK2 の
+`ejm_31` でピリジン環を固定し、環の外側の置換を許可します。
+
+```yaml
+generation:
+  fixed_core_smarts: "c1cccnc1"
+  fixed_seed_heavy_atom_indices: []
+  max_fixed_core_rmsd_A: 0.50
+```
+
+同梱の試験用 SDF の先頭分子では、`fixed_core_smarts: null` と
+`fixed_seed_heavy_atom_indices: [5, 3, 15, 14, 13, 6]` でも同じ環を指定できます。
+番号はシードの通常の水素を除いた後の 0 始まりです。両方式の併用、複数箇所に
+一致する SMARTS、非連結の指定は実行前に拒否します。`--dry-run` の JSON の
+`input_check.fixed_core` で選んだ原子番号を確認できます。
+
+明示指定時は原子種・結合・立体化学を維持し、受容体座標系でシードからの
+固定部 RMSD が上限を超えたポーズを除外します。上限は各世代でシードを基準に
+適用します。未指定の既定設定では親ごとに共通部分を判定します。
+
 ## YAML を検査する
 
 [全項目の既定値・単位・許容範囲](docs/settings.md) は製品と同じスキーマから生成し、

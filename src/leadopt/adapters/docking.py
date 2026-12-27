@@ -207,8 +207,15 @@ def _order(original: Chem.Mol, observed: Chem.Mol) -> list[int]:
     return [heavy[i] for i in match]
 
 
-def _ordered_pose(original: Chem.Mol, observed: Chem.Mol) -> Chem.Mol:
+def _ordered_pose(original, observed, core, seed_xyz, permutations):
     order = _order(original, observed)
+    if len(permutations) > 1:
+        # Equivalent ring traversals can differ between the prepared SDF
+        # and the pose dump. Keep the same fixed atom set and never move it.
+        xyz = observed.GetConformer().GetPositions()[order]
+        delta = xyz[permutations[:, core]] - seed_xyz
+        best = np.argmin(np.sum(delta**2, axis=(1, 2)))
+        order = [order[i] for i in permutations[best]]
     order.extend(a.GetIdx() for a in observed.GetAtoms() if a.GetAtomicNum() == 1)
     pose = Chem.RenumberAtoms(observed, order)
     for key in observed.GetPropNames(includePrivate=True):
@@ -318,7 +325,12 @@ def dock_batch(
     ):
         raise ValueError("Incomplete or conflicting ankyra preparation inventory")
 
-    prepared, mappings, common = {}, {}, {}
+    prepared, mappings, common, symmetries = {}, {}, {}, {}
+    seed_xyz = (
+        Chem.RemoveAllHs(seed_pose).GetConformer().GetPositions()[list(seed_core)]
+        if fixed
+        else None
+    )
     parent_indices = _heavy_indices(parent)
     for key, path in report["paths"].items():
         try:
@@ -335,14 +347,30 @@ def dock_batch(
                 mappings[key] = {
                     parent_indices[i]: order[j] for i, j in zip(fixed, cores[key], strict=True)
                 }
+                graph = molecules[key]
+                core_set = set(cores[key])
+                symmetries[key] = np.asarray(
+                    [
+                        m
+                        for m in graph.GetSubstructMatches(
+                            graph, useChirality=True, uniquify=False, maxMatches=128
+                        )
+                        if {m[i] for i in core_set} == core_set
+                    ]
+                )
             common[key] = _common(reference, molecules[key], report["threshold"])
         except ValueError as error:
             results[key] = PoseResult(None, (str(error),))
             continue
         prepared[key] = Path(path)
 
+    def ordered(key, mol):
+        return _ordered_pose(
+            molecules[key], mol, cores.get(key, ()), seed_xyz, symmetries.get(key, ())
+        )
+
     def validate(key, mol):
-        pose = Chem.RemoveAllHs(_ordered_pose(molecules[key], mol))
+        pose = Chem.RemoveAllHs(ordered(key, mol))
         if not box.contains(pose):
             return "outside_box"
         if assess_pose(pose, pocket)["clashes"]:
@@ -398,7 +426,7 @@ def dock_batch(
             for key, result in selected.items():
                 pose = result.pose
                 if pose is not None:
-                    pose = replace(pose, mol=_ordered_pose(molecules[key], pose.mol))
+                    pose = replace(pose, mol=ordered(key, pose.mol))
                 results[key] = replace(result, pose=pose)
     return {key: results[key] for key in inputs}
 
