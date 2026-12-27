@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1
+# scripts/build-docker.sh supplies the pinned cuFEP base and mapping source.
+ARG CUFEP_IMAGE=leadopt-cufep:d2fe912b2a01
+FROM ${CUFEP_IMAGE} AS md
+FROM ghcr.io/ytworks/ankyra@sha256:276b1b295179a96cc494d8a6c634ea96306e29d41d42f9c801454952d7a85400 AS tools
+USER root
+HEALTHCHECK NONE
+WORKDIR /opt/leadopt
+# Keep ankyra's venv and its /src editable source completely intact.
+ENV UV_PROJECT_ENVIRONMENT=/opt/leadopt/env UV_COMPILE_BYTECODE=0 \
+    PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 HOME=/home/leadopt \
+    RDK_USE_LEGACY_STEREO_PERCEPTION=1
+COPY --from=ghcr.io/astral-sh/uv:0.12.23@sha256:61d393e44e249f2e4b526b6c7ddcecce245946826e608e11c93ad4f5bba55b21 /uv /usr/local/bin/uv
+COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-install-project \
+ && mkdir -p /home/leadopt /licenses /work && chmod 1777 /home/leadopt /work \
+ && cp /src/LICENSE /licenses/ankyra-LICENSE && cp LICENSE /licenses/leadopt-LICENSE
+COPY --from=mapper_src /src/fastmapper ./mapper/fastmapper
+COPY --from=mapper_src /LICENSE /licenses/FastMapper-LICENSE
+RUN printf '%s\n' /opt/leadopt/src /opt/leadopt/mapper > env/lib/python3.12/site-packages/leadopt.pth \
+ && printf '%s\n' '#!/bin/sh' 'exec /opt/leadopt/env/bin/python -I -m leadopt.cli "$@"' > /usr/local/bin/leadopt \
+ && printf '%s\n' '#!/bin/sh' 'unset CONDA_PREFIX AMBERHOME OPENMM_PLUGIN_DIR PYTHONPATH' \
+    'export PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin:/opt/micromamba/envs/ud2/bin' \
+    'exec /opt/venv/bin/python "$@"' > /usr/local/bin/ankyra-python \
+ && chmod 755 /usr/local/bin/leadopt /usr/local/bin/ankyra-python
+COPY docker/dependencies.lock.json ./docker/
+COPY examples ./examples
+COPY src ./src
+RUN leadopt schema --config examples/leadopt.example.yaml --json >/dev/null \
+ && env/bin/python -c 'import fastmapper, rdkit; assert fastmapper.__version__ == "0.2.2" and rdkit.__version__ == "2026.09.3"' \
+ && ankyra-python -I -c 'import ankyra'
+USER 1000:1000
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/leadopt"]
+CMD ["--help"]
+
+FROM tools AS gpu
+USER root
+COPY --from=md /opt/conda/envs/cufep /opt/conda/envs/cufep
+COPY --from=md /opt/cufep /opt/cufep
+COPY --from=md /licenses /licenses
+ENV PATH=/opt/conda/envs/cufep/bin:${PATH} \
+    CUFEP_DATA=/opt/cufep CONDA_PREFIX=/opt/conda/envs/cufep \
+    AMBERHOME=/opt/conda/envs/cufep OPENMM_PLUGIN_DIR=/opt/conda/envs/cufep/lib/plugins \
+    MPLBACKEND=Agg NVIDIA_DRIVER_CAPABILITIES=compute,utility
+RUN printf '%s\n' /opt/leadopt/mapper > "$CONDA_PREFIX/lib/python3.12/site-packages/fastmapper.pth" \
+ && printf '%s\n' '#!/bin/sh' 'exec /opt/conda/envs/cufep/bin/python -m fastmapper.fep "$@"' > /usr/local/bin/fastmapper-fep \
+ && chmod 755 /usr/local/bin/fastmapper-fep \
+ && ln -s "$CONDA_PREFIX/bin/python" /usr/local/bin/cufep-python \
+ && test "$(cat /licenses/cuPotential-COMMIT)" = "92c0a4f298c44a612e984cd0143cce025c6406dc" \
+ && HOME=/tmp/check cufep-python -c 'from fastmapper.fep import _check_environment; _check_environment("cufep")' \
+ && fastmapper-fep --help >/dev/null
+LABEL org.opencontainers.image.title="LeadOptimizer" org.opencontainers.image.source="https://github.com/ytworks/LeadOptimizer"
+USER 1000:1000

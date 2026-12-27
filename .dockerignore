@@ -1,0 +1,15 @@
+**
+!src/
+!src/**
+!docker/
+!docker/**
+!tests/
+!tests/**
+!examples/
+!examples/**
+!README.md
+!LICENSE
+!pyproject.toml
+!uv.lock
+**/__pycache__/
+**/*.pyc
