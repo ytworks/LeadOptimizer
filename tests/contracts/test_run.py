@@ -671,3 +671,23 @@ def test_dry_run_reports_the_same_reasons(example, capsys):
     assert all(
         r["predock_filtered"] == "1" and "min_mw" in json.loads(r["filter_reasons"]) for r in rows
     )
+
+
+def test_retry_never_reintroduces_filtered_candidates(example, monkeypatch, capsys):
+    config = example.config.read_text().replace("max_generations: 2", "max_generations: 1")
+    example.config.write_text(config + "predock_filter: {minimums: {mw: 340}}\n")
+    dock = search.docking.dock_batch
+    attempts = []
+
+    def fail_once(*args, candidates, **kwargs):
+        attempts.append({k: canonical(mol) for k, mol in candidates.items()})
+        if len(attempts) == 1:
+            raise subprocess.CalledProcessError(137, ["unidock2"])
+        return dock(*args, candidates=candidates, **kwargs)
+
+    monkeypatch.setattr(search.docking, "dock_batch", fail_once)
+    result = _invoke(example.argv, capsys)
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert list(attempts[0].values()) == [canonical(example.off_range)]
+    assert result["budget_used"]["docking_evaluations"] == 4
+    assert result["generations"][0]["filter_reasons"] == {"min_mw": 1}

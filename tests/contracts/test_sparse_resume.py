@@ -24,8 +24,10 @@ def _new(out, config, runtime):
     return engine
 
 
-@pytest.mark.parametrize("accepted", [0, 1])
-def test_sparse_model_replays_draw_sizes_and_exhausted_attempts(tmp_path, monkeypatch, accepted):
+@pytest.mark.parametrize("substitution", [None, 9, 35])
+def test_sparse_model_replays_draw_sizes_and_exhausted_attempts(
+    tmp_path, monkeypatch, substitution
+):
     cfg = Config(
         generation={
             "provider": "flowr_root",
@@ -44,11 +46,13 @@ def test_sparse_model_replays_draw_sizes_and_exhausted_attempts(tmp_path, monkey
         request = json.loads(Path(argv[2]).read_text())
         (job,) = request["jobs"]
         draws.append(job["count"])
-        written = accepted if len(draws) == 1 else 0
+        written = int(len(draws) == 1 and substitution is not None)
         with Chem.SDWriter(request["output"]) as writer:
             if written:
                 child = Chem.SDMolSupplier(request["ligand"])[0]
-                next(a for a in child.GetAtoms() if a.GetSymbol() == "Cl").SetAtomicNum(9)
+                next(a for a in child.GetAtoms() if a.GetSymbol() == "Cl").SetAtomicNum(
+                    substitution
+                )
                 child.SetProp("job_index", "0")
                 child.SetProp("sample_index", "0")
                 child.SetProp("mode", job["mode"])
@@ -72,8 +76,11 @@ def test_sparse_model_replays_draw_sizes_and_exhausted_attempts(tmp_path, monkey
         records = {}
         for repeat in (False, True):
             engine._generate(1, {"seed": engine.seed}, repeat, records)
-            assert len(records) == accepted
+            assert len(records) == int(substitution is not None)
+            if substitution == 35:
+                assert next(iter(records.values())).filter_reasons == ("unstable_structure",)
             assert engine.attempts["seed"] == sum(draws) == 8
+        accepted = int(substitution == 9)
         assert docking.call_count == accepted
         assert engine.budget.counts().started == 2 * accepted
 
