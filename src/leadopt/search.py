@@ -21,7 +21,7 @@ from leadopt.adapters.history import (
     same_pose,
     verification_anchor,
 )
-from leadopt.adapters.replan import surviving_endpoints
+from leadopt.adapters.replan import failed_mappings, surviving_endpoints
 from leadopt.adapters.results import QCReport
 from leadopt.allocation import DockingBatch, fep_limits, reserve_generation
 from leadopt.artifacts import publish
@@ -797,6 +797,14 @@ class Search:
                     edges -= len(job.edges)
                     overhead = len(job.edges) - len(job.endpoints)
                     self.repair_remaining = max(0, self.repair_remaining - overhead)
+                elif self.audit and (issues := failed_mappings(job)):
+                    # No reservation has been made. Each retry must remove a
+                    # newly failed pair and re-export the whole input afresh.
+                    if any(frozenset((e["a"], e["b"])) in blocked for e in issues):
+                        raise ValueError("Rejected mapping reappeared in native preflight")
+                    self.audit.record_rejections(work, origin, records, issues)
+                    queue[:] = list(dict.fromkeys((*targets, *queue)))
+                    self.runtime.emit("preparation_replan", endpoints=targets, parent=pid)
                 elif not recovering and (survivors := surviving_endpoints(job)):
                     retry[pid] = survivors
                     queue[:0] = survivors

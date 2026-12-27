@@ -47,18 +47,11 @@ class MappingAudit:
 
     def collect(self, work, records):
         """Rebuild diagnostics in planner order, including unadmitted paths on resume."""
-        from dataclasses import replace
-
         plan = work / "map/leadopt-plan.json"
         if not plan.exists():
             return {}
         data = json.loads(plan.read_text())
-        for reason in data["mapping_failures"]:
-            a, b = reason["a"], reason["b"]
-            self.blocked.add(frozenset((a, b)))
-            self.events.append({"network": work.name, **reason})
-            if a == data["parent"] and b in records and records[b].candidate.parent_pose_id == a:
-                records[b] = replace(records[b], direct_mapping_reason=reason["reason"])
+        self.record_rejections(work, data["parent"], records, data["mapping_failures"])
         for target, route in data["paths"].items():
             self.events.append(
                 {
@@ -70,6 +63,16 @@ class MappingAudit:
                 }
             )
         return data["rejected"]
+
+    def record_rejections(self, work, parent, records, failures):
+        from dataclasses import replace
+
+        for reason in failures:
+            a, b = reason["a"], reason["b"]
+            self.blocked.add(frozenset((a, b)))
+            self.events.append({"network": work.name, **reason})
+            if a == parent and b in records and records[b].candidate.parent_pose_id == a:
+                records[b] = replace(records[b], direct_mapping_reason=reason["reason"])
 
     def publish(self, out):
         if not self.events:
