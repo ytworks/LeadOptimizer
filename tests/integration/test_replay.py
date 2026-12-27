@@ -10,6 +10,7 @@ import os
 import shutil
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from rdkit import Chem
@@ -73,6 +74,68 @@ def _replay_config(saved, config):
     return config
 
 
+def _check_preflight_failure(job):
+    """Only a verified, unlaunched element mismatch can consume a shortlist entry here."""
+    root = job.work / "map"
+    manifest = _read(root / "common/manifest.json")
+    (edge,) = manifest["edges"]
+    report = _read(root / "cufep/report.json")
+    assert report["engine"] == "cufep" and report["production_platform"] == "cuda"
+    assert report["manifest_sha256"] == job.manifest_sha256
+    assert report["input_sha256"] == manifest["sha256"]
+    assert report["budget"] == manifest["budget"] == 1
+    assert report["connected"] is False and report["smoke_requested"] is True
+    assert report["prepared"] == report["pruned"] == report["excluded_inputs"] == []
+    assert report["failed"] == [
+        {
+            "tag": edge["tag"],
+            "a": edge["a"],
+            "b": edge["b"],
+            "error": "ValueError: cuFEP mapped different elements or isotopes",
+        }
+    ]
+    assert not any(
+        (job.work / name).exists()
+        for name in ("launch.json", "production.json", "analysis.json", "partial.json")
+    )
+    assert {p.name for p in (root / "cufep").iterdir()} == {"report.json"}
+
+
+def _replay_plans(search, launch, n, parent, records, queue):
+    """Recompute the single-edge CPU plans from the original shortlist, in priority order."""
+    source = launch.parent.parent
+    checked = set()
+    successful = []
+
+    def inspect(plan, generation, rows):
+        assert generation == n
+        work = source / plan.work.name
+        assert work not in checked
+        checked.add(work)
+        relative = "map/leadopt-plan.json"
+        regenerated = _read(plan.work / relative)
+        assert regenerated == _read(work / relative)
+        job = native._load(work, regenerated["request"], search.config)
+        assert len(job.edges) == len(job.endpoints) == 1
+        search._check_anchors(job, rows)
+        if work == launch.parent:
+            successful.append(job)
+            return True
+        _check_preflight_failure(job)
+        (target,) = job.endpoints
+        rows[target] = replace(rows[target], fep_reason="preparation_rejected")
+        return False
+
+    search.repair_remaining = search.config.rbfe.reserved_repair_edges_per_generation
+    with patch.object(search, "_compute", inspect):
+        search._evaluate(
+            n, {parent.name: parent}, records, {parent.name: list(queue)}, "first", 1, 1
+        )
+    assert checked == {p.parent.parent for p in source.glob(f"g{n:04d}-*/map/leadopt-plan.json")}
+    (job,) = successful
+    return job
+
+
 def _inspect(source, out):
     recorded = _read(source / "inputs.json")["request"]
     for name in ("target.pdb", "seed.sdf", "constraints.yaml"):
@@ -112,10 +175,15 @@ def _inspect(source, out):
         records = {}
         with recorded_draws(source):
             queues = search._generate(n, {pid: parent}, False, records)
-        candidates = [(k, records[k].candidate.mol) for k in queues[pid]]
-        signature = [(k, Chem.MolToMolBlock(m)) for k, m in [(pid, parent.mol), *candidates]]
-        request = native._key([digest(receptor), signature, settings])
-        job = native._load(launch.parent, request, config)
+        if config.biohop.enabled:
+            job = _replay_plans(search, launch, n, parent, records, queues[pid])
+            assert _read(launch)["inputs"] == digest(job.work / "map/cufep/validated.json")
+            assert (job.work / "map/cufep/leadopt-strict.yaml").is_file()
+        else:
+            candidates = [(k, records[k].candidate.mol) for k in queues[pid]]
+            signature = [(k, Chem.MolToMolBlock(m)) for k, m in [(pid, parent.mol), *candidates]]
+            request = native._key([digest(receptor), signature, settings])
+            job = native._load(launch.parent, request, config)
         assert len(job.edges) == len(job.endpoints) == 1
         assert list(job.calculations) == _read(launch)["calculations"]
         assert _read(launch)["protocol"] == protocol
@@ -159,12 +227,24 @@ def _inspect(source, out):
 def test_replay_from_actual_pose_dump_and_native_results(tmp_path):
     source = Path(os.environ["LEADOPT_REPLAY_TYK2"])
     summary = _read(source / "summary.json")
-    assert summary["status"] == "completed"
+    assert "pending_rbfe" not in summary
     assert summary["budget_used"]["rbfe_edges"] == summary["generations_completed"]
     for name, expected in summary["output_sha256"].items():
         assert digest(source / name) == expected
     search, result = _inspect(source, tmp_path)
     assert len(result.files) == summary["generations_completed"]
+    rejected = [
+        row.proposal_id
+        for rows in search.history.values()
+        for row in rows
+        if row.fep_reason == "preparation_rejected"
+    ]
+    if rejected:
+        assert search.config.biohop.enabled and summary["status"] == "partial"
+        assert summary["stop_reason"] == "max_generations"
+        assert f"Unresolved native preparation for {', '.join(rejected)}" in summary["warnings"]
+    else:
+        assert summary["status"] == "completed"
     # Each stored request was checked against the regenerated shortlist in
     # _inspect. Older CSVs called even the unfunded part of it not_shortlisted.
     unfunded = {
@@ -212,3 +292,77 @@ def test_older_rdkit_only_runs_keep_their_original_settings():
     reference["generation"]["min_parent_tanimoto"] = 0.8
     with pytest.raises(ValueError, match="settings"):
         _replay_config(reference, Config())
+
+
+def test_replay_replans_after_an_element_mismatch_and_rejects_an_unrelated_failure(tmp_path):
+    from fastmapper.fep import prepare
+    from rdkit.Chem.rdDepictor import Compute2DCoords
+
+    from leadopt.generation_csv import GenerationRecord
+    from leadopt.selection import Candidate
+
+    def pose(smiles):
+        mol = Chem.MolFromSmiles(smiles)
+        Compute2DCoords(mol)
+        conf = mol.GetConformer()
+        conf.Set3D(True)
+        for i, (x, y, _) in enumerate(conf.GetPositions()):
+            conf.SetAtomPosition(i, (x, y, 0.1))
+        return mol
+
+    class Rejected:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def prepare(self, *args):
+            raise ValueError("cuFEP mapped different elements or isotopes")
+
+        def discard(self, tag):
+            pass
+
+    receptor = tmp_path / "receptor.pdb"
+    receptor.write_text(
+        "ATOM      1  CA  ALA A   1       1.000   2.000   7.000  1.00  0.00           C  \nEND\n"
+    )
+    config = Config(biohop={"enabled": True}, rbfe={"reserved_repair_edges_per_generation": 0})
+    parent = pose("Fc1ccc(F)cc1")
+    candidates = {"A": pose("Clc1ccc(Cl)cc1"), "B": pose("Fc1ccc(Cl)cc1")}
+    original = tmp_path / "recording/networks"
+    for i, name in enumerate(candidates):
+        job = native.plan(
+            original / f"g0001-first-{i:03d}-seed",
+            receptor=receptor,
+            parent_id="seed",
+            parent=parent,
+            candidates={k: candidates[k] for k in list(candidates)[i:]},
+            config=config,
+            max_edges=1,
+            max_endpoints=1,
+            intermediate_pose=None,
+        )
+        assert job.endpoints == (name,)
+        if i == 0:
+            prepare(job.work / "map", "cufep", adapter_class=Rejected)
+            rejection = job.work / "map/cufep/report.json"
+    launch = job.work / "launch.json"
+    launch.write_text("{}")
+
+    def replay(out):
+        out.mkdir()
+        runtime = _RecordedDocking(tmp_path / "recording", out)
+        search = Search(out, config, runtime, parent, (), None, receptor, "v1")
+        records = {
+            k: GenerationRecord(Candidate(k, k, "seed", 1, k, m), k, "batch", -7)
+            for k, m in candidates.items()
+        }
+        approved = _replay_plans(search, launch, 1, search.seed, records, list(candidates))
+        assert approved.endpoints == ("B",)
+        assert records["A"].fep_reason == "preparation_rejected"
+        assert search.db.count() == 0
+
+    replay(tmp_path / "good")
+    report = _read(rejection)
+    report["failed"][0]["error"] = "RuntimeError: failed to start"
+    rejection.write_text(json.dumps(report))
+    with pytest.raises(AssertionError):
+        replay(tmp_path / "bad")
