@@ -9,6 +9,7 @@ from rdkit import Chem, DataStructs, rdBase
 from rdkit.Chem import rdFingerprintGenerator
 from rdkit.Chem.rdEnumerateStereoisomers import StereoisomerEnumerator
 
+from leadopt.chemistry.stereo import CoreSignature
 from leadopt.config import Config, PredockFilter
 
 RULESET_VERSION = "rdkit-local/2"
@@ -288,47 +289,8 @@ def _stereo(edits):
 
 
 def core_signature(mol, fixed):
-    """Induced heavy graph in seed order, independent of external ordinary H.
-
-    An RDKit tetrahedral tag is relative to bond order. Compare parity in
-    fixed-neighbor order, then order any remaining neighbors canonically.
-    Fragment SMILES alone loses chirality at a partially retained center.
-    """
-    positions = {index: pos for pos, index in enumerate(fixed)}
-    atoms, bonds = [], []
-    ranks = None
-    for pos, index in enumerate(fixed):
-        atom = mol.GetAtomWithIdx(index)
-        tag = atom.GetChiralTag()
-        if tag in (Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW):
-            neighbors = [a.GetIdx() for a in atom.GetNeighbors()]
-            if ranks is None and sum(i not in positions for i in neighbors) > 1:
-                ranks = Chem.CanonicalRankAtoms(mol, includeAtomMaps=False)
-            order = [
-                positions[i] if i in positions else len(fixed) + (ranks[i] if ranks else 0)
-                for i in neighbors
-            ]
-            swaps = sum(x > y for i, x in enumerate(order) for y in order[i + 1 :])
-            if swaps % 2:
-                tag = (
-                    Chem.ChiralType.CHI_TETRAHEDRAL_CCW
-                    if tag == Chem.ChiralType.CHI_TETRAHEDRAL_CW
-                    else Chem.ChiralType.CHI_TETRAHEDRAL_CW
-                )
-        atoms.append(
-            (
-                atom.GetAtomicNum(),
-                atom.GetIsotope(),
-                atom.GetFormalCharge(),
-                atom.GetIsAromatic(),
-                tag,
-            )
-        )
-        for bond in atom.GetBonds():
-            other = positions.get(bond.GetOtherAtomIdx(index), -1)
-            if other > pos:
-                bonds.append((pos, other, bond.GetBondType(), bond.GetStereo()))
-    return atoms, sorted(bonds)
+    """Compare the ordered fixed graph and stereo with the original ligands present."""
+    return CoreSignature(mol, fixed)
 
 
 def generate(

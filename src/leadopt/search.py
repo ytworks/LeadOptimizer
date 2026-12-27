@@ -22,6 +22,7 @@ from leadopt.artifacts import publish
 from leadopt.chemistry.generate import canonical, generate
 from leadopt.chemistry.poses import core_rmsd
 from leadopt.chemistry.screening import screen
+from leadopt.chemistry.stereo import bridge_core
 from leadopt.docking_budget import DockingBudget
 from leadopt.generation import GenerationResult, finish_generation
 from leadopt.generation_csv import GenerationRecord, outside_neighborhood, write_generation_csv
@@ -207,19 +208,9 @@ class Search:
             return None
         core = ()
         if parent.core:
-            query = Chem.MolFromSmarts(
-                Chem.MolFragmentToSmarts(
-                    Chem.RemoveAllHs(parent.mol), atomsToUse=list(parent.core), isomericSmarts=True
-                )
-            )
-            if query is None:
+            core = bridge_core(Chem.RemoveAllHs(parent.mol), parent.core, mol)
+            if core is None:
                 return None
-            matches = mol.GetSubstructMatches(query, useChirality=True, maxMatches=2)
-            original = Chem.RemoveAllHs(parent.mol).GetSubstructMatches(query, useChirality=True)
-            orders = [m for m in original if set(m) == set(parent.core)]
-            if len(matches) != 1 or len(orders) != 1:
-                return None
-            core = tuple(matches[0][orders[0].index(i)] for i in parent.core)
         control = name + "-control"
         if not self.budget.reserve_extra(name, kind="intermediate", input_ids=[control, name]):
             return None

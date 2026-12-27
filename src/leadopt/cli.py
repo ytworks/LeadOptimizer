@@ -18,7 +18,7 @@ from uuid import uuid4
 from rdkit import rdBase
 
 from leadopt.chemistry.generate import RULESET_VERSION, canonical, generate
-from leadopt.chemistry.poses import fixed_core, read_seed, seed_box
+from leadopt.chemistry.poses import fixed_core, read_seed, seed_box, validate_docking_core
 from leadopt.chemistry.properties import calculate_properties
 from leadopt.chemistry.screening import screen
 from leadopt.config import Config, load_config
@@ -121,6 +121,7 @@ def _prepare_inputs(args, cfg, out, summary):
         smarts=cfg.generation.fixed_core_smarts,
         indices=cfg.generation.fixed_seed_heavy_atom_indices,
     )
+    validate_docking_core(seed, core)
     box = seed_box(
         seed, padding=cfg.docking.box_padding_per_side_A, min_edge=cfg.docking.min_box_edge_A
     )

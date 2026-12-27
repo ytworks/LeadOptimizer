@@ -203,15 +203,14 @@ def _order(original: Chem.Mol, observed: Chem.Mol) -> list[int]:
     return [heavy[i] for i in match]
 
 
-def _ordered_pose(original, observed, core, seed_xyz, permutations):
+def _ordered_pose(original, observed, core, seed_xyz, symmetry):
     order = _order(original, observed)
-    if len(permutations) > 1:
+    if symmetry:
         # Equivalent ring traversals can differ between the prepared SDF
         # and the pose dump. Keep the same fixed atom set and never move it.
         xyz = observed.GetConformer().GetPositions()[order]
-        delta = xyz[permutations[:, core]] - seed_xyz
-        best = np.argmin(np.sum(delta**2, axis=(1, 2)))
-        order = [order[i] for i in permutations[best]]
+        permutation = symmetry(seed_xyz, xyz[list(core)])
+        order = [order[i] for i in permutation]
     order.extend(a.GetIdx() for a in observed.GetAtoms() if a.GetAtomicNum() == 1)
     pose = Chem.RenumberAtoms(observed, order)
     for key in observed.GetPropNames(includePrivate=True):
@@ -221,26 +220,21 @@ def _ordered_pose(original, observed, core, seed_xyz, permutations):
 
 def _signature(mol: Chem.Mol, core: tuple[int, ...]):
     """Label the fixed subgraph in seed order, independent of the input atom order."""
-    from leadopt.chemistry.generate import core_signature
     from leadopt.chemistry.poses import fixed_core
+    from leadopt.chemistry.stereo import CoreSignature
 
     fixed_core(mol, smarts=None, indices=list(core))
-    return core_signature(Chem.RemoveAllHs(mol), core)
+    return CoreSignature(Chem.RemoveAllHs(mol), core)
 
 
-def _common(parent: Chem.Mol, child: Chem.Mol, threshold: int) -> tuple[np.ndarray, np.ndarray]:
+def _common(parent: Chem.Mol, child: Chem.Mol, threshold: int):
+    from leadopt.chemistry.symmetry import common_gate
+
     mcs = rdFMCS.FindMCS([parent, child], ringMatchesRingOnly=True, timeout=10)
     if mcs.canceled or mcs.numAtoms < threshold:
         raise ValueError("insufficient_common_core")
     query = Chem.MolFromSmarts(mcs.smartsString)
-    # Keep symmetry-related orderings of the same subgraph. Never fit or move the poses.
-    left, right = (
-        np.asarray(mol.GetSubstructMatches(query, uniquify=False, maxMatches=128))
-        for mol in (parent, child)
-    )
-    if not left.size or not right.size:
-        raise ValueError("unmatched_common_core")
-    return parent.GetConformer().GetPositions()[left], right
+    return common_gate(query, parent, child)
 
 
 def dock_batch(
@@ -262,7 +256,8 @@ def dock_batch(
     from fastmapper.pose import assess_pose, read_pocket
 
     from leadopt.adapters.ankyra import PoseResult, _identity, select_poses
-    from leadopt.chemistry.poses import core_rmsd
+    from leadopt.chemistry.poses import core_rmsd, validate_docking_core
+    from leadopt.chemistry.symmetry import fixed_symmetry
 
     if parent_id in candidates or not box.contains(parent):
         raise ValueError("Duplicate control ID or parent outside the fixed docking box")
@@ -283,6 +278,7 @@ def dock_batch(
         if seed_pose is None:
             seed_pose, seed_core = parent, fixed
         signature = _signature(parent, fixed)
+        validate_docking_core(parent, fixed)
         if not seed_core or _signature(seed_pose, seed_core) != signature:
             raise ValueError("Parent fixed core differs from the seed")
         pairs = list(zip(seed_core, fixed, strict=True))
@@ -343,17 +339,9 @@ def dock_batch(
                 mappings[key] = {
                     parent_indices[i]: order[j] for i, j in zip(fixed, cores[key], strict=True)
                 }
-                graph = molecules[key]
-                core_set = set(cores[key])
-                symmetries[key] = np.asarray(
-                    [
-                        m
-                        for m in graph.GetSubstructMatches(
-                            graph, useChirality=True, uniquify=False, maxMatches=128
-                        )
-                        if {m[i] for i in core_set} == core_set
-                    ]
-                )
+                prepared_heavy = {i: pos for pos, i in enumerate(_heavy_indices(mol))}
+                validate_docking_core(mol, tuple(prepared_heavy[order[j]] for j in cores[key]))
+                symmetries[key] = fixed_symmetry(molecules[key], cores[key])
             common[key] = _common(reference, molecules[key], report["threshold"])
         except ValueError as error:
             results[key] = PoseResult(None, (str(error),))
@@ -380,12 +368,7 @@ def dock_batch(
             pairs = list(zip(seed_core, cores[key], strict=True))
             if core_rmsd(seed_pose, pose, [pairs]) > gen.max_fixed_core_rmsd_A:
                 return "fixed_core_rmsd"
-        left, right = common[key]
-        xyz = positions[right]
-        limit = config.docking.max_parent_core_rmsd_A
-        if not any(
-            np.any(np.mean(np.sum((xyz - ref) ** 2, axis=2), axis=1) <= limit**2) for ref in left
-        ):
+        if not common[key](positions, config.docking.max_parent_core_rmsd_A):
             return "parent_core_rmsd"
         return None
 

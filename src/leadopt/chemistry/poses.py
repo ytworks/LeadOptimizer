@@ -6,7 +6,7 @@ from itertools import islice
 from pathlib import Path
 
 import numpy as np
-from rdkit import Chem
+from rdkit import Chem, rdBase
 
 
 def read_seed(path: Path) -> Chem.Mol:
@@ -110,6 +110,39 @@ def fixed_core(mol: Chem.Mol, *, smarts: str | None, indices: list[int]) -> tupl
     if remaining:
         raise ValueError("Fixed-core indices must be connected")
     return tuple(indices)
+
+
+def validate_docking_core(mol: Chem.Mol, core: tuple[int, ...]) -> None:
+    """Mirror Uni-Dock2 get_mol_with_indices before accepting a manual mapping."""
+    if not core:
+        return
+    heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1]
+    selected = {heavy[i] for i in core}
+    fragment = Chem.RWMol()
+    positions = {}
+    for i in sorted(selected):
+        original = mol.GetAtomWithIdx(i)
+        # Uni-Dock2 recreates atoms from symbols. Aromaticity comes from
+        # retained bonds, so a lone aromatic attachment atom can be valid.
+        atom = Chem.Atom(original.GetSymbol())
+        atom.SetChiralTag(original.GetChiralTag())
+        atom.SetFormalCharge(original.GetFormalCharge())
+        hydrogens = original.GetNumExplicitHs()
+        if atom.GetSymbol() in ("N", "P"):
+            hydrogens += sum(n.GetIdx() not in selected for n in original.GetNeighbors())
+        atom.SetNumExplicitHs(hydrogens)
+        positions[i] = fragment.AddAtom(atom)
+    for bond in mol.GetBonds():
+        i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+        if i in selected and j in selected:
+            fragment.AddBond(positions[i], positions[j], bond.GetBondType())
+    with rdBase.BlockLogs():
+        error = Chem.SanitizeMol(fragment, catchErrors=True)
+    if error:
+        raise ValueError(
+            f"Uni-Dock2 cannot sanitize the fixed core ({error}). "
+            "Include complete aromatic rings or choose another connected core."
+        )
 
 
 def core_rmsd(

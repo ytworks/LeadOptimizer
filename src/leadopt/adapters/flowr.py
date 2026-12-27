@@ -10,9 +10,10 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from rdkit import Chem, DataStructs, rdBase
 
-from leadopt.chemistry.generate import _ELEMENTS, _FP, Proposal, canonical, core_signature
+from leadopt.chemistry.generate import _ELEMENTS, _FP, Proposal, canonical
 from leadopt.chemistry.generate import generate as local
 from leadopt.chemistry.poses import core_rmsd
+from leadopt.chemistry.stereo import CoreSignature, topology
 from leadopt.runtime import DiagnosticError
 from leadopt.state import digest, key, write_json
 
@@ -60,38 +61,34 @@ def jobs(parent, fixed, settings, count, seed):
     ]
 
 
-def _match(parent, child, retained, threshold):
-    # Removing atoms in descending order preserves the original atom order in the query.
+def _match(parent, child, retained, fixed, threshold, fixed_threshold):
     ids = sorted(retained)
-    query = Chem.RWMol(parent)
-    for i in reversed(range(parent.GetNumAtoms())):
-        if i not in retained:
-            query.RemoveAtom(i)
-    query.UpdatePropertyCache(strict=False)
+    query = topology(parent, ids)
+    intact = CoreSignature(parent, ids)
+    required = CoreSignature(parent, fixed)
     best = None
-    for match in child.GetSubstructMatches(
-        query, useChirality=True, uniquify=False, maxMatches=4096
-    ):
+    reason = "retained_core"
+    for match in child.GetSubstructMatches(query, uniquify=False, maxMatches=4096):
+        if not intact.matches(CoreSignature(child, match), strict=False):
+            continue
         mapping = dict(zip(ids, match, strict=True))
-        if any(
-            parent.GetAtomWithIdx(i).GetFormalCharge() != child.GetAtomWithIdx(j).GetFormalCharge()
-            or parent.GetAtomWithIdx(i).GetIsotope() != child.GetAtomWithIdx(j).GetIsotope()
-            or parent.GetAtomWithIdx(i).GetIsAromatic() != child.GetAtomWithIdx(j).GetIsAromatic()
-            for i, j in mapping.items()
-        ):
+        rms = core_rmsd(parent, child, [list(mapping.items())])
+        if rms > threshold:
+            continue
+        mapped = tuple(mapping[i] for i in fixed)
+        if fixed and required != CoreSignature(child, mapped):
+            if reason == "retained_core":
+                reason = "fixed_core_mismatch"
             continue
         if (
-            sum(
-                b.GetBeginAtomIdx() in match and b.GetEndAtomIdx() in match
-                for b in child.GetBonds()
-            )
-            != query.GetNumBonds()
+            fixed
+            and core_rmsd(parent, child, [list(zip(fixed, mapped, strict=True))]) > fixed_threshold
         ):
+            reason = "fixed_core_rmsd"
             continue
-        rms = core_rmsd(parent, child, [list(mapping.items())])
-        if rms <= threshold and (best is None or rms < best[0]):
-            best = rms, mapping
-    return None if best is None else best[1]
+        if best is None or rms < best[0]:
+            best = rms, mapped
+    return (None, reason) if best is None else (best[1], None)
 
 
 def accept(parent, child, fixed, job, config, attempt, on_outside=None):
@@ -142,18 +139,16 @@ def accept(parent, child, fixed, job, config, attempt, on_outside=None):
         retained.update(range(parent.GetNumAtoms()))
     mapped = ()
     if retained:
-        mapping = _match(parent, child, retained, config.docking.max_parent_core_rmsd_A)
-        if not mapping:
-            return outside("retained_core")
-        mapped = tuple(mapping[i] for i in fixed)
-        if fixed and core_signature(parent, fixed) != core_signature(child, mapped):
-            return outside("fixed_core_mismatch")
-        if (
-            fixed
-            and core_rmsd(parent, child, [list(zip(fixed, mapped, strict=True))])
-            > g.max_fixed_core_rmsd_A
-        ):
-            return outside("fixed_core_rmsd")
+        mapped, reason = _match(
+            parent,
+            child,
+            retained,
+            fixed,
+            config.docking.max_parent_core_rmsd_A,
+            g.max_fixed_core_rmsd_A,
+        )
+        if reason:
+            return outside(reason)
     for prop in child.GetPropNames():
         child.ClearProp(prop)
     return Proposal(child, text, mapped, site, attempt)
