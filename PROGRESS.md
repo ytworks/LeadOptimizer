@@ -12,6 +12,10 @@ FEP-executed CSVs per generation, retaining every screened proposal and reason.
 
 ## Current Status
 
+[Follow-up fixes](docs/plans/2026-12-27-review-recovery.md) are in progress
+for CPU analysis after GPU exhaustion, redistribution of unused edges and
+artifact hashes on early exit. Use CPU tests and read-only Docker replay.
+
 The [post-review GPU test](docs/plans/2026-12-27-reviewed-gpu-smoke.md)
 completed on eight GPUs. The 7bc98cb image docked 12 TYK2 proposals and a
 control, ran one QC-passing edge and selected one off-range template. No final
@@ -59,6 +63,11 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Start the second PR review fixes
+
+The [plan](docs/plans/2026-12-27-review-recovery.md) covers the three
+remaining cases in the review of 77a93a0.
 
 ### 2026-12-27 — Verify the reviewed GPU image end to end
 
