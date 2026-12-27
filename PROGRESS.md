@@ -12,9 +12,12 @@ FEP-executed CSVs per generation, retaining every screened proposal and reason.
 
 ## Current Status
 
-[Follow-up fixes](docs/plans/2026-12-27-review-recovery.md) are in progress
-for CPU analysis after GPU exhaustion, redistribution of unused edges and
-artifact hashes on early exit. Use CPU tests and read-only Docker replay.
+[Follow-up fixes](docs/plans/2026-12-27-review-recovery.md) recover pending
+CPU analysis after GPU exhaustion, reconsider paths when their actual edge
+allowance grows and preserve verified outputs on early exit. Each stereo
+mode passed 705 CPU tests with six skips. Docker passed 60 checks with the
+updated source, including read-only replay of one and two generations and
+a 512-proposal docking run. No new GPU work or production build in this round.
 
 The [post-review GPU test](docs/plans/2026-12-27-reviewed-gpu-smoke.md)
 completed on eight GPUs. The 7bc98cb image docked 12 TYK2 proposals and a
@@ -63,6 +66,12 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Complete the three follow-up fixes
+
+The [recovery tests](docs/plans/2026-12-27-review-recovery.md) cover exhausted
+GPU and wall budgets, shared paths and the hashes of verified files. CPU-only
+recovery rejects changed inputs before charging extra time.
 
 ### 2026-12-27 — Start the second PR review fixes
 
