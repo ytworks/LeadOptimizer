@@ -140,3 +140,16 @@ LEADOPT_TEST_GPU_RUN=1 LEADOPT_GPU_IMAGE=leadopt:dev-gpu \
 LEADOPT_CUFEP_SOURCE="$PWD/../cuFEP" \
   .venv/bin/python -m pytest -q tests/integration/test_gpu_run.py
 ```
+
+同じ設定で完了した 1 辺の TYK2 出力は、下記で読み取り専用の再検査ができます。
+入力時のコンテナ内の絶対パスを保ってください。生成 ID と原子対応を照合し、
+実際の出力 SDF と cuFEP の解析結果から世代別 CSV を再構成して比較します。
+この試験はドッキングや MD を起動しません。
+
+```bash
+docker run --rm --network=none --user "$(id -u):$(id -g)" \
+  -v "$PWD/results:/results:ro" -v "$PWD/tests:/opt/leadopt/tests:ro" \
+  -w /opt/leadopt -e LEADOPT_REPLAY_TYK2=/results/run01 \
+  --entrypoint /opt/leadopt/env/bin/python leadopt:dev-gpu \
+  -m pytest -q -p no:cacheprovider tests/integration/test_replay.py
+```

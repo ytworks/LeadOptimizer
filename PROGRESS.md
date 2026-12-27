@@ -14,15 +14,25 @@ evaluation budget. Write all, selected and FEP-executed CSVs per generation.
 The [implementation plan](docs/plans/2026-12-27-lead-optimization.md) is active.
 The run command now connects input checks, RDKit generation, template docking,
 fixed-pose mapping, native preflight, MD reservation, analysis and CSV export.
-The CPU suite passed 301 contracts, including a two-generation replay,
-a completed-run resume and the 30,000-slot allocation check. This is not a
-measurement of throughput or the number of distinct structures attainable.
-The GPU image built on Linux. Validation of one full TYK2 edge is in progress.
+The CPU suite passed 342 contracts. The pinned TYK2 seed generated
+30,000 distinct proposals across the initial and resampling quotas in a
+CPU-only test. This does not measure full-scale GPU throughput.
+The combined Docker entrypoint docked 12 proposals and one control on CUDA.
+A read-only replay recovered all 12 raw candidate scores, nine accepted
+poses and the same one-edge FastMapper input. Both native systems passed
+validation. The solvent leg finished and the complex leg is sampling.
 FLOWR.ROOT, performance comparisons and release qualification remain open.
 No image has been published. The [CI workflow](.github/workflows/ci.yml)
 covers the development harness and CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Verify the native handoff on CUDA
+
+The [draft](https://github.com/ytworks/LeadOptimizer/pull/2) now separates raw
+pose scores from accepted scores, preserves partial-generation reports and
+bounds verification closures across parents. The [readback](tests/integration/test_replay.py)
+checks recorded poses and edge identity without spending another GPU edge.
 
 ### 2026-12-27 — Exercise leadopt run with three inputs
 
@@ -49,37 +59,3 @@ Updated the [plan](docs/plans/2026-12-27-lead-optimization.md) after user feedba
 Target up to 30,000 new proposals per generation across all parents.
 The 128 limit now sizes a docking batch. Each control, intermediate and
 retry counts toward the 200,000 total, including the last partial batch.
-
-### 2026-12-27 — Audit the prepared network before any production run
-
-Added [preparation checks](src/leadopt/adapters/cufep.py) to the
-[plan](docs/plans/2026-12-27-lead-optimization.md). Tests reject substitutions,
-missing checksums, non-neutral charges and inconsistent endpoint mappings.
-An opt-in TYK2 test covers native preparation on CUDA hardware.
-
-### 2026-12-27 — Preserve the selected pose through FastMapper
-
-Tested simulated Uni-Dock2 records and direct fixed-pose edges with
-FastMapper 0.2.2 and a synthetic receptor. The [draft](https://github.com/ytworks/LeadOptimizer/pull/2)
-checks atom order, coordinates and IDs before exposing a bundle.
-
-### 2026-12-27 — Pin the engine revisions and test molecular properties
-
-Added the CPU contract job and a licensed TYK2 fixture. Nine local tests
-confirm the thirteen descriptors, expected violations and interval handling.
-
-### 2026-12-27 — Start lead optimization
-
-Recorded the [implementation plan](docs/plans/2026-12-27-lead-optimization.md)
-including the resampling reserve and independent first-generation lineages.
-
-### 2026-12-27 — Check progress at session start and in CI
-
-Completed the [harness plan](docs/plans/2026-12-27-development-harness.md).
-The same checker warns at session start and fails CI so contributors can
-correct the log before merging.
-
-### 2026-12-27 — Start the development harness
-
-Adopted shared instructions and a progress log so contributors, Claude Code and
-Codex can resume work from the same [plan](docs/plans/2026-12-27-development-harness.md).
