@@ -19,6 +19,7 @@ from leadopt.adapters.replan import surviving_endpoints
 from leadopt.adapters.results import QCReport
 from leadopt.allocation import DockingBatch, fep_limits, reserve_generation
 from leadopt.artifacts import publish
+from leadopt.chemistry import docking_core
 from leadopt.chemistry.generate import canonical, generate
 from leadopt.chemistry.poses import core_rmsd
 from leadopt.chemistry.screening import screen
@@ -225,6 +226,12 @@ class Search:
             core = bridge_core(Chem.RemoveAllHs(parent.mol), parent.core, mol)
             if core is None:
                 return None
+        excluded = docking_core.screened_out(
+            self.db, name, parent.mol, parent.core, self.config, {name: mol}
+        )
+        if name in excluded:
+            self.runtime.emit("intermediate_rejected", intermediate=name, reason=excluded[name])
+            return None
         control = name + "-control"
         if not self.budget.reserve_extra(name, kind="intermediate", input_ids=[control, name]):
             return None
@@ -388,11 +395,18 @@ class Search:
                     proposed[name] = item
                 self._attempted(pid, item.attempt)
             self.seen.update(generated)
-            retained = (
-                self.budget.retain(batch.batch_id, tuple(proposed))
-                if cfg.predock_filter.enabled
-                else self.budget.trim(batch.batch_id, len(proposed))
+            excluded = docking_core.screened_out(
+                self.db,
+                batch.batch_id,
+                parent.mol,
+                parent.core,
+                cfg,
+                {k: v.mol for k, v in proposed.items()},
             )
+            for name, reason in excluded.items():
+                del proposed[name]
+                records[name] = replace(records[name], docking_reason=reason, fep_reason=reason)
+            retained = self.budget.retain(batch.batch_id, tuple(proposed))
             if retained != tuple(proposed):
                 raise ValueError("Generated IDs differ from reserved slots")
             if rejected:
@@ -400,9 +414,18 @@ class Search:
                     "predock_filtered",
                     generation=generation,
                     batch=batch.batch_id,
-                    excluded=len(generated) - len(proposed),
-                    admitted=len(proposed),
+                    excluded=sum(rejected.values()),
+                    admitted=len(proposed) + len(excluded),
                     filter_reasons=dict(rejected),
+                )
+            if excluded:
+                self.runtime.emit(
+                    "docking_core_rejected",
+                    generation=generation,
+                    batch=batch.batch_id,
+                    min_core_atoms=docking_core.threshold(parent.mol, parent.core, cfg),
+                    reasons=dict(Counter(excluded.values())),
+                    admitted=len(proposed),
                 )
             if not proposed:
                 continue

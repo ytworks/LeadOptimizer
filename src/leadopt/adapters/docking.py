@@ -256,6 +256,7 @@ def dock_batch(
     from fastmapper.pose import assess_pose, read_pocket
 
     from leadopt.adapters.ankyra import PoseResult, _identity, select_poses
+    from leadopt.chemistry.docking_core import threshold
     from leadopt.chemistry.poses import core_rmsd, validate_docking_core
     from leadopt.chemistry.symmetry import fixed_symmetry
 
@@ -301,7 +302,9 @@ def dock_batch(
         "receptor": str(receptor.resolve()),
         "box": {"center": box.center, "size": box.size},
         "seed": seed,
-        "min_core_atoms": config.docking.min_core_atoms,
+        "min_core_atoms": threshold(parent, fixed, config)
+        if fixed
+        else config.docking.min_core_atoms,
     }
     # The run manifest guards the image, preparation tools and receptor on resume.
     if isinstance(getattr(run, "out", None), Path) and work.is_relative_to(run.out):
