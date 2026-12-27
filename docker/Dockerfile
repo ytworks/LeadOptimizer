@@ -59,6 +59,9 @@ RUN printf '%s\n' /opt/leadopt/mapper > "$CONDA_PREFIX/lib/python3.12/site-packa
  && test "$(cat /licenses/cuPotential-COMMIT)" = "92c0a4f298c44a612e984cd0143cce025c6406dc" \
  && HOME=/tmp/check cufep-python -c 'from fastmapper.fep import _check_environment; _check_environment("cufep")' \
  && fastmapper-fep --help >/dev/null
+COPY docker/patch_ud2_sdf.py docker/check_ud2_sdf.py ./docker/
+RUN /opt/micromamba/envs/ud2/bin/python docker/patch_ud2_sdf.py \
+ && /opt/micromamba/envs/ud2/bin/python docker/check_ud2_sdf.py
 COPY examples ./examples
 COPY src ./src
 RUN leadopt schema --config examples/leadopt.example.yaml --json >/dev/null \

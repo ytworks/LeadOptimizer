@@ -15,6 +15,8 @@
   "sha256": {
     "libcupo.so.0.3.5": "da4f3a289acc208f08c1fd3212f51de4260a0a3b408a61d63b5a284995f4e966",
     "unidock2-0.6.3-cuda13_py310_2.conda": "57223f7d7f08f4ec1493be3d0a588e173c472bdf647752f5c93857bce5ab91a0",
+    "ud2_topology_original": "1e8000604a13372bd5df0eef4f4e7c8e3ffaa26d47654e0a860c20f4b0b910e6",
+    "ud2_topology_sequential": "b4e4f0bd607e9f1a36ffabb4c6bf73874582c5e6fdd59ca530f1c3d24a142e33",
     "examples/rbfe_tyk2/protein.pdb": "48f74bbee93e858b1af628edb4620ec12061f51dc0f93850346c68d0626f6a52",
     "examples/rbfe_tyk2/ligands.sdf": "94a5547f3809a81b37cb95837a84e34991d8900ac43c4885429caf3905eae268"
   },

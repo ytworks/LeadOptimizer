@@ -47,6 +47,12 @@ def inventory(root):
     metadata = json.loads(meta.read_bytes())
     expected = lock["sha256"][meta.stem + ".conda"]
     require(metadata["sha256"] == expected, "Unexpected Uni-Dock2 package")
+    reader = folder / "lib/python3.10/site-packages/unidock_processing/unidocktools"
+    require(
+        sha(reader / "unidock_ligand_topology_builder.py")
+        == lock["sha256"]["ud2_topology_sequential"],
+        "Unexpected Uni-Dock2 batch reader",
+    )
     for package, name in (("engine", "NOTICE"), ("processing", "LICENSE")):
         dist = f"unidock_{package}-{metadata['version']}.dist-info"
         base = folder / "lib/python3.10/site-packages" / dist
