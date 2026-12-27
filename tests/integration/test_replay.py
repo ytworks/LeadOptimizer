@@ -20,6 +20,7 @@ from leadopt.adapters.results import read_summary
 from leadopt.chemistry.poses import fixed_core, read_seed, seed_box
 from leadopt.config import Config, PredockFilter, load_config
 from leadopt.generation import finish_generation
+from leadopt.generation_seeds import write_seed_ledger
 from leadopt.search import Parent, Search
 from leadopt.state import digest, key
 
@@ -141,6 +142,11 @@ def _inspect(source, out):
             out, n, records.values(), previous=search.history, fit=search._fit(), config=config
         )
         search.history[n] = result.records
+        if config.biohop.enabled:
+            directory = out / "generations" / f"{n:04d}"
+            write_seed_ledger(directory, [search.seed_pools[n, pid]], result.records)
+            relative = directory.relative_to(out) / "generation_seeds.csv"
+            assert digest(out / relative) == digest(source / relative)
         if n < len(launches):
             (template,) = result.templates
             c = template.candidate

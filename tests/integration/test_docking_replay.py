@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from pydantic import Field
+from pydantic import model_serializer
 from rdkit import Chem
 
 from leadopt.chemistry import generate
@@ -87,15 +87,22 @@ class _Offline:
         pytest.fail("Replaying a complete batch must never launch an engine")
 
 
-class _LegacyConfig(Config):
-    # Search hashes model_dump() into each draw request. Keep the exact old
-    # identity while still making the old behavior explicit to the generator.
-    predock_filter: PredockFilter = Field(default=PredockFilter(enabled=False), exclude=True)
+class _RecordedConfig(Config):
+    # Replay a resolved file without adding the defaults of newer opt-in features
+    # to the hashed request. The real CLI still requires an exact source match.
+    predock_filter: PredockFilter = PredockFilter(enabled=False)
+
+    @model_serializer(mode="wrap")
+    def preserve_recorded_sections(self, serialize):
+        result = serialize(self)
+        for name in ("predock_filter", "biohop"):
+            if name not in self.model_fields_set:
+                result.pop(name, None)
+        return result
 
 
 def _replay_config(saved):
-    model = Config if "predock_filter" in saved else _LegacyConfig
-    return model.model_validate(saved)
+    return _RecordedConfig.model_validate(saved)
 
 
 def _legacy_csv(path, source_hash):
@@ -166,6 +173,15 @@ def replay(source, tmp_path):
         if name == "all":
             assert digest(actual) == summary["all_csv_sha256"]
         assert digest(actual) == digest(source / "generations/0001" / path.name)
+
+
+@pytest.mark.parametrize("screening", [True, False])
+def test_recordings_before_biohop_preserve_exact_settings_hash(screening):
+    omitted = {"biohop"} if screening else {"biohop", "predock_filter"}
+    saved = Config().model_dump(mode="json", exclude=omitted)
+    config = _replay_config(saved)
+    assert not config.biohop.enabled and config.predock_filter.enabled is screening
+    assert key(config.model_dump(mode="json")) == key(saved)
 
 
 def test_only_legacy_docking_replays_use_the_unscreened_checkpoint_identity():
