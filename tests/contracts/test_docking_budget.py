@@ -1,6 +1,8 @@
 """Persistent, run-wide admission and charging of docking work."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from threading import Barrier
 
 import pytest
@@ -58,6 +60,119 @@ def test_generator_exhaustion_resume_and_irreversible_start(tmp_path):
     with pytest.raises(ValueError):
         DockingBudget(path, 130)
     assert ledger.counts() == DockingCounts(4, 0, 125)
+
+
+def test_sparse_selection_preserves_request_and_charges_exact_ids_on_resume(tmp_path):
+    path = tmp_path / "run.db"
+    ledger = DockingBudget(path, 6)
+    slots = ("A", "B", "C", "D", "E")
+    assert ledger.reserve_batch("a", control_id="P", candidate_ids=slots) == slots
+    assert ledger.retain("a", ["B", "E"]) == ("B", "E")
+    resumed = DockingBudget(path, 6)
+    assert resumed.counts() == DockingCounts(0, 3, 3)
+    assert resumed.reserve_batch("a", control_id="P", candidate_ids=slots) == ("B", "E")
+    with pytest.raises(ValueError):
+        resumed.reserve_batch("a", control_id="P", candidate_ids=["B", "E"])
+    assert resumed.reserve_batch("b", control_id="Q", candidate_ids=slots) == ("A", "B")
+    assert resumed.retain("a", ["B", "E"]) == ("B", "E")
+    assert resumed.start("a") == ("P", "B", "E")
+    assert ledger.start("a") == ()
+    assert ledger.retain("a", ["B", "E"]) == ("B", "E")
+    assert ledger.counts() == DockingCounts(3, 3, 0)
+
+
+def test_retain_none_releases_control_and_cannot_reopen_on_resume(tmp_path):
+    path = tmp_path / "run.db"
+    ledger = DockingBudget(path, 3)
+    ledger.reserve_batch("a", control_id="P", candidate_ids=["A", "B"])
+    assert ledger.retain("a", []) == ()
+    resumed = DockingBudget(path, 3)
+    assert resumed.reserve_batch("a", control_id="P", candidate_ids=["A", "B"]) == ()
+    assert resumed.retain("a", []) == ()
+    with pytest.raises(ValueError):
+        resumed.retain("a", ["B"])
+    assert resumed.start("a") == ()
+    assert resumed.counts() == DockingCounts(0, 0, 3)
+
+
+def test_retain_only_ordered_distinct_admitted_candidates(tmp_path):
+    ledger = DockingBudget(tmp_path / "run.db", 4)
+    ledger.reserve_extra("extra", kind="retry", input_ids=["R"])
+    assert ledger.reserve_batch("a", control_id="P", candidate_ids=["A", "B", "C"]) == ("A", "B")
+    for invalid in (["C"], ["P"], ["A", "A"], ["B", "A"], ["unknown"]):
+        with pytest.raises(ValueError):
+            ledger.retain("a", invalid)
+    for batch in ("missing", "extra"):
+        with pytest.raises(ValueError):
+            ledger.retain(batch, [])
+    assert ledger.counts() == DockingCounts(0, 4, 0)
+    assert ledger.start("a") == ("P", "A", "B")
+    with pytest.raises(ValueError):
+        ledger.retain("a", ["B"])
+
+
+@pytest.mark.parametrize("selected", [("A", "B", "C"), ("A", "C")])
+def test_screening_decision_is_final_even_before_start(tmp_path, selected):
+    path = tmp_path / "run.db"
+    ledger = DockingBudget(path, 4)
+    ledger.reserve_batch("a", control_id="P", candidate_ids=["A", "B", "C"])
+    assert ledger.retain("a", selected) == selected
+    resumed = DockingBudget(path, 4)
+    for changed in (["A"], ["A", "B"], []):
+        with pytest.raises(ValueError):
+            resumed.retain("a", changed)
+    with pytest.raises(ValueError):
+        resumed.trim("a", 1)
+    assert resumed.start("a") == ("P", *selected)
+
+
+def test_concurrent_conflicting_selections_commit_only_one_decision(tmp_path):
+    path = tmp_path / "run.db"
+    ledger = DockingBudget(path, 5)
+    ledger.reserve_batch("a", control_id="P", candidate_ids=["A", "B", "C", "D"])
+    barrier = Barrier(2)
+
+    def select(kept):
+        barrier.wait()
+        try:
+            return ledger.retain("a", kept)
+        except ValueError:
+            return None
+
+    choices = [("A", "C"), ("B", "D")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(select, choices))
+    assert results.count(None) == 1
+    (kept,) = (ids for ids in results if ids)
+    assert kept in choices
+    assert DockingBudget(path, 5).start("a") == ("P", *kept)
+    assert ledger.counts() == DockingCounts(3, 0, 2)
+
+
+def test_legacy_prefix_replay_without_writes_and_new_sparse_selection(tmp_path):
+    path = tmp_path / "run.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE docking_limit (id INTEGER PRIMARY KEY, evaluations INTEGER);
+            INSERT INTO docking_limit VALUES (1, 5);
+            CREATE TABLE docking_batches (
+                batch_id TEXT PRIMARY KEY, kind TEXT, requested TEXT, admitted INTEGER, state TEXT
+            );
+            INSERT INTO docking_batches VALUES
+                ('old', 'candidate', '["P", "A", "B"]', 2, 'started'),
+                ('pending', 'candidate', '["P", "C", "D"]', 3, 'reserved');
+        """)
+    path.chmod(0o444)
+    try:
+        ledger = DockingBudget(path, 5)
+        assert ledger.reserve_batch("old", control_id="P", candidate_ids=["A", "B"]) == ("A",)
+        assert ledger.retain("old", ["A"]) == ("A",)
+        assert ledger.start("old") == ()
+    finally:
+        path.chmod(0o600)
+    assert ledger.retain("pending", ["D"]) == ("D",)
+    assert ledger.start("pending") == ("P", "D")
+    assert ledger.counts() == DockingCounts(4, 0, 1)
 
 
 @pytest.mark.parametrize("action", ["trim", "release"])

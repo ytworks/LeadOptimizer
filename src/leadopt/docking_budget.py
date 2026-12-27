@@ -1,7 +1,7 @@
 """Reserve docking work before generation in the run's SQLite database.
 
 Use a stable batch ID per parent pose, generation and attempt. Candidate IDs can
-be provisional slot IDs. Persist their molecule assignments before trimming.
+be provisional slot IDs. Persist their molecule assignments before screening.
 Only the caller receiving a nonempty start() result may launch that batch.
 """
 
@@ -33,6 +33,21 @@ def _ids(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(map(_id, values)))
 
 
+def _batch(db: sqlite3.Connection, batch_id: str) -> dict | None:
+    # Older ledgers have no retained column. Keep them readable without a migration.
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    row = cursor.execute(
+        "SELECT * FROM docking_batches WHERE batch_id = ?", (_id(batch_id),)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def _inputs(row: dict) -> tuple[str, ...]:
+    ids = json.loads(row.get("retained") or row["requested"])
+    return tuple(ids[: row["admitted"]])
+
+
 class DockingBudget:
     def __init__(self, path: Path, limit: int):
         if type(limit) is not int or limit < 1:
@@ -44,8 +59,10 @@ class DockingBudget:
                 "CREATE TABLE IF NOT EXISTS docking_limit "
                 "(id INTEGER PRIMARY KEY CHECK(id = 1), evaluations INTEGER NOT NULL)"
             )
-            db.execute("INSERT OR IGNORE INTO docking_limit VALUES (1, ?)", (limit,))
-            if db.execute("SELECT evaluations FROM docking_limit").fetchone() != (limit,):
+            prior = db.execute("SELECT evaluations FROM docking_limit").fetchone()
+            if prior is None:
+                db.execute("INSERT INTO docking_limit VALUES (1, ?)", (limit,))
+            elif prior != (limit,):
                 raise ValueError("Cannot change the docking limit on resume")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS docking_batches (
@@ -53,7 +70,8 @@ class DockingBudget:
                     kind TEXT NOT NULL CHECK(kind IN ('candidate', 'retry', 'intermediate')),
                     requested TEXT NOT NULL,
                     admitted INTEGER NOT NULL CHECK(admitted >= 0),
-                    state TEXT NOT NULL CHECK(state IN ('reserved', 'started', 'released'))
+                    state TEXT NOT NULL CHECK(state IN ('reserved', 'started', 'released')),
+                    retained TEXT
                 )"""
             )
 
@@ -95,14 +113,11 @@ class DockingBudget:
     def _reserve(self, batch_id: str, kind: str, ids: tuple[str, ...]) -> tuple[str, ...]:
         requested = json.dumps(ids)
         with self._transaction() as db:
-            row = db.execute(
-                "SELECT kind, requested, admitted FROM docking_batches WHERE batch_id = ?",
-                (_id(batch_id),),
-            ).fetchone()
+            row = _batch(db, batch_id)
             if row is not None:
-                if row[:2] != (kind, requested):
+                if (row["kind"], row["requested"]) != (kind, requested):
                     raise ValueError("Conflicting docking batch ID")
-                return ids[: row[2]]
+                return _inputs(row)
             remaining = self._counts(db).remaining
             if kind == "candidate":
                 n = min(len(ids), remaining)
@@ -111,43 +126,70 @@ class DockingBudget:
             else:
                 n = len(ids) if len(ids) <= remaining else 0
             db.execute(
-                "INSERT INTO docking_batches VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO docking_batches (batch_id, kind, requested, admitted, state) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (batch_id, kind, requested, n, "reserved" if n else "released"),
             )
             return ids[:n]
+
+    def retain(self, batch_id: str, candidate_ids: Sequence[str]) -> tuple[str, ...]:
+        """Finalize an ordered subset of admitted candidates. Replays must match exactly."""
+        kept = _ids(candidate_ids)
+        if len(kept) != len(candidate_ids):
+            raise ValueError("Duplicate retained candidate IDs")
+        with self._transaction() as db:
+            row = _batch(db, batch_id)
+            if row is None or row["kind"] != "candidate":
+                raise ValueError("Unknown candidate batch")
+            inputs = _inputs(row)
+            if row.get("retained") is not None or row["state"] != "reserved":
+                if kept != inputs[1:]:
+                    raise ValueError("Conflicting retained candidate IDs")
+                return kept
+            selected = set(kept)
+            if kept != tuple(i for i in inputs[1:] if i in selected):
+                raise ValueError("Expected admitted candidate IDs in reservation order")
+            if "retained" not in row:
+                db.execute("ALTER TABLE docking_batches ADD COLUMN retained TEXT")
+            # Record even an unchanged selection so a replay cannot screen out more IDs.
+            retained = (inputs[0], *kept) if kept else ()
+            db.execute(
+                "UPDATE docking_batches SET retained = ?, admitted = ?, state = ? "
+                "WHERE batch_id = ?",
+                (json.dumps(retained), len(retained), "reserved" if kept else "released", batch_id),
+            )
+            return kept
 
     def trim(self, batch_id: str, keep: int) -> tuple[str, ...]:
         """Retain a candidate prefix after generation. Zero also frees the control."""
         if type(keep) is not int or keep < 0:
             raise ValueError("Expected a nonnegative number of candidates")
         with self._transaction() as db:
-            row = db.execute(
-                "SELECT requested, admitted, state FROM docking_batches "
-                "WHERE batch_id = ? AND kind = 'candidate'",
-                (_id(batch_id),),
-            ).fetchone()
-            if row is None:
+            row = _batch(db, batch_id)
+            if row is None or row["kind"] != "candidate":
                 raise ValueError("Unknown candidate batch")
-            requested, admitted, state = row
+            admitted = row["admitted"]
             n = keep + 1 if keep else 0
-            if n > admitted or (state == "started" and n != admitted):
-                raise ValueError("Cannot expand a reservation or trim started work")
+            finalized = row["state"] == "started" or row.get("retained") is not None
+            if n > admitted or (finalized and n != admitted):
+                raise ValueError("Cannot expand a reservation or trim finalized work")
             if n < admitted:
                 db.execute(
                     "UPDATE docking_batches SET admitted = ?, state = ? WHERE batch_id = ?",
                     (n, "reserved" if n else "released", batch_id),
                 )
-            return tuple(json.loads(requested)[1:n])
+            return _inputs(row)[1:n]
 
     def start(self, batch_id: str) -> tuple[str, ...]:
         """Charge all inputs just before launch. Interrupted launches stay charged."""
         with self._transaction() as db:
-            row = db.execute(
-                "UPDATE docking_batches SET state = 'started' "
-                "WHERE batch_id = ? AND state = 'reserved' RETURNING requested, admitted",
-                (_id(batch_id),),
-            ).fetchone()
-            return tuple(json.loads(row[0])[: row[1]]) if row else ()
+            row = _batch(db, batch_id)
+            if row is None or row["state"] != "reserved":
+                return ()
+            db.execute(
+                "UPDATE docking_batches SET state = 'started' WHERE batch_id = ?", (batch_id,)
+            )
+            return _inputs(row)
 
     def release_pending(self) -> None:
         """Release unused slots only when the run is terminal."""
