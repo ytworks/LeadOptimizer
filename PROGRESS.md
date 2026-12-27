@@ -11,8 +11,10 @@ evaluation budget. Write all, selected and FEP-executed CSVs per generation.
 
 ## Current Status
 
-A [follow-up review](docs/plans/2026-12-27-implementation-review.md) is checking
-execution, physical identity, QC, recovery and exports on small fixtures.
+The [follow-up review](docs/plans/2026-12-27-implementation-review.md) is complete.
+The one-GPU check used four TYK2 proposals and a parent control. The accepted
+pose retained its six-atom ring at 0.0237 Å RMSD after FastMapper export.
+The reviewed code passed the two-generation Docker replay without new MD.
 
 The [implementation plan](docs/plans/2026-12-27-lead-optimization.md) is complete
 for local GPU builds. The three-input Docker entrypoint exercised TYK2 on
@@ -24,7 +26,7 @@ new MD. Native preflight validated a separate two-edge intermediate route.
 All four FLOWR.ROOT modes ran on CUDA. Hybrid mode docked 24 proposals and
 stopped at the configured time budget before MD.
 
-The CPU suite passed 461 tests. It covers cycle quarantine, an independent
+The CPU suite passed 527 tests. It covers cycle quarantine, an independent
 verification edge, sparse generator recovery and parallel CSV equivalence.
 The 1/2/4 GPU docking pilot compared 512 proposals per layout. The user
 requested small development tests. We stopped the optional 30,000-candidate
@@ -39,6 +41,14 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Verify fixed cores and correct accounting and QC
+
+The [review](docs/plans/2026-12-27-implementation-review.md) fixed symmetric
+ring ordering, partial stereochemistry, bridge allocation, protocol checks,
+FEP admission records, recovery and budget enforcement. Separate CSVs record
+excluded scaffold edits. The Docker checks mounted the reviewed source
+read-only over the existing image. No new MD or full-scale campaign ran.
 
 ### 2026-12-27 — Review the implementation against the agreed search behavior
 
