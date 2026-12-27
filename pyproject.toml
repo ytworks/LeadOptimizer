@@ -16,6 +16,9 @@ dependencies = [
     "pyyaml>=6.0.2,<7",
 ]
 
+[project.scripts]
+leadopt = "leadopt.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest==9.2.0",
