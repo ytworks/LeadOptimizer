@@ -8,7 +8,7 @@ RUN uv sync --locked --only-group dev --inexact --no-install-project --no-instal
  && env/bin/python -I -c 'import pytest; from leadopt.adapters import native'
 COPY tests/fixtures/tyk2/ligands.sdf tests/fixtures/tyk2/
 COPY docker/flowr/build.sh docker/flowr/
-COPY tests/integration/test_docking_replay.py tests/integration/test_replay.py tests/integration/test_tyk2_bridge.py tests/integration/
+COPY tests/integration/test_docking_replay.py tests/integration/test_replay*.py tests/integration/test_tyk2_bridge.py tests/integration/
 COPY tests/contracts/test_flowr_worker.py tests/contracts/
 USER 1000:1000
 RUN --network=none env/bin/python -m pytest -q -p no:cacheprovider tests

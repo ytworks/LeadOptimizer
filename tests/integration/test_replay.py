@@ -1,6 +1,6 @@
 """Recheck a completed one- or two-edge TYK2 run without invoking docking or simulation.
 
-Run in the GPU image without --gpus. Mount the original /results directory
+Use the test image built from the GPU image, without --gpus. Mount the /results directory
 at its original path read-only, set LEADOPT_REPLAY_TYK2=/results/run01.
 """
 
@@ -8,6 +8,7 @@ import csv
 import json
 import os
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -16,11 +17,11 @@ from test_docking_replay import recorded_draws
 
 from leadopt.adapters import native
 from leadopt.adapters.results import read_summary
-from leadopt.chemistry.poses import read_seed, seed_box
+from leadopt.chemistry.poses import fixed_core, read_seed, seed_box
 from leadopt.config import Config, PredockFilter, load_config
 from leadopt.generation import finish_generation
 from leadopt.search import Parent, Search
-from leadopt.state import digest
+from leadopt.state import digest, key
 
 
 def _read(path):
@@ -55,8 +56,8 @@ class _RecordedDocking:
         assert stage == "docking"
         job = _read(cwd / "job.json")
         recorded = _read(source / "job.json")
-        for key in ("paths", "mapping", "receptor", "box", "seed"):
-            assert job[key] == recorded[key]
+        for field in ("paths", "mapping", "receptor", "box", "seed"):
+            assert job[field] == recorded[field]
         shutil.copyfile(source / "poses.sdf", cwd / "poses.sdf")
 
 
@@ -72,13 +73,25 @@ def _replay_config(saved, config):
 
 
 def _inspect(source, out):
+    recorded = _read(source / "inputs.json")["request"]
+    for name in ("target.pdb", "seed.sdf", "constraints.yaml"):
+        path = source / "inputs" / name
+        if not path.is_file() or digest(path) != recorded["inputs"].get(name):
+            raise ValueError(f"Missing or changed recorded input: {name}")
     # Native request hashes must use the original settings, including any
     # omissions. Only the in-memory generation config gets the old behavior.
     settings = _read(source / "resolved.json")
+    if key(settings) != recorded["settings"]:
+        raise ValueError("Changed recorded settings")
     config = _replay_config(settings, load_config(source / "inputs/constraints.yaml"))
     assert config.search.max_generations in (1, 2)
     assert config.budget.max_rbfe_edges_per_generation == 1
     seed = read_seed(source / "inputs/seed.sdf")
+    core = fixed_core(
+        seed,
+        smarts=config.generation.fixed_core_smarts,
+        indices=config.generation.fixed_seed_heavy_atom_indices,
+    )
     box = seed_box(
         seed,
         padding=config.docking.box_padding_per_side_A,
@@ -88,7 +101,7 @@ def _inspect(source, out):
     assert len(launches) == config.search.max_generations
     protocol = _read(launches[0])["protocol"]
     receptor = source / "receptor.pdb"
-    search = Search(out, config, _RecordedDocking(source, out), seed, (), box, receptor, protocol)
+    search = Search(out, config, _RecordedDocking(source, out), seed, core, box, receptor, protocol)
     parent = search.seed
     for n, launch in enumerate(launches, 1):
         pid = parent.name
@@ -106,6 +119,12 @@ def _inspect(source, out):
         assert list(job.calculations) == _read(launch)["calculations"]
         assert _read(launch)["protocol"] == protocol
         assert job.endpoints[0] in queues[pid]
+        # Search._evaluate keeps unfunded poses on the shortlist and records
+        # the mapper's reason for every other rejection before starting MD.
+        assert job.rejected.keys() <= set(queues[pid]) - set(job.endpoints)
+        for pose, reason in job.rejected.items():
+            if reason != "allocation_limit":
+                records[pose] = replace(records[pose], fep_reason=reason)
         search._check_anchors(job, records)
         path, expected = native._guard(job)
         native.audit_resolved(path, config.resources.rbfe_gpu_limit)
