@@ -1,0 +1,237 @@
+"""Exercise the real CLI, generation barriers, ledgers and publication on CPU."""
+
+import csv
+import json
+import subprocess
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from rdkit import Chem
+
+from leadopt import cli, receptor, runtime, search
+from leadopt.adapters.ankyra import PoseResult, SelectedPose
+from leadopt.adapters.native import NativePlan
+from leadopt.adapters.results import QCReport
+from leadopt.chemistry.generate import Proposal, canonical
+from leadopt.network import Observation
+from leadopt.state import key
+
+
+def _rows(path):
+    with path.open(newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def _invoke(argv, capsys, expected=0):
+    code = cli.main(argv)
+    captured = capsys.readouterr()
+    assert code == expected, (captured.out, captured.err)
+    assert len(captured.out.splitlines()) == 1
+    return json.loads(captured.out)
+
+
+@pytest.fixture
+def example(tmp_path, monkeypatch):
+    records = Chem.SDMolSupplier(
+        str(Path(__file__).parents[1] / "fixtures/tyk2/ligands.sdf"), removeHs=False
+    )
+    seed, final, off_range = records[0], records[1], records[2]
+    other = Chem.Mol(seed)
+    next(a for a in other.GetAtoms() if a.GetSymbol() == "Cl").SetAtomicNum(35)
+    protein, sdf, yaml = (tmp_path / path for path in ("protein.pdb", "seed.sdf", "limits.yaml"))
+    protein.write_text(
+        "ATOM      1  CA  ALA A   1      -4.000  26.000 -22.000  1.00  0.00           C  \nEND\n"
+    )
+    with Chem.SDWriter(str(sdf)) as writer:
+        writer.write(seed)
+    yaml.write_text(
+        """\
+schema_version: 1
+search:
+  max_generations: 2
+  parents_per_generation: 1
+  max_resamples_without_promotion: 0
+generation:
+  proposals_per_generation: 2
+  proposals_per_parent: 2
+rbfe:
+  max_new_endpoints_per_generation: 1
+  reserved_repair_edges_per_generation: 0
+budget:
+  max_docking_evaluations: 5
+  max_rbfe_edges_per_generation: 1
+  max_rbfe_edges_total: 2
+"""
+    )
+    out = tmp_path / "out"
+    argv = [
+        "run",
+        "--protein",
+        str(protein),
+        "--ligand",
+        str(sdf),
+        "--config",
+        str(yaml),
+        "--out",
+        str(out),
+        "--json",
+    ]
+    calls = Counter()
+
+    def diagnose(self):
+        return {"backend": "cupotential", "docking": "unidock2", "gpu_uuids": ["GPU-test"]}
+
+    def prepare(path, destination, ligand, run):
+        info = receptor.inspect_receptor(path, ligand)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(path.read_bytes())
+        return {"input": info, "prepared": info, "native": {}, "warnings": []}
+
+    def generate(parent, *, limit, **kwargs):
+        if canonical(parent) == canonical(seed):
+            proposals = [off_range, other]
+        else:
+            assert canonical(parent) == canonical(off_range)
+            proposals = [final]
+        for i, mol in enumerate(proposals[:limit], 1):
+            yield Proposal(mol, canonical(mol), (), f"replace:{i}", i)
+
+    def dock(work, *, parent_id, parent, candidates, **kwargs):
+        calls["dock"] += 1
+        result = {}
+        for i, (name, mol) in enumerate({parent_id: parent, **candidates}.items()):
+            if canonical(mol) == canonical(other):
+                result[name] = PoseResult(None, ("receptor_clash",))
+                continue
+            pose = SelectedPose(
+                name,
+                parent_id,
+                work / f"{name}.sdf",
+                0,
+                0,
+                work / "shared.sdf",
+                i,
+                -7.0 if name == parent_id else -8.0,
+                mol,
+            )
+            result[name] = PoseResult(pose, ())
+        return result
+
+    def plan(work, *, parent_id, parent, candidates, **kwargs):
+        (endpoint,) = candidates
+        edge = (parent_id, endpoint)
+        return NativePlan(
+            work,
+            (endpoint,),
+            {endpoint: edge},
+            (edge,),
+            {parent_id: parent, **candidates},
+            {},
+            {f"edge-{endpoint}": edge},
+            key(edge),
+        )
+
+    def execute(job, *, protocol, reserve, **kwargs):
+        reserve(job)
+        calls["execute"] += 1
+        ((calc, (a, b)),) = job.calculations.items()
+        ddg, se = (-0.8, 0.2) if a == "seed" else (-0.5, 0.1)
+        return QCReport((Observation(calc, a, b, ddg, se, protocol),), {})
+
+    monkeypatch.setattr(runtime.Runtime, "diagnose", diagnose)
+    monkeypatch.setattr(cli, "prepare_receptor", prepare)
+    monkeypatch.setattr(search, "generate", generate)
+    monkeypatch.setattr(search.docking, "dock_batch", dock)
+    monkeypatch.setattr(search.native, "plan", plan)
+    monkeypatch.setattr(search.native, "execute", execute)
+    return SimpleNamespace(
+        argv=argv, out=out, calls=calls, config=yaml, sdf=sdf, final=final, off_range=off_range
+    )
+
+
+def test_two_generations_preserve_off_range_template_and_resume_once(example, capsys):
+    result = _invoke(example.argv, capsys)
+    out = example.out
+    assert result["generations_completed"] == 2
+    assert result["n_final"] == 1
+    assert result["budget_used"]["docking_evaluations"] == 5
+    assert result["budget_used"]["rbfe_edges"] == 2
+    assert result["run_id"] == json.loads((out / "summary.json").read_text())["run_id"]
+    assert len(_rows(out / "edges.csv")) == 2
+    first = out / "generations" / "0001"
+    second = out / "generations" / "0002"
+    promoted, rejected = _rows(first / "all.csv")
+    assert _rows(first / "selected.csv") == _rows(first / "fep.csv") == [promoted]
+    assert promoted["smiles"] == canonical(example.off_range)
+    assert promoted["is_template"] == "1" and promoted["is_final"] == "0"
+    assert float(promoted["clogp"]) > 4.5
+    assert rejected["docking_reason"] == "receptor_clash"
+    assert rejected["fep_executed"] == "0" and rejected["ddg_vs_parent"] == ""
+    (child,) = _rows(second / "fep.csv")
+    assert _rows(out / "compounds.csv") == [promoted, rejected, child]
+    assert child["parent_pose_id"] == promoted["pose_id"]
+    assert child["lineage"] == promoted["lineage"]
+    assert float(child["ddg_vs_parent"]) == pytest.approx(-0.5)
+    assert float(child["ddg_vs_seed"]) == pytest.approx(-1.3)
+    assert float(child["se_vs_seed"]) == pytest.approx(0.05**0.5)
+    (ranked,) = _rows(out / "final.csv")
+    (pose,) = Chem.SDMolSupplier(str(out / "final.sdf"), removeHs=False)
+    assert ranked["pose_id"] == pose.GetProp("pose_id") == child["pose_id"]
+    assert canonical(pose) == canonical(example.final)
+    assert not pose.HasProp("r_exp_dg")
+    np.testing.assert_allclose(
+        pose.GetConformer().GetPositions(), example.final.GetConformer().GetPositions(), atol=1e-4
+    )
+    assert example.calls == {"dock": 2, "execute": 2}
+    resumed = _invoke([*example.argv, "--resume"], capsys)
+    assert resumed["run_id"] == result["run_id"]
+    assert resumed["n_final"] == 1
+    assert example.calls == {"dock": 2, "execute": 2}
+
+
+def test_changed_constraints_cannot_reuse_finished_run(example, capsys):
+    _invoke(example.argv, capsys)
+    previous = (example.out / "final.csv").read_bytes()
+    example.config.write_text(example.config.read_text() + "seed: 43\n")
+    _invoke([*example.argv, "--resume"], capsys, expected=2)
+    assert (example.out / "final.csv").read_bytes() == previous
+    assert example.calls == {"dock": 2, "execute": 2}
+
+
+def test_multiple_seed_records_fail_before_dispatch(example, capsys):
+    example.sdf.write_bytes(example.sdf.read_bytes() * 2)
+    _invoke(example.argv, capsys, expected=2)
+    assert not example.calls
+
+
+def test_truncated_generation_is_a_normal_empty_result(example, capsys):
+    config = example.config.read_text()
+    example.config.write_text(
+        config.replace("max_docking_evaluations: 5", "max_docking_evaluations: 2")
+    )
+    result = _invoke(example.argv, capsys)
+    assert result["stop_reason"] == "max_docking_evaluations"
+    assert result["budget_used"]["docking_evaluations"] == 2
+    assert result["budget_used"]["rbfe_edges"] == 1
+    assert result["best"] is None and result["n_final"] == 0
+    assert len(_rows(example.out / "compounds.csv")) == 1
+    assert _rows(example.out / "final.csv") == []
+    assert (example.out / "final.sdf").read_bytes() == b""
+    assert example.calls == {"dock": 1, "execute": 1}
+
+
+def test_failed_md_stays_charged_and_cannot_promote(example, monkeypatch, capsys):
+    def fail(job, *, reserve, **kwargs):
+        reserve(job)
+        raise subprocess.CalledProcessError(1, ["./run.sh"])
+
+    monkeypatch.setattr(search.native, "execute", fail)
+    result = _invoke(example.argv, capsys, expected=3)
+    assert result["n_final"] == 0 and result["best"] is None
+    assert result["budget_used"]["rbfe_edges"] == 1
+    (edge,) = _rows(example.out / "edges.csv")
+    assert edge["reason"] == "execution_failed"
+    assert _rows(example.out / "templates.csv") == []

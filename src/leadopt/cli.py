@@ -1,30 +1,287 @@
-"""Offline CLI for inspecting the leadopt configuration contract."""
+"""Noninteractive leadopt CLI. Only the final JSON document goes to stdout."""
 
 import argparse
+import csv
 import json
+import shutil
+import subprocess
+import sys
 from collections.abc import Sequence
+from contextlib import redirect_stdout
+from dataclasses import asdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
+from rdkit import rdBase
+
+from leadopt.chemistry.generate import RULESET_VERSION, canonical, generate
+from leadopt.chemistry.poses import fixed_core, read_seed, seed_box
+from leadopt.chemistry.properties import calculate_properties
 from leadopt.config import Config, load_config
+from leadopt.runtime import BudgetStop, DiagnosticError, Runtime
+from leadopt.state import digest, key, write_json
+
+
+def prepare_receptor(*args, **kwargs):
+    from leadopt.receptor import prepare_receptor as prepare
+
+    return prepare(*args, **kwargs)
+
+
+def _versions():
+    package = Path(__file__).resolve().parent
+    lock = package.parents[1] / "docker/dependencies.lock.json"
+    return {
+        "rdkit": rdBase.rdkitVersion,
+        "rules": RULESET_VERSION,
+        "source": key({str(p.relative_to(package)): digest(p) for p in package.rglob("*.py")}),
+        "dependencies": json.loads(lock.read_text()) if lock.exists() else None,
+    }
+
+
+def _preview(out, cfg, seed, core):
+    path = out / "preview.csv"
+    generated = 0
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["smiles", "site", *calculate_properties(seed)])
+        writer.writeheader()
+        for proposal in generate(
+            seed,
+            config=cfg,
+            seed=cfg.seed,
+            fixed=core,
+            seen={canonical(seed)},
+            limit=min(128, cfg.docking.max_candidates_per_parent),
+            max_attempts=min(cfg.generation.max_attempts_per_parent, 4096),
+        ):
+            writer.writerow(
+                {
+                    "smiles": proposal.smiles,
+                    "site": proposal.site,
+                    **calculate_properties(proposal.mol),
+                }
+            )
+            generated += 1
+    return generated
+
+
+def _prepare_inputs(args, cfg, out, summary):
+    from leadopt.receptor import inspect_receptor
+
+    files = {"target.pdb": args.protein, "seed.sdf": args.ligand, "constraints.yaml": args.config}
+    versions = _versions()
+    request = {
+        "inputs": {k: digest(path) for k, path in files.items()},
+        "settings": key(cfg.model_dump()),
+        "versions": key(versions),
+        "dry_run": args.dry_run,
+    }
+    inputs = out / "inputs"
+    manifest = out / "inputs.json"
+    if args.resume:
+        saved = json.loads(manifest.read_text())
+        if saved["request"] != request or any(
+            digest(inputs / k) != v for k, v in request["inputs"].items()
+        ):
+            raise ValueError("Input, settings or engine changed on resume")
+        summary["run_id"] = saved["run_id"]
+    else:
+        if manifest.exists() or inputs.exists():
+            raise ValueError("Output is already in use. Choose a new directory or --resume")
+        inputs.mkdir()
+        for k, path in files.items():
+            shutil.copyfile(path, inputs / k)
+            if digest(inputs / k) != request["inputs"][k]:
+                raise ValueError("Input changed while being read")
+        write_json(manifest, {"request": request, "run_id": summary["run_id"]})
+        write_json(out / "versions.json", versions)
+        write_json(out / "resolved.json", cfg.model_dump(mode="json"))
+    seed = read_seed(inputs / "seed.sdf")
+    if cfg.generation.provider != "rdkit_local":
+        raise DiagnosticError(f"{cfg.generation.provider} requires unavailable FLOWR.ROOT weights")
+    core = fixed_core(
+        seed,
+        smarts=cfg.generation.fixed_core_smarts,
+        indices=cfg.generation.fixed_seed_heavy_atom_indices,
+    )
+    box = seed_box(
+        seed, padding=cfg.docking.box_padding_per_side_A, min_edge=cfg.docking.min_box_edge_A
+    )
+    info = inspect_receptor(inputs / "target.pdb", seed)
+    summary["warnings"].extend(info["warnings"])
+    summary["input_check"] = {
+        "box_A": asdict(box),
+        "fixed_core": core,
+        "seed": canonical(seed),
+        "properties": calculate_properties(seed),
+        "protein": info,
+    }
+    summary["artifacts"].update(
+        {k: k for k in ("inputs.json", "versions.json", "resolved.json", "events.jsonl")}
+    )
+    return seed, core, box, versions
+
+
+def _run(args, summary):
+    cfg = load_config(args.config)
+    out = args.out.resolve()
+    if args.resume and not (out / "inputs.json").is_file():
+        raise ValueError("No checkpoint to resume")
+    if not args.resume and out.exists() and any(out.iterdir()):
+        raise ValueError("Nonempty output directory. Choose a new directory or --resume")
+    with Runtime(out, cfg) as runtime:
+        seed, core, box, versions = _prepare_inputs(args, cfg, out, summary)
+        saved = out / "summary.json"
+        if args.resume and saved.exists():
+            data = json.loads(saved.read_text())
+            if data.get("run_id") != summary["run_id"]:
+                raise ValueError("Unexpected run identity")
+            if data["status"] in ("completed", "dry_run"):
+                for name, expected in data["output_sha256"].items():
+                    if digest(out / name) != expected:
+                        raise ValueError(f"Output changed since completion: {name}")
+                return 0, data
+        runtime.emit("inputs_checked", run_id=summary["run_id"])
+        search = None
+        code = 0
+        try:
+            if args.dry_run:
+                count = _preview(out, cfg, seed, core)
+                summary.update(status="dry_run", stop_reason="dry_run", preview_count=count)
+                summary["artifacts"]["preview.csv"] = "preview.csv"
+            else:
+                from leadopt.search import Search
+
+                env = runtime.diagnose()
+                write_json(out / "environment.json", env)
+                receptor = out / "receptor.pdb"
+                info = prepare_receptor(out / "inputs/target.pdb", receptor, seed, runtime)
+                summary["warnings"].extend(info["warnings"])
+                protocol = key(
+                    [digest(receptor), versions, cfg.rbfe.protocol, "cupotential", "CUDA", False]
+                )
+                search = Search(out, cfg, runtime, seed, core, box, receptor, protocol)
+                reason = search.run()
+                if search.errors:
+                    code = 3
+                    summary["warnings"].extend(search.errors)
+                summary.update(status="partial" if code else "completed", stop_reason=reason)
+                summary["artifacts"].update(
+                    {"environment.json": "environment.json", "receptor.pdb": "receptor.pdb"}
+                )
+        except BudgetStop as exc:
+            summary.update(status="completed", stop_reason=exc.reason)
+        except KeyboardInterrupt:
+            summary.update(status="interrupted", stop_reason="interrupted")
+            code = 3
+        except (subprocess.CalledProcessError, RuntimeError) as exc:
+            code = 3 if search and search.history else 1
+            summary.update(
+                status="partial" if code == 3 else "failed", stop_reason="execution_failed"
+            )
+            summary["warnings"].append(str(exc))
+        summary["budget_used"] = runtime.usage() if search is None else search.usage()
+        if search is not None:
+            summary["generations_completed"] = len(search.history)
+            summary["artifacts"].update(search.files)
+            if search.result:
+                summary["n_final"] = len(search.result.finals)
+                if search.result.finals:
+                    top = search.result.finals[0]
+                    summary["best"] = {
+                        "structure_id": top.candidate.structure_id,
+                        "pose_id": top.candidate.pose_id,
+                        "smiles": canonical(top.candidate.mol),
+                        "ddg_vs_seed": top.seed.ddg,
+                        "se_vs_seed": top.seed.se,
+                        "unit": "kcal/mol",
+                    }
+        summary["warnings"] = list(dict.fromkeys(summary["warnings"]))
+        runtime.emit("finished", status=summary["status"], reason=summary["stop_reason"])
+        outputs = [out / k for k in summary["artifacts"].values() if (out / k).is_file()]
+        outputs.extend((out / "generations").glob("*/*.csv"))
+        summary["output_sha256"] = {str(p.relative_to(out)): digest(p) for p in sorted(outputs)}
+        write_json(saved, summary)
+        return code, summary
+
+
+def _main(args):
+    if args.command == "schema":
+        schema = Config.model_json_schema()
+        if args.config is None:
+            return 0, schema
+        return 0, {
+            "status": "ok",
+            "schema": schema,
+            "resolved": load_config(args.config).model_dump(mode="json"),
+        }
+    if args.command == "doctor":
+        cfg = load_config(args.config) if args.config else Config()
+        with TemporaryDirectory() as tmp, Runtime(Path(tmp), cfg) as runtime:
+            return 0, {"status": "ok", "environment": runtime.diagnose()}
+    return _run(
+        args,
+        {
+            "status": "",
+            "stop_reason": "",
+            "run_id": uuid4().hex,
+            "generations_completed": 0,
+            "n_final": 0,
+            "best": None,
+            "budget_used": {},
+            "warnings": [],
+            "artifacts": {},
+        },
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="leadopt", allow_abbrev=False)
-    commands = parser.add_subparsers(required=True)
-    schema = commands.add_parser("schema", help="Print the v1 JSON Schema", allow_abbrev=False)
-    schema.add_argument("--json", action="store_true", help="Write a single compact JSON object")
-    schema.add_argument("--config", type=Path, help="Also validate and resolve this YAML file")
+    commands = parser.add_subparsers(required=True, dest="command")
+    for name in ["schema", "doctor", "run"]:
+        cmd = commands.add_parser(name, allow_abbrev=False)
+        cmd.add_argument("--json", action="store_true", help="Write one compact JSON document")
+        cmd.add_argument("--config", type=Path, required=name == "run")
+        if name == "run":
+            for field in ("protein", "ligand", "out"):
+                cmd.add_argument(f"--{field}", type=Path, required=True)
+            cmd.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="CPU input checks and small RDKit preview only",
+            )
+            cmd.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
-    result = Config.model_json_schema()
-    if args.config is not None:
-        try:
-            resolved = load_config(args.config)
-        except (OSError, ValueError) as exc:
-            print(json.dumps({"status": "invalid_input", "error": str(exc)}, ensure_ascii=False))
-            return 2
-        result = {"status": "ok", "schema": result, "resolved": resolved.model_dump(mode="json")}
-    print(json.dumps(result, indent=None if args.json else 2, ensure_ascii=False, allow_nan=False))
-    return 0
+    try:
+        with redirect_stdout(sys.stderr):
+            code, data = _main(args)
+    except (OSError, ValueError, ImportError) as exc:
+        code = 2
+        status = (
+            "invalid_environment"
+            if isinstance(exc, (DiagnosticError, ImportError))
+            else "invalid_input"
+        )
+        data = {"status": status, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - last-resort CLI JSON boundary
+        import traceback
+
+        traceback.print_exc(file=sys.stderr)
+        code, data = 1, {"status": "failed", "error": str(exc)}
+    if args.command == "run" and "run_id" not in data:
+        data.update(
+            stop_reason=data["status"],
+            run_id=None,
+            generations_completed=0,
+            n_final=0,
+            best=None,
+            budget_used={},
+            warnings=[data["error"]],
+            artifacts={},
+        )
+    print(json.dumps(data, indent=None if args.json else 2, ensure_ascii=False, allow_nan=False))
+    return code
 
 
 if __name__ == "__main__":
