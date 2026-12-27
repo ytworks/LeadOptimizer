@@ -244,15 +244,26 @@ LEADOPT_CUFEP_SOURCE="$PWD/../cuFEP" \
   .venv/bin/python -m pytest -q tests/integration/test_gpu_run.py
 ```
 
+### 実機結果の再生用イメージ
+
+製品イメージには pytest が含まれません。保存結果の再生と中間体の試験には、
+検査対象のイメージと同じ版のリポジトリから[試験専用のイメージ](docker/test/Dockerfile)
+を一度ビルドします。別のタグで実行した場合は `BASE_IMAGE` にそのタグを指定します。
+ビルド時にベースの `uv.lock` を使って試験用の依存を追加し、オフラインで試験します。
+このイメージは配布や通常探索には使用しません。
+
+```bash
+docker build --platform linux/amd64 --build-arg BASE_IMAGE=leadopt:dev-gpu \
+  -f docker/test/Dockerfile -t leadopt:test-gpu .
+```
+
 同じ設定で完了した 1 辺の TYK2 出力は、下記で読み取り専用の再検査ができます。
 入力時のコンテナ内の絶対パスを保ってください。生成 ID と原子対応を照合し、
 実際の出力 SDF と cuFEP の解析結果から世代別 CSV を再構成して比較します。
 この試験はドッキングや MD を起動しません。
 
 ```bash
-docker run --rm --network=none --user "$(id -u):$(id -g)" \
-  -v "$PWD/results:/results:ro" -v "$PWD/tests:/opt/leadopt/tests:ro" \
-  -w /opt/leadopt -e LEADOPT_REPLAY_TYK2=/results/run01 \
-  --entrypoint /opt/leadopt/env/bin/python leadopt:dev-gpu \
-  -m pytest -q -p no:cacheprovider tests/integration/test_replay.py
+docker run --rm --pull=never --network=none --user "$(id -u):$(id -g)" \
+  -v "$PWD/results:/results:ro" -e LEADOPT_REPLAY_TYK2=/results/run01 \
+  leadopt:test-gpu tests/integration/test_replay.py
 ```

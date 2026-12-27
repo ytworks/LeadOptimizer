@@ -51,13 +51,13 @@ docker run --rm --init --network none --gpus all --shm-size=16g \
 使用する。SQLite の台帳を作業先に複製し、生成を同じ順に再生してから
 チェックポイントの得点とポーズを照合する。エンジンを呼び出そうとした場合や、
 消費枠、候補順、3 表の SHA-256 のいずれかに差がある場合は失敗する。
+先に [再生用イメージ](../README.md#実機結果の再生用イメージ) をビルドする。
 
 ```bash
 docker run --rm --init --network=none --pull=never \
-  --user "$(id -u):$(id -g)" -v "$PWD/tests:/checks/tests:ro" \
+  --user "$(id -u):$(id -g)" \
   -v "$PWD/results:/results:ro" -e LEADOPT_REPLAY_DOCKING=/results/docking-pilot/gpu-4 \
-  --entrypoint /opt/leadopt/env/bin/python leadopt:dev-gpu \
-  -m pytest -q -p no:cacheprovider /checks/tests/integration/test_docking_replay.py
+  leadopt:test-gpu tests/integration/test_docking_replay.py
 ```
 
 ## RBFE

@@ -103,13 +103,13 @@ GPU 準備の実測では 2 辺が連結し、準備失敗と枝刈りはとも�
 イベントでも検査した。準備時に `runs/0001/edges` は作成される。
 対照や橋渡しの分子を自動で探索候補に加えない。次の試験で `--gpus` と
 `LEADOPT_PREFLIGHT_BRIDGE` を省くと、CUDA を使わず変換設計まで実施する。
+先に [再生用イメージ](../README.md#実機結果の再生用イメージ) をビルドする。
 
 ```bash
 docker run --rm --init --pull=never --network=none --gpus device=0 --shm-size=16g \
   --user "$(id -u):$(id -g)" -v "$PWD/results:/results:ro" \
-  -v "$PWD/tests:/checks/tests:ro" -e LEADOPT_TYK2_RECEPTOR=/results/run01/receptor.pdb \
-  -e LEADOPT_PREFLIGHT_BRIDGE=1 --entrypoint /opt/leadopt/env/bin/python leadopt:dev-gpu \
-  -m pytest -q -p no:cacheprovider /checks/tests/integration/test_tyk2_bridge.py
+  -e LEADOPT_TYK2_RECEPTOR=/results/run01/receptor.pdb -e LEADOPT_PREFLIGHT_BRIDGE=1 \
+  leadopt:test-gpu tests/integration/test_tyk2_bridge.py
 ```
 
 [完了結果の再読込](../tests/integration/test_replay.py) は各世代 1 辺の TYK2 試験を対象に、

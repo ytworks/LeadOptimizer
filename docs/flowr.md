@@ -75,16 +75,17 @@ ID と試行範囲、構造・電荷・固定部の RMSD を検査する。候�
 
 以下の独立試験では、固定した cuFEP チェックアウト内の TYK2 データを使用する。
 最初の 1 分子だけを切り出し、4 モードで 1 試行ずつ実行する。MD は開始しない。
-`CUFEP` は当該チェックアウトのパスを指す。
+`CUFEP` は当該チェックアウトのパスを指す。製品版とは別に、重みを含む
+ローカルイメージをベースとした試験用イメージを作成する。
 
 ```bash
+docker build --platform linux/amd64 --build-arg BASE_IMAGE=leadopt:dev-flowr \
+  -f docker/test/Dockerfile -t leadopt:test-flowr .
 docker run --rm --init --network=none --pull=never --gpus device=0 --shm-size=16g \
   --user "$(id -u):$(id -g)" \
   -v "$CUFEP/examples/rbfe_tyk2:/source/examples/rbfe_tyk2:ro" \
-  -v "$PWD/tests/contracts/test_flowr_worker.py:/checks/test_flowr_worker.py:ro" \
   -e LEADOPT_TEST_FLOWR=1 -e LEADOPT_CUFEP_SOURCE=/source \
-  --entrypoint /opt/leadopt/env/bin/python leadopt:dev-flowr \
-  -m pytest -q -p no:cacheprovider /checks/test_flowr_worker.py::test_pinned_model_in_all_four_modes
+  leadopt:test-flowr tests/contracts/test_flowr_worker.py::test_pinned_model_in_all_four_modes
 ```
 
 ## 実機で確認した範囲
