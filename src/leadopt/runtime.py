@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from leadopt.config import Config
 from leadopt.sampling_progress import sample_progress
+from leadopt.telemetry import DeviceActivity, History, remaining_work, workload
 
 # Pinned cuFEP scheduler.stop_jobs gives its job groups a shared 120 s.
 # MpsDaemon.stop can then take 60 s. Leave one heartbeat to persist state.
@@ -87,6 +88,8 @@ class Runtime:
         self._start = None
         self._slots = 0
         self._previous = None
+        self._history = History()
+        self._generation = None
 
     def __enter__(self):
         try:
@@ -95,6 +98,7 @@ class Runtime:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if self._state.exists():
+                    self._history.load(self.out / "events.jsonl")
                     usage = json.loads(self._state.read_text())
                     for key in self._account:
                         value = float(usage[key])
@@ -147,13 +151,19 @@ class Runtime:
         }
 
     def emit(self, stage: str, **kwargs):
+        if stage == "generation":
+            self._generation = kwargs.get("generation")
         event = {
             "stage": stage,
             "time": datetime.now(UTC).isoformat(),
-            "remaining": self._remaining(),
+            "remaining": {
+                **self._remaining(),
+                **remaining_work(self.out / "state.sqlite", self._generation, self.config),
+            },
             "eta_seconds": None,
         }
         event.update(kwargs)
+        self._history.observe(event)
         line = json.dumps(event, ensure_ascii=False, allow_nan=False, default=str)
         with (self.out / "events.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(line + "\n")
@@ -209,21 +219,31 @@ class Runtime:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
-    def _wait(self, process, stage, cwd=None):
+    def _wait(self, process, stage, cwd=None, *, activity=None, estimate=None, started=None):
         remaining, reason = self._deadline(self._slots)
         grace = _RBFE_GRACE if stage == "rbfe" else min(5, remaining * 0.1)
         deadline = time.monotonic() + remaining
         stop = deadline - grace
+        # Query during the process. A short phase may end before its first sample.
+        interval = 2.0 if activity is not None else _HEARTBEAT
         try:
             while process.poll() is None:
                 seconds = stop - time.monotonic()
                 if seconds <= 0:
                     raise BudgetStop(reason)
                 try:
-                    process.wait(timeout=min(_HEARTBEAT, seconds))
+                    process.wait(timeout=min(interval, seconds))
                 except subprocess.TimeoutExpired:
+                    interval = _HEARTBEAT
                     self._save()
                     detail = sample_progress(cwd) if stage == "rbfe" and cwd is not None else {}
+                    if activity is not None and stop - time.monotonic() > 2.0:
+                        activity.sample()
+                        detail["gpu_activity"] = activity.summary()
+                    if estimate is not None and detail.get("eta_seconds") is None:
+                        left = estimate - (time.monotonic() - started)
+                        if left > 0:
+                            detail.update(eta_seconds=math.ceil(left), eta_scope="stage_history")
                     self.emit(stage, status="running", usage=self.usage(), **detail)
         except BaseException:
             if process.poll() is None:
@@ -265,6 +285,9 @@ class Runtime:
         )
         prefix = self.out / "logs" / uuid4().hex
         stdout, stderr = prefix.with_suffix(".stdout"), prefix.with_suffix(".stderr")
+        estimate = self._history.estimate(stage, workload(stage, cwd, devices))
+        duration = estimate.get("estimated_seconds")
+        activity = DeviceActivity(devices) if devices else None
         self.emit(
             stage,
             status="starting",
@@ -272,6 +295,9 @@ class Runtime:
             logical_gpus=dict(enumerate(devices)),
             stdout=str(stdout.relative_to(self.out)),
             stderr=str(stderr.relative_to(self.out)),
+            eta_seconds=math.ceil(duration) if duration is not None else None,
+            eta_scope="stage_history" if duration is not None else None,
+            **estimate,
         )
         self._save()
         check(gpus)
@@ -288,9 +314,20 @@ class Runtime:
                     stdout=out,
                     stderr=err,
                 )
-                self._wait(process, stage, cwd)
+                self._wait(
+                    process, stage, cwd, activity=activity, estimate=duration, started=started
+                )
         except BaseException as exc:
-            self.emit(stage, status="stopped", reason=str(exc))
+            elapsed = time.monotonic() - started
+            self.emit(
+                stage,
+                status="stopped",
+                reason=str(exc),
+                elapsed_seconds=elapsed,
+                allocated_gpu_hours=elapsed * gpus / 3600,
+                gpu_activity=activity.summary() if activity else None,
+                **estimate,
+            )
             raise
         finally:
             self._save()
@@ -307,6 +344,8 @@ class Runtime:
             returncode=result.returncode,
             elapsed_seconds=self._start - started,
             allocated_gpu_hours=(self._start - started) * gpus / 3600,
+            gpu_activity=activity.summary() if activity else None,
+            **estimate,
             usage=self.usage(),
         )
         result.check_returncode()
