@@ -130,6 +130,12 @@ uv sync --locked
 `promotion_ddg_vs_parent` と `promotion_se_vs_parent` に残します。
 重複のため新しい枠を使わなかった構造の由来は `lineage.json` の `other_origins` で追えます。
 
+RDKit の環・リンカー置換で親との類似度が不足した試行や、FLOWR.ROOT の
+重原子数差・類似度・保持部分の検査で外れた試行は、該当時だけ
+`outside_neighborhood.csv`（再生成時は `outside_neighborhood_resample.csv`）
+に分けて記録します。親、試行番号、変更部位、SMILES、棄却理由、類似度を保存し、
+ドッキングと FEP の予算は使いません。
+
 `summary.json` の `generations` で生成数、検査通過数、FEP 終点数、新規計算辺数、
 QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_all` は生成全件に
 各 1 辺を使うと仮定した件数から、実際に計上した辺数を引いた参考値です。

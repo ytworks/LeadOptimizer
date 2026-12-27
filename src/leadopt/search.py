@@ -21,7 +21,7 @@ from leadopt.artifacts import publish
 from leadopt.chemistry.generate import canonical, generate
 from leadopt.docking_budget import DockingBudget
 from leadopt.generation import GenerationResult, finish_generation
-from leadopt.generation_csv import GenerationRecord, write_generation_csv
+from leadopt.generation_csv import GenerationRecord, outside_neighborhood, write_generation_csv
 from leadopt.network import fit_network
 from leadopt.runtime import BudgetStop
 from leadopt.selection import Candidate, final_candidates, next_templates
@@ -226,6 +226,10 @@ class Search:
         self.attempts[pid] = max(self.attempts[pid], self.offsets[pid] + used)
 
     def _generate(self, generation, parents, resample, records):
+        with outside_neighborhood(self.out, generation, resample) as outside:
+            return self._draw(generation, parents, resample, records, outside)
+
+    def _draw(self, generation, parents, resample, records, outside):
         cfg = self.config
         # Preserve the original draw sizes before trim() frees unused docking
         # slots. A sparse (even empty) batch can consume the entire attempt
@@ -273,6 +277,9 @@ class Search:
                 progress=lambda used, pid=pid: self._attempted(pid, used),
                 on_duplicate=lambda smiles, site, pid=pid: self.other_origins.add(
                     ("S" + key(smiles)[:24], generation, pid, site)
+                ),
+                on_outside=lambda attempt, *row, pid=pid: outside(
+                    pid, self.offsets[pid] + attempt, *row
                 ),
                 **options,
             )

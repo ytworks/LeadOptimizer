@@ -7,7 +7,7 @@ import os
 import sys
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import batched
@@ -22,6 +22,44 @@ from leadopt.adapters.ankyra import DockingScore
 from leadopt.config import Config, PropertyName
 from leadopt.network import NetworkFit
 from leadopt.selection import Candidate, assess
+
+
+@contextmanager
+def outside_neighborhood(out, generation, resample):
+    """Stream rejected hops separately. Replaying a wave replaces its own file."""
+    directory = out / "generations" / f"{generation:04d}"
+    directory.mkdir(parents=True, exist_ok=True)
+    name = "outside_neighborhood_resample.csv" if resample else "outside_neighborhood.csv"
+    with TemporaryDirectory(dir=directory) as tmp:
+        temp = Path(tmp) / name
+        with temp.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            written = False
+
+            def record(parent, attempt, site, smiles, reason, similarity):
+                nonlocal written
+                if not written:
+                    writer.writerow(
+                        (
+                            "generation",
+                            "parent_pose_id",
+                            "attempt",
+                            "edit_site",
+                            "smiles",
+                            "reason",
+                            "parent_tanimoto",
+                        )
+                    )
+                    written = True
+                writer.writerow((generation, parent, attempt, site, smiles, reason, similarity))
+
+            yield record
+        path = directory / name
+        if written:
+            temp.replace(path)
+        else:
+            path.unlink(missing_ok=True)
+
 
 _PROPERTIES = get_args(PropertyName)
 _COLUMNS = (

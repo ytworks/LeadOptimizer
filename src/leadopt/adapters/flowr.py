@@ -94,7 +94,7 @@ def _match(parent, child, retained, threshold):
     return None if best is None else best[1]
 
 
-def accept(parent, child, fixed, job, config, attempt):
+def accept(parent, child, fixed, job, config, attempt, on_outside=None):
     """Reject invalid samples before reserving their ID as a new compound."""
     g = config.generation
     if child is None or child.GetNumConformers() != 1 or not child.GetConformer().Is3D():
@@ -107,7 +107,6 @@ def accept(parent, child, fixed, job, config, attempt):
         not np.isfinite(child.GetConformer().GetPositions()).all()
         or Chem.GetFormalCharge(child)
         or len(Chem.GetMolFrags(child)) != 1
-        or abs(child.GetNumAtoms() - parent.GetNumAtoms()) > g.max_heavy_atom_delta_from_parent
         or any(
             a.GetSymbol() not in _ELEMENTS or a.GetNumRadicalElectrons() for a in child.GetAtoms()
         )
@@ -121,12 +120,21 @@ def accept(parent, child, fixed, job, config, attempt):
     ):
         return None
     text = canonical(child)
-    if (
-        text == canonical(parent)
-        or DataStructs.TanimotoSimilarity(_FP.GetFingerprint(child), _FP.GetFingerprint(parent))
-        < g.min_parent_tanimoto
-    ):
+    if text == canonical(parent):
         return None
+    similarity = DataStructs.TanimotoSimilarity(
+        _FP.GetFingerprint(child), _FP.GetFingerprint(parent)
+    )
+    site = "flowr:" + job["mode"] + ":" + ",".join(map(str, job["change_atoms"]))
+
+    def outside(reason):
+        if on_outside:
+            on_outside(attempt, site, text, reason, similarity)
+
+    if abs(child.GetNumAtoms() - parent.GetNumAtoms()) > g.max_heavy_atom_delta_from_parent:
+        return outside("heavy_atom_delta")
+    if similarity < g.min_parent_tanimoto:
+        return outside("parent_similarity")
     retained = set(fixed)
     if job["change_atoms"]:
         retained.update(set(range(parent.GetNumAtoms())) - set(job["change_atoms"]))
@@ -136,19 +144,18 @@ def accept(parent, child, fixed, job, config, attempt):
     if retained:
         mapping = _match(parent, child, retained, config.docking.max_parent_core_rmsd_A)
         if not mapping:
-            return None
+            return outside("retained_core")
         mapped = tuple(mapping[i] for i in fixed)
         if fixed and core_signature(parent, fixed) != core_signature(child, mapped):
-            return None
+            return outside("fixed_core_mismatch")
         if (
             fixed
             and core_rmsd(parent, child, [list(zip(fixed, mapped, strict=True))])
             > g.max_fixed_core_rmsd_A
         ):
-            return None
+            return outside("fixed_core_rmsd")
     for prop in child.GetPropNames():
         child.ClearProp(prop)
-    site = "flowr:" + job["mode"] + ":" + ",".join(map(str, job["change_atoms"]))
     return Proposal(child, text, mapped, site, attempt)
 
 
@@ -225,6 +232,7 @@ def generate(
     max_attempts,
     progress=None,
     on_duplicate=None,
+    on_outside=None,
 ):
     """Each model draw consumes one attempt. Reuse verified SDFs on restart."""
     g = config.generation
@@ -250,7 +258,7 @@ def generate(
             progress(used + n)
         for (i, k), mol in sorted(samples.items()):
             position = used + sum(item["count"] for item in batch[:i]) + k + 1
-            item = accept(parent, mol, fixed, batch[i], config, position)
+            item = accept(parent, mol, fixed, batch[i], config, position, on_outside)
             if item and item.smiles in seen and on_duplicate:
                 on_duplicate(item.smiles, item.site)
             if item and item.smiles not in seen and item.smiles not in emitted:
@@ -272,6 +280,7 @@ def generate(
             max_attempts=max_attempts - used,
             progress=(lambda count: progress(count + used)) if progress else None,
             on_duplicate=on_duplicate,
+            on_outside=(lambda count, *row: on_outside(count + used, *row)) if on_outside else None,
         ):
             if item.smiles not in emitted:
                 emitted.add(item.smiles)

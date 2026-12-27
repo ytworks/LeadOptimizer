@@ -312,6 +312,7 @@ def generate(
     max_attempts: int,
     progress: Callable[[int], None] | None = None,
     on_duplicate: Callable[[str, str], None] | None = None,
+    on_outside: Callable[[int, str, str, str, float], None] | None = None,
 ) -> Iterator[Proposal]:
     """Yield distinct neighbors, consulting but never changing the caller's live seen set."""
     g = config.generation
@@ -359,10 +360,10 @@ def generate(
         if fixed and core != core_signature(mol, site.fixed):
             continue
         text = Chem.MolToSmiles(mol, isomericSmiles=True)
-        if (
-            DataStructs.TanimotoSimilarity(reference, _FP.GetFingerprint(mol))
-            < g.min_parent_tanimoto
-        ):
+        similarity = DataStructs.TanimotoSimilarity(reference, _FP.GetFingerprint(mol))
+        if similarity < g.min_parent_tanimoto:
+            if hop and on_outside:
+                on_outside(attempt, site.label, text, "parent_similarity", similarity)
             continue
         if text in seen or text in emitted:
             if on_duplicate and text in seen:
