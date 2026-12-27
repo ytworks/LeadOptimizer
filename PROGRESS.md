@@ -11,14 +11,21 @@ improvement plus all final constraints for the cross-generation shortlist.
 
 Started the [lead optimization plan](docs/plans/2026-12-27-lead-optimization.md).
 The CPU tests use the pinned RDKit 2026.09.3 stack. TYK2 descriptors and
-the final and target constraint calculations pass locally. Next verify pose
-transfer and native preparation against pinned dependencies.
+the final and target constraint calculations pass locally. Shared SDF
+selection and the pinned FastMapper export and reload pass CPU tests.
+Next verify the cuFEP preparation contract and native preparation.
 The combined GPU run and analysis have not been tested.
 The progress check and unit tests passed locally with Python 3.9.6.
 The SessionStart command was tested in a shell, outside Claude Code.
 The [CI workflow](.github/workflows/ci.yml) runs both checks on pull requests and pushes to main.
 
 ## Change Log
+
+### 2026-12-27 — Preserve the selected pose through FastMapper
+
+Tested simulated Uni-Dock2 records and direct fixed-pose edges with
+FastMapper 0.2.2 and a synthetic receptor. The [draft](https://github.com/ytworks/LeadOptimizer/pull/2)
+checks atom order, coordinates and IDs before exposing a bundle.
 
 ### 2026-12-27 — Pin the engine revisions and test molecular properties
 
