@@ -649,6 +649,13 @@ class Search:
                     queue.remove(k)
                 for k, reason in job.rejected.items():
                     if k in queue and reason != "allocation_limit":
+                        if (
+                            reason == "insufficient_path_budget"
+                            and not recovering
+                            and origin == pid
+                            and share < edges
+                        ):
+                            deferred.setdefault(pid, []).append((share, k))
                         queue.remove(k)
                         records[k] = replace(records[k], fep_reason=reason)
                 if self._compute(job, n, records):

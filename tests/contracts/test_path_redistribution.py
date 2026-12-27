@@ -122,3 +122,29 @@ def test_failed_optional_intermediate_docking_defers_to_alternatives(tmp_path):
     controller._dock = reject
     assert controller._bridge(parents["A"], "test_mid", Chem.MolFromSmiles("CCO")) is None
     assert events[-1][1]["reason"] == "docking_retry_exhausted"
+
+
+def test_mixed_plan_retries_only_path_with_larger_available_allocation(tmp_path, monkeypatch):
+    controller, parents, records, queues = _two_parents(tmp_path)
+    for name in "ZW":
+        records[name] = GenerationRecord(Candidate(name, name, "A", 1, "A", None), name, "b", -8)
+    queues["A"].extend("ZW")
+    attempts = []
+
+    def plan(work, *, parent_id, candidates, max_edges, **kwargs):
+        attempts.append((parent_id, tuple(candidates), max_edges))
+        if parent_id == "B":
+            return None
+        if "X" in candidates:
+            return SimpleNamespace(
+                endpoints=("X",),
+                edges=[("A", "X")],
+                rejected={"Z": "insufficient_path_budget", "W": "no_mapping"},
+            )
+        return SimpleNamespace(endpoints=("Z",), edges=range(3), rejected={})
+
+    monkeypatch.setattr(search.native, "plan", plan)
+    controller._compute = lambda *args: True
+    controller._evaluate(1, parents, records, queues, "first", 4, 4)
+    assert attempts == [("A", ("X", "Z", "W"), 2), ("B", ("Y",), 3), ("A", ("Z",), 3)]
+    assert records["W"].fep_reason == "no_mapping"

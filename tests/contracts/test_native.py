@@ -645,3 +645,31 @@ def test_replay_requires_the_declared_closures_exactly_once(inputs, change):
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="closure|routes"):
         native.plan(**args)
+
+
+@pytest.mark.parametrize(
+    "mode,expected", [("off", "no_mapping"), ("auto", "insufficient_path_budget")]
+)
+def test_mixed_plan_distinguishes_unfunded_repairs_from_rejections(
+    inputs, monkeypatch, mode, expected
+):
+    settings = native.Settings(budget=2, intermediates=mode)
+
+    def pairs(mols, pairs, pocket, cfg):
+        data = {"quality": 0.9} if len(mols) == 2 else {"reason": "no_mapping"}
+        return dict.fromkeys(pairs, data), {}, {}
+
+    monkeypatch.setattr(native, "assess_pairs", pairs)
+    candidates = {**inputs["candidates"], "D": posed("Cc1ccc(C)cc1")}
+    result = native._select(
+        "P",
+        inputs["parent"],
+        candidates,
+        native.read_pocket(inputs["receptor"], native._fixed_pose("P", inputs["parent"])),
+        settings,
+        2,
+        inputs["config"],
+        inputs["intermediate_pose"],
+        "namespace",
+    )
+    assert result[2] == {"D": expected}

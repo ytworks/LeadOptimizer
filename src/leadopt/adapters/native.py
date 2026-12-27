@@ -316,7 +316,10 @@ def _select(
                     or route
                 )
         if route is None:
-            rejected[target] = direct["reason"]
+            # A missing direct mapping is not conclusive while a longer
+            # intermediate path is still outside the current allocation.
+            underfunded = cfg.intermediates != "off" and remaining <= cfg.max_intermediates_per_path
+            rejected[target] = "insufficient_path_budget" if underfunded else direct["reason"]
             continue
         needed = {frozenset(pair) for pair in pairwise(route)} - used
         if len(needed) > remaining:
