@@ -12,6 +12,9 @@ FEP-executed CSVs per generation, retaining every screened proposal and reason.
 
 ## Current Status
 
+[PR #2 fixes](docs/plans/2026-12-27-pr2-review.md) are in progress. Use small
+CPU fixtures and recorded outputs for the 21 inline findings against f727569.
+
 [Pre-docking screening](docs/plans/2026-12-27-predock-screening.md) is enabled
 by default. Candidate and intermediate rejections never start docking or MD.
 Verified with CPU tests, a 12-proposal TYK2 preview, mocked engine calls and
@@ -47,6 +50,11 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Start the PR review fixes
+
+[Plan](docs/plans/2026-12-27-pr2-review.md) covers stereochemistry, cycle QC,
+recovery, search quality, budgeting, packaging and output costs.
 
 ### 2026-12-27 — Exclude screened molecules from docking
 
