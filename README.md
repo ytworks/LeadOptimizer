@@ -46,6 +46,10 @@ docker run --rm --init --stop-timeout 210 --network=none --gpus all --shm-size=1
 
 ## YAML を検査する
 
+[全項目の既定値・単位・許容範囲](docs/settings.md) は製品と同じスキーマから生成し、
+CI で設定例と照合します。設定の追加後は `.venv/bin/python scripts/config_reference.py`
+で表を再生成できます。
+
 リポジトリ直下で Python 3.12 と uv を使います。設定の検査には GPU は不要です。
 
 ```bash

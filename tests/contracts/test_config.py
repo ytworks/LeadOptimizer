@@ -129,3 +129,10 @@ def test_invalid_property_rules_are_rejected(name, overrides):
     rule = {"final": [0, 2], "target": [0, 1], "scale": 1, "weight": 1}
     with pytest.raises(ValueError):
         Config.model_validate({"properties": {name: rule | overrides}})
+
+
+def test_documented_settings_and_bounds_are_generated_from_schema():
+    import runpy
+
+    spec = runpy.run_path(str(EXAMPLE.parents[1] / "scripts/config_reference.py"))
+    assert spec["DOCUMENT"].read_text().endswith(spec["tables"]())
