@@ -73,6 +73,39 @@ def _verify_analysis(out, pose_id):
     assert schedule["adaptive"]["initial_windows"] == 12
 
 
+@pytest.mark.skipif(not os.getenv("LEADOPT_GPU_IMAGE"), reason="Needs the local GPU image")
+def test_plot_cache_uses_the_configured_directory_for_an_arbitrary_uid():
+    # Root build probes used to leave a read-only cache in the image. Matplotlib
+    # silently switched to a different directory in each cuFEP subprocess.
+    probe = """
+import os
+import tempfile
+expected = os.environ["MPLCONFIGDIR"]
+import matplotlib
+cache = matplotlib.get_cachedir()
+assert cache == expected, cache
+tempfile.TemporaryFile(dir=cache).close()
+"""
+    subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network=none",
+            "--user",
+            "37123:37123",
+            "--entrypoint",
+            "/usr/local/bin/cufep-python",
+            os.environ["LEADOPT_GPU_IMAGE"],
+            "-c",
+            probe,
+        ],
+        check=True,
+        timeout=90,
+    )
+
+
 @pytest.mark.skipif(
     os.environ.get("LEADOPT_TEST_GPU_RUN") != "1",
     reason="Set LEADOPT_TEST_GPU_RUN=1 to run a full TYK2 edge in the local GPU image",

@@ -50,7 +50,7 @@ COPY --from=md /licenses /licenses
 ENV PATH=/opt/conda/envs/cufep/bin:${PATH} \
     CUFEP_DATA=/opt/cufep CONDA_PREFIX=/opt/conda/envs/cufep \
     AMBERHOME=/opt/conda/envs/cufep OPENMM_PLUGIN_DIR=/opt/conda/envs/cufep/lib/plugins \
-    MPLBACKEND=Agg MPLCONFIGDIR=/tmp/leadopt-matplotlib XDG_CACHE_HOME=/tmp/leadopt-cache \
+    MPLBACKEND=Agg \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 RUN printf '%s\n' /opt/leadopt/mapper > "$CONDA_PREFIX/lib/python3.12/site-packages/fastmapper.pth" \
  && printf '%s\n' '#!/bin/sh' 'exec /opt/conda/envs/cufep/bin/python -m fastmapper.fep "$@"' > /usr/local/bin/fastmapper-fep \
@@ -58,7 +58,7 @@ RUN printf '%s\n' /opt/leadopt/mapper > "$CONDA_PREFIX/lib/python3.12/site-packa
  && ln -s "$CONDA_PREFIX/bin/python" /usr/local/bin/cufep-python \
  && test "$(cat /licenses/cuPotential-COMMIT)" = "92c0a4f298c44a612e984cd0143cce025c6406dc" \
  && HOME=/tmp/check cufep-python -c 'from fastmapper.fep import _check_environment; _check_environment("cufep")' \
- && fastmapper-fep --help >/dev/null
+ && HOME=/tmp/check fastmapper-fep --help >/dev/null
 COPY docker/patch_ud2_sdf.py docker/check_ud2_sdf.py ./docker/
 RUN /opt/micromamba/envs/ud2/bin/python docker/patch_ud2_sdf.py \
  && /opt/micromamba/envs/ud2/bin/python docker/check_ud2_sdf.py
@@ -69,4 +69,6 @@ RUN leadopt schema --config examples/leadopt.example.yaml --json >/dev/null \
  && ankyra-python -I -c 'import ankyra'
 WORKDIR /work
 LABEL org.opencontainers.image.title="LeadOptimizer" org.opencontainers.image.source="https://github.com/ytworks/LeadOptimizer" org.opencontainers.image.licenses="NOASSERTION"
+# Let the caller's UID create its own caches, after the root-only import probes.
+ENV MPLCONFIGDIR=/tmp/leadopt-matplotlib XDG_CACHE_HOME=/tmp/leadopt-cache
 USER 1000:1000
