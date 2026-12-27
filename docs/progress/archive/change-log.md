@@ -1,3 +1,32 @@
+### 2026-12-27 — Start the post-review GPU test
+
+Rebuild the [reviewed image](docs/plans/2026-12-27-reviewed-gpu-smoke.md)
+and verify the three-input run, resume and offline replay.
+
+### 2026-12-27 — Address all 21 PR review findings
+
+The [review fixes](docs/plans/2026-12-27-pr2-review.md) preserve stereo and
+attachment sites, check composite cycles, avoid repeat work and allow bounded
+CPU analysis after a timeout. Updated screening, ring sampling, parent selection,
+CPU allocation, runtime dependencies and CSV reuse. Production MD settings remain unchanged.
+
+### 2026-12-27 — Start the PR review fixes
+
+[Plan](docs/plans/2026-12-27-pr2-review.md) covers stereochemistry, cycle QC,
+recovery, search quality, budgeting, packaging and output costs.
+
+### 2026-12-27 — Exclude screened molecules from docking
+
+Completed [screening](docs/plans/2026-12-27-predock-screening.md). Preserve
+original proposal IDs and per-rule reasons in CSV. Keep only admitted IDs in
+the execution ledger across retries and release empty batches with controls.
+The CPU suite passed 599 tests with four environment-specific skips.
+
+### 2026-12-27 — Start screening before docking
+
+The [screening plan](docs/plans/2026-12-27-predock-screening.md) keeps rejected
+proposals visible while reserving GPU work for eligible inputs.
+
 ### 2026-12-27 — Verify fixed cores and correct accounting and QC
 
 The [review](docs/plans/2026-12-27-implementation-review.md) fixed symmetric

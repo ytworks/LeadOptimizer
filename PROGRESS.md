@@ -14,6 +14,11 @@ seeds. Keep the generation's original parent for docking and RBFE.
 
 ## Current Status
 
+[Mapping rescue and the BioHop review](docs/plans/2026-12-27-mapping-rescue.md)
+are in progress. Archived TYK2 poses reproduce all four mismatches. Three
+targets have compatible two-edge routes through two existing proposals.
+The fourth needs a docked intermediate. No additional MD has run yet.
+
 [BioHop integration](docs/plans/2026-12-27-biohop.md) supports fixed cores,
 direct products and descendants under shared limits. Each stereo mode passed
 758 CPU tests with six skips. On eight GPUs, 0d1b661 docked 24 TYK2 proposals
@@ -81,6 +86,11 @@ unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
 
+### 2026-12-27 — Investigate four rejected transformations
+
+The [plan](docs/plans/2026-12-27-mapping-rescue.md) covers strict mapping
+checks, intermediate routes, generation quotas and the ten review findings.
+
 ### 2026-12-27 — Complete BioHop generation and GPU verification
 
 The [integration](docs/plans/2026-12-27-biohop.md) keeps the comparison
@@ -108,32 +118,3 @@ remaining cases in the review of 77a93a0.
 The [eight-GPU test](docs/plans/2026-12-27-reviewed-gpu-smoke.md) used one
 production edge and verified both legs, all three CSVs and resume. Fixed
 non-root cache access and historical replay. Kept pytest out of production.
-
-### 2026-12-27 — Start the post-review GPU test
-
-Rebuild the [reviewed image](docs/plans/2026-12-27-reviewed-gpu-smoke.md)
-and verify the three-input run, resume and offline replay.
-
-### 2026-12-27 — Address all 21 PR review findings
-
-The [review fixes](docs/plans/2026-12-27-pr2-review.md) preserve stereo and
-attachment sites, check composite cycles, avoid repeat work and allow bounded
-CPU analysis after a timeout. Updated screening, ring sampling, parent selection,
-CPU allocation, runtime dependencies and CSV reuse. Production MD settings remain unchanged.
-
-### 2026-12-27 — Start the PR review fixes
-
-[Plan](docs/plans/2026-12-27-pr2-review.md) covers stereochemistry, cycle QC,
-recovery, search quality, budgeting, packaging and output costs.
-
-### 2026-12-27 — Exclude screened molecules from docking
-
-Completed [screening](docs/plans/2026-12-27-predock-screening.md). Preserve
-original proposal IDs and per-rule reasons in CSV. Keep only admitted IDs in
-the execution ledger across retries and release empty batches with controls.
-The CPU suite passed 599 tests with four environment-specific skips.
-
-### 2026-12-27 — Start screening before docking
-
-The [screening plan](docs/plans/2026-12-27-predock-screening.md) keeps rejected
-proposals visible while reserving GPU work for eligible inputs.
