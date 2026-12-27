@@ -418,3 +418,34 @@ def test_generation_records_explain_the_route_and_historical_promotion(example, 
     assert rejected["promotion_ddg_vs_parent"] == rejected["fep_path"] == ""
     graph = json.loads((example.out / "lineage.json").read_text())
     assert graph["proposals"][-1]["fep_path"] == json.loads(child["fep_path"])
+
+
+@pytest.mark.parametrize("transient", [True, False])
+def test_failed_docking_keeps_every_proposal_and_never_retries_permanent_failures(
+    example, monkeypatch, capsys, transient
+):
+    attempts = []
+
+    def fail(work, **kwargs):
+        attempts.append(work)
+        raise subprocess.CalledProcessError(137 if transient else 2, ["unidock2"], stderr="failure")
+
+    monkeypatch.setattr(search.docking, "dock_batch", fail)
+    example.config.write_text(
+        example.config.read_text().replace(
+            "max_docking_evaluations: 5", "max_docking_evaluations: 6"
+        )
+    )
+    result = _invoke(example.argv, capsys, expected=1)
+    assert len(attempts) == len(set(attempts)) == (2 if transient else 1)
+    assert result["budget_used"]["docking_evaluations"] == 3 * len(attempts)
+    assert result["budget_used"]["rbfe_edges"] == 0
+    rows = _rows(example.out / "generations/0001/all.csv")
+    assert len(rows) == 2 and rows == _rows(example.out / "compounds.csv")
+    assert all(row["smiles"] and row["mw"] and not row["docking_score"] for row in rows)
+    expected_reason = "docking_retry_exhausted" if transient else "docking_process_failed"
+    assert all(row["docking_reason"] == expected_reason for row in rows)
+    assert not _rows(example.out / "generations/0001/selected.csv")
+    assert not _rows(example.out / "generations/0001/fep.csv")
+    _invoke([*example.argv, "--resume"], capsys, expected=1)
+    assert len(attempts) == (2 if transient else 1)

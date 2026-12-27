@@ -29,6 +29,12 @@ from leadopt.shortlist import shortlist
 from leadopt.state import State, key
 
 
+class DockingError(RuntimeError):
+    def __init__(self, name, reason):
+        self.reason = reason
+        super().__init__(f"{reason}: {name}")
+
+
 @dataclass
 class Parent:
     name: str
@@ -124,6 +130,9 @@ class Search:
         cached = self.db.get(name, request)
         if cached is not None:
             return cached
+        failure = self.db.get("failure-" + name, request)
+        if failure is not None:
+            raise DockingError(name, failure["reason"])
         for retry in range(self.config.budget.max_transient_retries + 1):
             batch = name if not retry else f"{name}-retry{retry}"
             if retry and not self.budget.reserve_extra(
@@ -159,9 +168,13 @@ class Search:
                 transient = (
                     exc.returncode in (-9, 137) or "out of memory" in str(exc.stderr).lower()
                 )
+                self.runtime.emit(
+                    "docking_error", batch=batch, returncode=exc.returncode, transient=transient
+                )
                 if not transient:
-                    raise
-        raise RuntimeError(f"Interrupted or failed docking without retry budget: {name}")
+                    self.db.put("failure-" + name, request, {"reason": "docking_process_failed"})
+                    raise DockingError(name, "docking_process_failed") from exc
+        raise DockingError(name, "docking_retry_exhausted")
 
     def _bridge(self, parent, name, mol):
         core = ()
@@ -252,13 +265,18 @@ class Search:
             self.seen.update(item.smiles for item in proposed.values())
             cores = {k: v.fixed for k, v in proposed.items()}
             self.cores.update(cores)
-            data = self._dock(
-                parent,
-                batch.batch_id,
-                batch.control_id,
-                {k: v.mol for k, v in proposed.items()},
-                cores,
-            )
+            try:
+                data = self._dock(
+                    parent,
+                    batch.batch_id,
+                    batch.control_id,
+                    {k: v.mol for k, v in proposed.items()},
+                    cores,
+                )
+            except DockingError as exc:
+                for k in proposed:
+                    records[k] = replace(records[k], docking_reason=exc.reason)
+                raise
             control = data[batch.control_id]
             if "score" in control:
                 controls[batch.batch_id] = control["score"]
@@ -555,7 +573,7 @@ class Search:
             self.result = finish_generation(
                 self.out, n, records.values(), previous=self.history, fit=fit, config=self.config
             )
-        except (BudgetStop, KeyboardInterrupt):
+        except (BudgetStop, KeyboardInterrupt, RuntimeError, subprocess.CalledProcessError):
             if records:
                 self._snapshot(n, records)
             raise
