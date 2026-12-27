@@ -9,6 +9,7 @@ from rdkit import Chem
 
 from leadopt.adapters.fastmapper import _fixed_pose, assess_pairs, closure_quality
 from leadopt.chemistry.generate import canonical
+from leadopt.workers import cpu_workers
 
 
 def prefix(start, end, fit, observations):
@@ -62,7 +63,12 @@ def extension(parent, target, anchors, receptor, config):
     """Prefer a paid prefix to a new intermediate for missing or weak direct edges."""
     if not anchors:
         return None
-    cfg = Settings(**config.mapping.model_dump(), seed=config.seed, workers=1, budget=1)
+    cfg = Settings(
+        **config.mapping.model_dump(),
+        seed=config.seed,
+        workers=cpu_workers(config.resources.cpu_workers, auto_limit=8),
+        budget=1,
+    )
     origin = _fixed_pose("origin", parent)
     try:
         child = _fixed_pose("endpoint", target)
@@ -94,7 +100,12 @@ def extension(parent, target, anchors, receptor, config):
 
 def verification_anchor(parent_id, target_id, target, anchors, receptor, config):
     """Prefer the comparison parent, then the best high-quality independent link."""
-    cfg = Settings(**config.mapping.model_dump(), seed=config.seed, workers=1, budget=1)
+    cfg = Settings(
+        **config.mapping.model_dump(),
+        seed=config.seed,
+        workers=cpu_workers(config.resources.cpu_workers, auto_limit=8),
+        budget=1,
+    )
     child = _fixed_pose(target_id, target)
     identity = canonical(target)
     choices = []

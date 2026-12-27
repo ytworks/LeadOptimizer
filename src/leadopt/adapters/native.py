@@ -28,6 +28,7 @@ from leadopt.adapters.fastmapper import (
 from leadopt.adapters.history import anchor_quality_floor
 from leadopt.adapters.results import ExpectedEdge, QCReport, read_summary
 from leadopt.config import Config
+from leadopt.workers import cpu_workers
 
 
 class PreparationError(RuntimeError):
@@ -368,7 +369,7 @@ def plan(
         cfg = Settings(
             **config.mapping.model_dump(),
             seed=config.seed,
-            workers=1 if workers == "auto" else workers,
+            workers=cpu_workers(workers, auto_limit=8),
             budget=min(
                 max_edges,
                 config.budget.max_rbfe_edges_per_generation,

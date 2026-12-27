@@ -20,6 +20,7 @@ from uuid import uuid4
 from leadopt.config import Config
 from leadopt.sampling_progress import sample_progress
 from leadopt.telemetry import DeviceActivity, History, remaining_work, workload
+from leadopt.workers import cpu_workers
 
 # Pinned cuFEP scheduler.stop_jobs gives its job groups a shared 120 s.
 # MpsDaemon.stop can then take 60 s. Leave one heartbeat to persist state.
@@ -329,13 +330,7 @@ class Runtime:
         check = self.check_rbfe if stage == "rbfe" else self.check
         check(gpus)
         devices = self._uuids[first_gpu : first_gpu + gpus]
-        workers = self.config.resources.cpu_workers
-        if workers == "auto":
-            workers = (
-                len(os.sched_getaffinity(0))
-                if hasattr(os, "sched_getaffinity")
-                else os.cpu_count() or 1
-            )
+        workers = cpu_workers(self.config.resources.cpu_workers)
         threads = str(workers) if not gpus else "1"
         # FastMapper checks both hybrid endpoints with OpenMM's CPU platform,
         # even though CUDA must be visible to prepare the production systems.

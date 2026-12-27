@@ -134,13 +134,9 @@ def _launch() -> None:
 def _shards(job: dict, gpu_limit: int) -> list[dict]:
     """Partition one reserved batch, including its single control, by prepared ID."""
     keys = list(job["paths"])
-    workers = job["cpu_workers"]
-    if workers == "auto":
-        workers = (
-            len(os.sched_getaffinity(0))
-            if hasattr(os, "sched_getaffinity")
-            else os.cpu_count() or 1
-        )
+    from leadopt.workers import cpu_workers
+
+    workers = cpu_workers(job["cpu_workers"])
     # Keep small batches on one device. A full default batch can use four.
     count = min(gpu_limit, workers, max(1, len(keys) // 32))
     if count == 1:

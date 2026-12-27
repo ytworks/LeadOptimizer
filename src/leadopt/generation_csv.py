@@ -3,7 +3,6 @@
 import csv
 import json
 import multiprocessing as mp
-import os
 import sys
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
@@ -22,6 +21,7 @@ from leadopt.adapters.ankyra import DockingScore
 from leadopt.config import Config, PropertyName
 from leadopt.network import NetworkFit
 from leadopt.selection import Candidate, assess
+from leadopt.workers import available_cpus
 
 
 @contextmanager
@@ -236,9 +236,9 @@ def _worker_count(count, limit):
     entry = getattr(sys.modules.get("__main__"), "__file__", None)
     if count < 512 or limit == 1 or mp.parent_process() or not entry or entry.startswith("<"):
         return 1
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    cpus = available_cpus()
     # Limit resident copies of the Python, RDKit and filter catalog runtimes.
-    return max(1, min(8, cpus or 1, count // 256, 8 if limit == "auto" else limit))
+    return max(1, min(8, cpus, count // 256, 8 if limit == "auto" else limit))
 
 
 def _batch_rows(fit, config, final_pose_ids, batch):
