@@ -214,3 +214,22 @@ def test_each_requested_device_passes_a_masked_cupotential_probe(tmp_path, envir
         with pytest.raises(DiagnosticError, match="inventory"):
             rt(["false"], cwd=tmp_path, stage="production", gpus=1)
     assert (tmp_path / "probed").read_text().splitlines() == ["GPU-B", "GPU-A"]
+
+
+def test_native_preflight_uses_cpu_workers_while_cuda_stays_visible(tmp_path, environment):
+    with Runtime(tmp_path, config()) as rt:
+        rt.diagnose()
+        probe = rt(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os; print(*(os.environ[k] for k in ['CUDA_VISIBLE_DEVICES', "
+                    "'OPENMM_CPU_THREADS', 'OMP_NUM_THREADS']))"
+                ),
+            ],
+            cwd=tmp_path,
+            stage="prepare",
+            gpus=2,
+        )
+    assert probe.stdout.strip() == "GPU-B,GPU-A 2 1"

@@ -244,6 +244,13 @@ class Runtime:
                 else os.cpu_count() or 1
             )
         threads = str(workers) if not gpus else "1"
+        # FastMapper checks both hybrid endpoints with OpenMM's CPU platform,
+        # even though CUDA must be visible to prepare the production systems.
+        openmm_threads = threads
+        if stage == "prepare":
+            openmm_threads = str(
+                min(8, workers) if self.config.resources.cpu_workers == "auto" else workers
+            )
         env = dict(
             os.environ,
             CUDA_VISIBLE_DEVICES=",".join(devices),
@@ -251,7 +258,7 @@ class Runtime:
             OMP_NUM_THREADS=threads,
             OPENBLAS_NUM_THREADS=threads,
             MKL_NUM_THREADS=threads,
-            OPENMM_CPU_THREADS=threads,
+            OPENMM_CPU_THREADS=openmm_threads,
             RDK_USE_LEGACY_STEREO_PERCEPTION="1",
         )
         prefix = self.out / "logs" / uuid4().hex
