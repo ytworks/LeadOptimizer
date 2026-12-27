@@ -34,6 +34,7 @@ jobs:
       - name: Read locked fixture and mapping engine revisions
         id: pins
         run: |
+          jq -er '"ankyra=" + .repositories["ytworks/ankyra"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
           jq -er '.repositories | "md=" + .["ytworks/cuFEP"], "mapper=" + .["ytworks/FastMapper"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -46,6 +47,12 @@ jobs:
           repository: ytworks/FastMapper
           ref: ${{ steps.pins.outputs.mapper }}
           path: .engines/FastMapper
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ytworks/ankyra
+          ref: ${{ steps.pins.outputs.ankyra }}
+          path: .engines/ankyra
           persist-credentials: false
       - name: Check CPU contracts
         env:

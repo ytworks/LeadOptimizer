@@ -123,10 +123,12 @@ QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_al
 [中間体の受け渡し試験](docs/engine-contracts.md#受け渡しの再現試験) は
 通常運用の外で明示的に実行します。
 
-固定した [依存先](docker/dependencies.lock.json) のうち、CPU 試験には FastMapper の
+固定した [依存先](docker/dependencies.lock.json) のうち、CPU 試験には FastMapper と ankyra の
 ソースを使います。新しい作業用チェックアウトで次を実行します。
 
 ```bash
+git clone https://github.com/ytworks/ankyra.git .engines/ankyra
+git -C .engines/ankyra checkout --detach e0348fca188e142d584fa483067e52cdf0c78f33
 git clone https://github.com/ytworks/FastMapper.git .engines/FastMapper
 git -C .engines/FastMapper checkout --detach 8aa244f228a5b3fa1554ddca71122afa368fbba2
 PYTHONPATH=.engines/FastMapper/src .venv/bin/python -m pytest -q

@@ -32,15 +32,22 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Read pinned mapping engine revision
+      - name: Read pinned mapping and docking revisions
         id: mapper
         run: |
+          jq -er '"ankyra=" + .repositories["ytworks/ankyra"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
           jq -er '"sha=" + .repositories["ytworks/FastMapper"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v6
         with:
           repository: ytworks/FastMapper
           ref: ${{ steps.mapper.outputs.sha }}
           path: .engines/FastMapper
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: ytworks/ankyra
+          ref: ${{ steps.mapper.outputs.ankyra }}
+          path: .engines/ankyra
           persist-credentials: false
       - name: Install CPU test environment
         run: |
@@ -50,9 +57,9 @@ jobs:
         env:
           PYTHONPATH: .engines/FastMapper/src
         run: |
-          .venv/bin/ruff check src tests/contracts tests/integration
-          .venv/bin/ruff format --check src tests/contracts tests/integration
-          .venv/bin/python -m pytest -q tests/contracts
+          .venv/bin/ruff check src tests/contracts tests/integration scripts/benchmark_*.py scripts/config_reference.py scripts/release.py
+          .venv/bin/ruff format --check src tests/contracts tests/integration scripts/benchmark_*.py scripts/config_reference.py scripts/release.py
+          .venv/bin/python -m pytest -q tests/contracts tests/integration
       - name: Check legacy stereo in the FastMapper environment
         env:
           PYTHONPATH: .engines/FastMapper/src
