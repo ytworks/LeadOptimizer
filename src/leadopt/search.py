@@ -185,6 +185,9 @@ class Search:
             return _pose(data[name])
         return None
 
+    def _attempted(self, pid, used):
+        self.attempts[pid] = max(self.attempts[pid], self.offsets[pid] + used)
+
     def _generate(self, generation, parents, resample, records):
         cfg = self.config
         batches = reserve_generation(
@@ -193,7 +196,19 @@ class Search:
         streams = {}
         for pid, p in parents.items():
             total = sum(len(b.proposal_ids) for b in batches if b.parent_pose_id == pid)
-            streams[pid] = generate(
+            provider = generate
+            options = {}
+            if cfg.generation.provider != "rdkit_local":
+                from leadopt.adapters import flowr
+
+                provider = flowr.generate
+                options = {
+                    "run": self.runtime,
+                    "receptor": self.receptor,
+                    "work": self.out / "generation" / f"g{generation:04d}-r{int(resample)}-{pid}",
+                    "progress": lambda used, pid=pid: self._attempted(pid, used),
+                }
+            streams[pid] = provider(
                 p.mol,
                 config=cfg,
                 fixed=p.core,
@@ -201,6 +216,7 @@ class Search:
                 seen=self.seen,
                 limit=total,
                 max_attempts=cfg.generation.max_attempts_per_parent - self.attempts[pid],
+                **options,
             )
         sites, controls = {}, {}
         for batch in batches:
@@ -217,7 +233,7 @@ class Search:
                     candidate, name, batch.batch_id, None, "docking_incomplete"
                 )
                 proposed[name] = item
-                self.attempts[pid] = self.offsets[pid] + item.attempt
+                self._attempted(pid, item.attempt)
             if self.budget.trim(batch.batch_id, len(proposed)) != tuple(proposed):
                 raise ValueError("Generated IDs differ from reserved slots")
             if not proposed:

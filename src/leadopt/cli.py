@@ -98,8 +98,6 @@ def _prepare_inputs(args, cfg, out, summary):
         write_json(out / "versions.json", versions)
         write_json(out / "resolved.json", cfg.model_dump(mode="json"))
     seed = read_seed(inputs / "seed.sdf")
-    if cfg.generation.provider != "rdkit_local":
-        raise DiagnosticError(f"{cfg.generation.provider} requires unavailable FLOWR.ROOT weights")
     core = fixed_core(
         seed,
         smarts=cfg.generation.fixed_core_smarts,
@@ -147,9 +145,17 @@ def _run(args, summary):
         code = 0
         try:
             if args.dry_run:
-                count = _preview(out, cfg, seed, core)
+                if cfg.generation.provider == "rdkit_local":
+                    count = _preview(out, cfg, seed, core)
+                    summary["artifacts"]["preview.csv"] = "preview.csv"
+                elif not shutil.which("leadopt-flowr"):
+                    raise DiagnosticError("This image does not include FLOWR.ROOT weights")
+                else:
+                    count = 0
+                    summary["warnings"].append(
+                        "Dry run skips GPU inference. Use doctor to check the checkpoint."
+                    )
                 summary.update(status="dry_run", stop_reason="dry_run", preview_count=count)
-                summary["artifacts"]["preview.csv"] = "preview.csv"
             else:
                 from leadopt.search import Search
 

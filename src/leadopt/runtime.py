@@ -313,8 +313,10 @@ class Runtime:
         return result
 
     def diagnose(self) -> dict:
-        if self.config.generation.provider != "rdkit_local":
-            raise DiagnosticError("FLOWR.ROOT weights and runner are unavailable")
+        provider = self.config.generation.provider
+        weights = []
+        if provider != "rdkit_local" and not shutil.which("leadopt-flowr"):
+            raise DiagnosticError(f"{provider} requires the FLOWR.ROOT image with verified weights")
         self._uuids = []
         try:
             disk = shutil.disk_usage(self.out).free
@@ -336,6 +338,13 @@ class Runtime:
                 gpus=0,
             )
             self._uuids, driver = _visible(inventory.stdout, self.config.resources.gpu_count)
+            if provider != "rdkit_local":
+                from leadopt.adapters.flowr import verify
+
+                model = self(
+                    ["leadopt-flowr", "--check"], cwd=self.out, stage="flowr_check", gpus=1
+                )
+                weights.append(verify(json.loads(model.stdout)))
             doctor = self(
                 ["ankyra", "doctor", "--json"], cwd=self.out, stage="ankyra_doctor", gpus=1
             )
@@ -375,6 +384,6 @@ class Runtime:
             "shm_free_bytes": shm,
             "docking": "unidock2",
             "backend": "cupotential",
-            "generator": "rdkit_local",
-            "weights": [],
+            "generator": provider,
+            "weights": weights,
         }

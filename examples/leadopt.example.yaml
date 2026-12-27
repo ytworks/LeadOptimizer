@@ -20,6 +20,11 @@ search:
 generation:
   # rdkit_local | flowr_root | hybrid
   provider: rdkit_local
+  # substructure_inpainting | scaffold_elaboration | fragment_growing | scaffold_hopping
+  flowr_mode: substructure_inpainting
+  # 1回の推論要求の上限。hybridでは生成枠のうち次の割合を先にモデルへ割当
+  flowr_batch_size: 128
+  hybrid_flowr_fraction: 0.5
 
   # 全親・再生成を合わせた1世代の新規構造上限。3親なら各1万件が目安。
   proposals_per_generation: 30000

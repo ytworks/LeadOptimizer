@@ -88,6 +88,11 @@ class Search(_Section):
 
 class Generation(_Section):
     provider: Literal["rdkit_local", "flowr_root", "hybrid"] = "rdkit_local"
+    flowr_mode: Literal[
+        "substructure_inpainting", "scaffold_elaboration", "fragment_growing", "scaffold_hopping"
+    ] = "substructure_inpainting"
+    flowr_batch_size: int = Field(128, ge=1, le=1024)
+    hybrid_flowr_fraction: float = Field(0.5, gt=0, lt=1)
     proposals_per_generation: PositiveInt = 30_000
     proposals_per_parent: PositiveInt = 30_000
     max_attempts_per_parent: PositiveInt = 240_000
@@ -105,6 +110,12 @@ class Generation(_Section):
     def validate_generation(self) -> Self:
         if self.proposals_per_parent > self.max_attempts_per_parent:
             raise ValueError("max_attempts_per_parent must cover proposals_per_parent")
+        if (
+            self.provider != "rdkit_local"
+            and self.flowr_mode == "fragment_growing"
+            and not self.max_heavy_atom_delta_from_parent
+        ):
+            raise ValueError("fragment_growing needs a positive heavy atom allowance")
         indices = self.fixed_seed_heavy_atom_indices
         if len(indices) != len(set(indices)):
             raise ValueError("Duplicate fixed_seed_heavy_atom_indices")

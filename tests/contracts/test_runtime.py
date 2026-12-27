@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -233,3 +234,23 @@ def test_native_preflight_uses_cpu_workers_while_cuda_stays_visible(tmp_path, en
             gpus=2,
         )
     assert probe.stdout.strip() == "GPU-B,GPU-A 2 1"
+
+
+def test_requested_generator_is_actually_probed(tmp_path, environment):
+    cfg = config()
+    cfg.generation.provider = "hybrid"
+    lock = json.loads(
+        (Path(__file__).resolve().parents[2] / "docker/dependencies.lock.json").read_text()
+    )
+    report = {
+        "device": "cuda:0",
+        "revision": lock["repositories"]["jule-c/flowr_root"],
+        "checkpoint_sha256": lock["flowr_checkpoint"]["sha256"],
+    }
+    environment("leadopt-flowr", json.dumps(report))
+    with Runtime(tmp_path, cfg) as rt:
+        result = rt.diagnose()
+    assert result["generator"] == "hybrid" and result["weights"] == [report]
+    environment("leadopt-flowr", '{"device": "cpu"}')
+    with Runtime(tmp_path, cfg) as rt, pytest.raises(DiagnosticError, match="FLOWR"):
+        rt.diagnose()
