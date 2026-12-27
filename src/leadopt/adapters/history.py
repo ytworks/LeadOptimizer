@@ -49,25 +49,46 @@ def same_pose(a, b, *, max_rmsd=float("inf")):
     )
 
 
+def anchor_quality_floor(direct, cfg):
+    """Minimum quality for one new edge to a paid prefix, or None to keep the direct edge."""
+    if direct is None:
+        return 0.0
+    if cfg.intermediates == "auto" and direct < cfg.hard_quality:
+        return max(cfg.hard_quality, direct + cfg.min_improvement)
+    return None
+
+
 def extension(parent, target, anchors, receptor, config):
-    """Give a direct edge priority. Look for earlier anchors when no direct edge exists."""
+    """Prefer a paid prefix to a new intermediate for missing or weak direct edges."""
     if not anchors:
         return None
     cfg = Settings(**config.mapping.model_dump(), seed=config.seed, workers=1, budget=1)
     origin = _fixed_pose("origin", parent)
-    child = _fixed_pose("endpoint", target)
+    try:
+        child = _fixed_pose("endpoint", target)
+    except ValueError:
+        # Native selection will record this proposal's specific rejection.
+        return None
     pocket = read_pocket(receptor, origin)
     rows, _, _ = assess_pairs([origin, child], [(0, 1)], pocket, cfg)
-    direct = rows[0, 1].get("quality")
-    if direct is not None:
+    minimum = anchor_quality_floor(rows[0, 1].get("quality"), cfg)
+    if minimum is None:
         return None
-    names = [name for name in sorted(anchors) if canonical(anchors[name]) != canonical(target)]
-    if not names:
-        return None
-    mols = [child, *(_fixed_pose(k, anchors[k]) for k in names)]
-    pairs = [(0, i) for i in range(1, len(mols))]
-    rows, _, _ = assess_pairs(mols, pairs, pocket, cfg)
-    choices = [(-row["quality"], names[i - 1]) for (_, i), row in rows.items() if "quality" in row]
+    identity = canonical(target)
+    choices = []
+    for name in sorted(anchors):
+        if canonical(anchors[name]) == identity:
+            continue
+        # Match native planning's reference molecule, pocket and mapping direction.
+        try:
+            anchor = _fixed_pose(name, anchors[name])
+            pocket = read_pocket(receptor, anchor)
+        except ValueError:
+            continue
+        rows, _, _ = assess_pairs([anchor, child], [(0, 1)], pocket, cfg)
+        quality = rows[0, 1].get("quality")
+        if quality is not None and quality >= minimum:
+            choices.append((-quality, name))
     return min(choices)[1] if choices else None
 
 

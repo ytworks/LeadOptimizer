@@ -560,7 +560,7 @@ class Search:
                 recovering = retry.pop(pid, ())
                 targets = recovering or tuple(queue)
                 origin, pose = pid, p.mol
-                if n > 1 and not recovering and self.observations:
+                if not recovering and self.observations:
                     fit = self._fit()
                     anchors = {k: self.poses[k] for k in fit.nodes if k != pid and k in self.poses}
                     if pid in fit.nodes and anchors:
@@ -619,6 +619,7 @@ class Search:
                     queue.remove(k)
                 for k, reason in job.rejected.items():
                     if k in queue and reason != "allocation_limit":
+                        queue.remove(k)
                         records[k] = replace(records[k], fep_reason=reason)
                 if self._compute(job, n, records):
                     endpoints -= len(job.endpoints)

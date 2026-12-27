@@ -25,6 +25,7 @@ from leadopt.adapters.fastmapper import (
     closure_targets,
     export_routes,
 )
+from leadopt.adapters.history import anchor_quality_floor
 from leadopt.adapters.results import ExpectedEdge, QCReport, read_summary
 from leadopt.config import Config
 
@@ -296,27 +297,23 @@ def _select(
         rows, _, _ = assess_pairs(mols, pairs, pocket, cfg)
         direct = rows[0, len(anchors)]
         route = (parent_id, target) if "quality" in direct else None
-        if route is None:
-            links = [(r["quality"], anchors[i]) for (i, _), r in rows.items() if "quality" in r]
+        minimum = anchor_quality_floor(direct.get("quality"), cfg)
+        if minimum is not None:
+            links = [
+                (-r["quality"], anchors[i])
+                for (i, _), r in rows.items()
+                if i and "quality" in r and r["quality"] >= minimum
+            ]
             if links:
-                _, anchor = max(links)
+                _, anchor = min(links)
                 route = (*prefixes[anchor], target)
-        if (
-            remaining >= 2
-            and cfg.intermediates != "off"
-            and (
-                route is None
-                or (
-                    cfg.intermediates == "auto"
-                    and len(route) == 2
-                    and direct["quality"] < cfg.hard_quality
+            elif remaining >= 2 and cfg.intermediates != "off":
+                route = (
+                    _repair(
+                        parent_id, target, views, direct, cfg, pocket, remaining, helper, existing
+                    )
+                    or route
                 )
-            )
-        ):
-            route = (
-                _repair(parent_id, target, views, direct, cfg, pocket, remaining, helper, existing)
-                or route
-            )
         if route is None:
             rejected[target] = direct["reason"]
             continue
@@ -353,7 +350,9 @@ def plan(
     signature = [
         (k, Chem.MolToMolBlock(mol)) for k, mol in [(parent_id, parent), *candidates.items()]
     ]
-    request = _key([digest(receptor), signature, config.model_dump(mode="json")])
+    receptor_hash = digest(receptor)
+    settings = config.model_dump(mode="json")
+    request = _key([receptor_hash, signature, settings])
     # Admission is rechecked by the ledger even when the remaining budget
     # changed after a crash between reservation and recording the result.
     root = work / "map"
@@ -377,10 +376,11 @@ def plan(
             ),
         )
         pocket = read_pocket(receptor, _fixed_pose(parent_id, parent))
-        # Docking derives the helper's RNG seed from its ID. The same
-        # chemical request must survive a change of output directory.
+        # A helper's docking seed and ledger entry depend on its ID. Bind
+        # them to the same parent pose even if the shortlist changes.
+        namespace = _key([receptor_hash, signature[0], settings])
         paths, active, rejected = _select(
-            parent_id, parent, candidates, pocket, cfg, limit, config, intermediate_pose, request
+            parent_id, parent, candidates, pocket, cfg, limit, config, intermediate_pose, namespace
         )
         allowance = config.rbfe.reserved_repair_edges_per_generation
         if max_closures is not None:

@@ -6,7 +6,7 @@ import pytest
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from leadopt.adapters import native
+from leadopt.adapters import history, native
 from leadopt.adapters.history import extension, prefix
 from leadopt.adapters.results import QCReport
 from leadopt.config import Config
@@ -39,6 +39,50 @@ def test_reverse_prefix_and_invalid_edges():
         Observation("g", "I", "P", 8, 0.1, "v"),
     ]
     assert prefix("P", "seed", fit_network("seed", cycle, protocol="v"), cycle) is None
+
+
+def test_invalid_target_does_not_abort_the_anchor_search():
+    parent = pose("Fc1ccc(F)cc1", 0)
+    invalid = Chem.MolFromSmiles("Clc1ccc(Cl)cc1")
+    assert extension(parent, invalid, {"A": parent}, None, Config()) is None
+
+
+@pytest.mark.parametrize(
+    "direct,alternative,mode,expected",
+    [
+        (None, 0.2, "bridge", "A"),
+        (0.35, 0.45, "auto", "A"),
+        (0.4, 0.49, "auto", None),
+        (0.2, 0.44, "auto", None),
+        (0.45, 0.95, "auto", None),
+        (0.2, 0.95, "bridge", None),
+    ],
+)
+def test_previously_paid_anchor_uses_its_own_pocket_and_auto_quality_gate(
+    monkeypatch, direct, alternative, mode, expected
+):
+    parent = pose("Fc1ccc(F)cc1", 0)
+    child = pose("Clc1ccc(Cl)cc1", 0)
+    anchors = {"A": pose("Fc1ccc(Cl)cc1", 0), "B": pose("Brc1ccc(Cl)cc1", 0)}
+    monkeypatch.setattr(history, "read_pocket", lambda path, mol: mol.GetProp("_Name"))
+
+    def assess(mols, pairs, pocket, cfg):
+        # B looks better in the parent's pocket but clashes in its own.
+        rows = {}
+        for i, j in pairs:
+            first, last = (mols[k].GetProp("_Name") for k in (i, j))
+            if first == "origin":
+                quality = direct
+            elif first == "A" and pocket == "A" and last == "endpoint":
+                quality = alternative
+            else:
+                quality = (0.5 if "A" in (first, last) else 1.0) if pocket == "origin" else None
+            rows[i, j] = {} if quality is None else {"quality": quality}
+        return rows, {}, {}
+
+    monkeypatch.setattr(history, "assess_pairs", assess)
+    config = Config(mapping={"intermediates": mode})
+    assert extension(parent, child, anchors, None, config) == expected
 
 
 def test_previously_checked_parent_can_supply_one_edge_even_when_one_slot_is_left(tmp_path):

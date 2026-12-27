@@ -57,6 +57,8 @@ search:
 generation:
   proposals_per_generation: 2
   proposals_per_parent: 2
+mapping:
+  intermediates: bridge
 rbfe:
   max_new_endpoints_per_generation: 1
   reserved_repair_edges_per_generation: 0
@@ -190,6 +192,20 @@ def test_two_generations_preserve_off_range_template_and_resume_once(example, ca
     assert resumed["run_id"] == result["run_id"]
     assert resumed["n_final"] == 1
     assert example.calls == {"dock": 2, "execute": 2}
+
+
+def test_auto_reuses_the_seed_for_a_weak_edge_but_preserves_the_generating_parent(example, capsys):
+    example.config.write_text(
+        example.config.read_text().replace("intermediates: bridge", "intermediates: auto")
+    )
+    result = _invoke(example.argv, capsys)
+    assert result["budget_used"]["rbfe_edges"] == 2
+    parent, _, child = _rows(example.out / "compounds.csv")
+    assert child["parent_pose_id"] == parent["pose_id"]
+    assert json.loads(child["fep_path"]) == [parent["pose_id"], "seed", child["pose_id"]]
+    assert child["fep_reused_ids"] == parent["fep_attempt_ids"]
+    assert float(child["ddg_vs_parent"]) == pytest.approx(0.0)
+    assert float(child["ddg_vs_seed"]) == pytest.approx(-0.8)
 
 
 def test_changed_constraints_cannot_reuse_finished_run(example, capsys):
@@ -437,6 +453,7 @@ def test_verification_allowance_is_shared_across_parents_and_waves(tmp_path, mon
     controller.config = SimpleNamespace()
     controller.receptor = None
     controller.repair_remaining = 2
+    controller.observations = []
     controller._compute = lambda *args: True
     parents = dict.fromkeys("AB", SimpleNamespace(mol=None))
     records = dict.fromkeys("XYZ", SimpleNamespace(candidate=SimpleNamespace(mol=None)))

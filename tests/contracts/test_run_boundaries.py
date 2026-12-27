@@ -2,7 +2,7 @@
 
 import pytest
 from test_run import _invoke
-from test_run import example as example
+from test_run import example as example  # noqa: PLC0414 - expose pytest fixture
 
 
 def test_seed_screening_only_warns_and_never_blocks_generation(example, capsys):

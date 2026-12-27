@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from test_results import edge
 
 from leadopt.adapters import native
 from leadopt.config import Config
+from leadopt.search import Parent, Search
 
 
 def posed(smiles):
@@ -115,6 +117,74 @@ def test_helper_identity_is_independent_of_output_directory(inputs):
     second = native.plan(**dict(args, work=inputs["work"].parent / "other"))
     assert len(first.paths["C"]) == 3
     assert first.paths == second.paths
+
+
+def test_helper_docking_is_shared_when_the_candidate_list_changes(inputs, monkeypatch):
+    from leadopt.adapters import docking
+
+    root = inputs["work"].parent
+    parent = Parent("P", inputs["parent"], (), "P")
+    runner = SimpleNamespace(emit=lambda *a, **k: None)
+    search = Search(root, inputs["config"], runner, parent.mol, (), None, inputs["receptor"], "v")
+    bridge = "Fc1ccc(Cl)cc1"
+    monkeypatch.setattr(native.intermediates, "suggest", lambda *args: {bridge: None})
+    launches = []
+
+    def run(work, *, parent_id, candidates, **kwargs):
+        (name,) = candidates
+        launches.append(name)
+        return {
+            k: SimpleNamespace(
+                raw_docking=(),
+                pose=SimpleNamespace(
+                    score=-7.0,
+                    mol=m,
+                    source_path=work,
+                    record_index=0,
+                    pose_number=0,
+                    dump_path=work,
+                ),
+            )
+            for k, m in [(name, posed(bridge)), (parent_id, parent.mol)]
+        }
+
+    monkeypatch.setattr(docking, "dock_batch", run)
+    inputs.update(
+        max_edges=2, intermediate_pose=lambda name, mol: search._bridge(parent, name, mol)
+    )
+    initial = native.plan(**inputs)
+    inputs["candidates"]["D"] = posed("Brc1ccc(Br)cc1")
+    again = native.plan(**dict(inputs, work=root / "later"))
+    assert initial.paths["C"] == again.paths["C"]
+    assert launches == [initial.paths["C"][1]]
+    assert search.budget.counts().started == 2
+
+
+@pytest.mark.parametrize("direct,link", [(0.35, 0.45), (0.40, 0.5)])
+def test_auto_uses_an_adequate_paid_anchor_before_docking_a_new_helper(
+    inputs, monkeypatch, direct, link
+):
+    def assess(mols, pairs, pocket, cfg):
+        scores = {("P", "A"): 0.8, ("P", "C"): direct, ("A", "C"): link}
+        return (
+            {
+                pair: {"quality": scores[tuple(mols[i].GetProp("_Name") for i in pair)]}
+                for pair in pairs
+            },
+            {},
+            {},
+        )
+
+    monkeypatch.setattr(native, "assess_pairs", assess)
+    monkeypatch.setattr(native.intermediates, "suggest", lambda *args: {"Brc1ccc(Br)cc1": None})
+    inputs.update(
+        candidates={"A": posed("Fc1ccc(Cl)cc1"), **inputs["candidates"]},
+        max_edges=3,
+        config=Config(),
+    )
+    job = native.plan(**inputs)
+    assert job.paths == {"A": ("P", "A"), "C": ("P", "A", "C")}
+    assert len(job.edges) == 2
 
 
 def test_helper_rejections_never_substitute_an_arbitrary_docked_molecule(inputs):

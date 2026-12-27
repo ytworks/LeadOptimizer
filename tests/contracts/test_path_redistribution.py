@@ -60,13 +60,40 @@ def test_reject_oversized_cached_route_before_preparation(tmp_path, monkeypatch)
         controller._evaluate(1, parents, records, queues, "first", 2, 2)
 
 
-def test_later_shortlisted_candidate_can_use_a_validated_anchor(tmp_path, monkeypatch):
+def test_mixed_plan_drops_rejections_but_keeps_unfunded_endpoints(tmp_path, monkeypatch):
+    controller, parents, records, _ = _two_parents(tmp_path)
+    for name in "YZ":
+        records[name] = GenerationRecord(Candidate(name, name, "A", 1, "A", None), name, "b", -8)
+    attempts = []
+
+    def plan(work, *, candidates, **kwargs):
+        attempts.append(tuple(candidates))
+        if "X" in candidates:
+            return SimpleNamespace(
+                endpoints=("X",),
+                edges=[("A", "X")],
+                rejected={"Y": "receptor_clash", "Z": "allocation_limit"},
+            )
+        return SimpleNamespace(endpoints=("Z",), edges=[("A", "Z")], rejected={})
+
+    monkeypatch.setattr(search.native, "plan", plan)
+    controller._compute = lambda *args: True
+    queues = {"A": list("XYZ")}
+    controller._evaluate(1, {"A": parents["A"]}, records, queues, "first", 2, 2)
+    assert attempts == [("X", "Y", "Z"), ("Z",)]
+    assert records["Y"].fep_reason == "receptor_clash"
+    assert queues["A"] == []
+
+
+@pytest.mark.parametrize("generation", [1, 2])
+def test_later_shortlisted_candidate_can_use_a_validated_anchor(tmp_path, monkeypatch, generation):
     controller, parents, records, _ = _two_parents(tmp_path)
     controller.observations = [object()]
     controller._fit = lambda: SimpleNamespace(nodes=("seed", "A"))
     controller.poses = {"seed": "existing pose"}
     for name in records:
-        records[name] = GenerationRecord(Candidate(name, name, "A", 2, "A", name), name, "b", -8.0)
+        candidate = Candidate(name, name, "A", generation, "A", name)
+        records[name] = GenerationRecord(candidate, name, "b", -8.0)
     monkeypatch.setattr(search, "extension", lambda p, m, *a: "seed" if m == "Y" else None)
     launches = []
 
@@ -78,7 +105,7 @@ def test_later_shortlisted_candidate_can_use_a_validated_anchor(tmp_path, monkey
 
     monkeypatch.setattr(search.native, "plan", plan)
     controller._compute = lambda job, *args: launches.append(job.endpoints) or True
-    controller._evaluate(2, {"A": parents["A"]}, records, {"A": ["X", "Y"]}, "first", 1, 1)
+    controller._evaluate(generation, {"A": parents["A"]}, records, {"A": ["X", "Y"]}, "first", 1, 1)
     assert launches == [("Y",)]
     assert records["Y"].candidate.parent_pose_id == "A"
 
