@@ -71,6 +71,18 @@ def _pose(entry):
     return Chem.Mol(base64.b64decode(entry["coordinates"]))
 
 
+def _underfunded_paths(targets, job, edge_cap):
+    """Replay the planner's primary-edge usage at each budget rejection."""
+    if "insufficient_path_budget" not in job.rejected.values():
+        return
+    used = set()
+    for target in targets:
+        if target in job.paths:
+            used.update(frozenset(pair) for pair in pairwise(job.paths[target]))
+        elif job.rejected.get(target) == "insufficient_path_budget":
+            yield target, edge_cap - len(used)
+
+
 class Search:
     def __init__(self, out: Path, config, runtime, seed, core, box, receptor, protocol):
         self.out, self.config, self.runtime = out, config, runtime
@@ -574,9 +586,10 @@ class Search:
             if not any(queues.values()):
                 # A parent's fair share may have been too small for a complete
                 # bridge. Revisit only where the *remaining* allowance grew.
+                if redistributing:
+                    break
                 for pid, entries in deferred.items():
-                    queues[pid].extend(target for cost, target in entries if edges > cost)
-                deferred.clear()
+                    queues[pid].extend(k for k, previous in entries.items() if edges > previous)
                 if not any(queues.values()):
                     break
                 redistributing = True
@@ -586,6 +599,11 @@ class Search:
                     return
                 p = parents[pid]
                 queue = queues[pid]
+                if redistributing:
+                    # Earlier parents can spend the surplus in this same round.
+                    queue[:] = [k for k in queue if edges > deferred[pid][k]]
+                    if not queue:
+                        continue
                 count = len(active) - i
                 share = edges if redistributing else ceil(edges / count)
                 limit = min(ceil(endpoints / count), share)
@@ -641,7 +659,7 @@ class Search:
                         and self.config.mapping.intermediates != "off"
                         and share <= self.config.mapping.max_intermediates_per_path
                     ):
-                        deferred.setdefault(pid, []).extend((share, k) for k in targets)
+                        deferred.setdefault(pid, {}).update(dict.fromkeys(targets, share))
                     for k in targets:
                         records[k] = replace(records[k], fep_reason="no_feasible_path")
                         queue.remove(k)
@@ -652,15 +670,12 @@ class Search:
                     raise ValueError("Native route exceeds the current parent allocation")
                 for k in job.endpoints:
                     queue.remove(k)
+                if not redistributing and not recovering and origin == pid:
+                    for k, available in _underfunded_paths(targets, job, edge_cap):
+                        if available < edges:
+                            deferred.setdefault(pid, {})[k] = available
                 for k, reason in job.rejected.items():
                     if k in queue and reason != "allocation_limit":
-                        if (
-                            reason == "insufficient_path_budget"
-                            and not recovering
-                            and origin == pid
-                            and share < edges
-                        ):
-                            deferred.setdefault(pid, []).append((share, k))
                         queue.remove(k)
                         records[k] = replace(records[k], fep_reason=reason)
                 if self._compute(job, n, records):

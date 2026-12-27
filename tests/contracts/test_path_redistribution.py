@@ -124,27 +124,129 @@ def test_failed_optional_intermediate_docking_defers_to_alternatives(tmp_path):
     assert events[-1][1]["reason"] == "docking_retry_exhausted"
 
 
-def test_mixed_plan_retries_only_path_with_larger_available_allocation(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "order,other_cost,retry_budget",
+    [
+        ("XZW", 0, 3),
+        ("XZW", 1, 2),  # Z had one edge left after X, now it can use two.
+        ("XZW", 2, None),
+        ("ZXW", 1, None),  # Z already had two edges when it preceded X.
+    ],
+)
+def test_mixed_plan_retries_only_path_with_larger_available_allocation(
+    tmp_path, monkeypatch, order, other_cost, retry_budget
+):
     controller, parents, records, queues = _two_parents(tmp_path)
     for name in "ZW":
         records[name] = GenerationRecord(Candidate(name, name, "A", 1, "A", None), name, "b", -8)
-    queues["A"].extend("ZW")
-    attempts = []
+    queues["A"] = list(order)
+    attempts, charged = [], []
 
     def plan(work, *, parent_id, candidates, max_edges, **kwargs):
         attempts.append((parent_id, tuple(candidates), max_edges))
+        if parent_id == "B":
+            if not other_cost:
+                return None
+            return SimpleNamespace(endpoints=("Y",), edges=range(other_cost), rejected={})
+        if "X" in candidates:
+            return SimpleNamespace(
+                endpoints=("X",),
+                paths={"X": ("A", "X")},
+                edges=[("A", "X")],
+                rejected={"Z": "insufficient_path_budget", "W": "no_mapping"},
+            )
+        assert max_edges == retry_budget
+        return SimpleNamespace(endpoints=("Z",), edges=range(retry_budget), rejected={})
+
+    monkeypatch.setattr(search.native, "plan", plan)
+    controller._compute = lambda job, *args: charged.append(len(job.edges)) or True
+    controller._evaluate(1, parents, records, queues, "first", 3, 4)
+    expected = [("A", tuple(order), 2), ("B", ("Y",), 3)]
+    if retry_budget:
+        expected.append(("A", ("Z",), retry_budget))
+    assert attempts == expected
+    assert sum(charged) == 1 + other_cost + (retry_budget or 0)
+    assert records["W"].fep_reason == "no_mapping"
+
+
+@pytest.mark.parametrize("other_cost", [2, 3])
+def test_deferred_budget_counts_shared_prefix_once_and_ignores_closure(
+    tmp_path, monkeypatch, other_cost
+):
+    controller, parents, records, queues = _two_parents(tmp_path)
+    controller.repair_remaining = 3
+    for name in "WZ":
+        records[name] = GenerationRecord(Candidate(name, name, "A", 1, "A", None), name, "b", -8)
+    queues["A"].extend("WZ")
+    retries = []
+
+    def plan(work, *, parent_id, candidates, max_edges, **kwargs):
+        if parent_id == "B":
+            return SimpleNamespace(endpoints=("Y",), edges=range(other_cost), rejected={})
+        if "X" in candidates:
+            assert max_edges == 4
+            # Only three distinct primary edges precede Z. X-W was added later.
+            return SimpleNamespace(
+                endpoints=("X", "W"),
+                paths={"X": ("A", "I", "X"), "W": ("A", "I", "W")},
+                edges=[("A", "I"), ("I", "X"), ("I", "W"), ("X", "W")],
+                rejected={"Z": "insufficient_path_budget"},
+            )
+        retries.append((tuple(candidates), max_edges))
+        return None
+
+    monkeypatch.setattr(search.native, "plan", plan)
+    controller._compute = lambda *args: True
+    controller._evaluate(1, parents, records, queues, "first", 5, 8)
+    assert retries == ([(("Z",), 2)] if other_cost == 2 else [])
+
+
+def test_deferred_candidates_recheck_after_another_parent_spends_edges(tmp_path, monkeypatch):
+    controller, parents, records, queues = _two_parents(tmp_path)
+    parents["C"] = search.Parent("C", None, (), "C")
+    records["Z"] = GenerationRecord(Candidate("Z", "Z", "C", 1, "C", None), "Z", "b", -8)
+    queues["C"] = ["Z"]
+    attempts = []
+
+    def plan(work, *, parent_id, max_edges, **kwargs):
+        attempts.append((parent_id, max_edges))
+        if parent_id == "A" and max_edges >= 2:
+            return SimpleNamespace(endpoints=("X",), edges=range(2), rejected={})
+        return None
+
+    monkeypatch.setattr(search.native, "plan", plan)
+    controller._compute = lambda *args: True
+    controller._evaluate(1, parents, records, queues, "first", 3, 3)
+    assert attempts == [("A", 1), ("B", 2), ("C", 3), ("A", 3)]
+
+
+def test_deferred_targets_can_still_share_one_intermediate(tmp_path, monkeypatch):
+    controller, parents, records, queues = _two_parents(tmp_path)
+    for name in "WZ":
+        records[name] = GenerationRecord(Candidate(name, name, "A", 1, "A", None), name, "b", -8)
+    queues["A"].extend("WZ")
+    charged = []
+
+    def plan(work, *, parent_id, candidates, max_edges, **kwargs):
         if parent_id == "B":
             return None
         if "X" in candidates:
             return SimpleNamespace(
                 endpoints=("X",),
+                paths={"X": ("A", "X")},
                 edges=[("A", "X")],
-                rejected={"Z": "insufficient_path_budget", "W": "no_mapping"},
+                rejected=dict.fromkeys("ZW", "insufficient_path_budget"),
             )
-        return SimpleNamespace(endpoints=("Z",), edges=range(3), rejected={})
+        assert tuple(candidates) == ("W", "Z")
+        assert max_edges == 3
+        return SimpleNamespace(
+            endpoints=("W", "Z"),
+            paths={"W": ("A", "I", "W"), "Z": ("A", "I", "Z")},
+            edges=[("A", "I"), ("I", "W"), ("I", "Z")],
+            rejected={},
+        )
 
     monkeypatch.setattr(search.native, "plan", plan)
-    controller._compute = lambda *args: True
+    controller._compute = lambda job, *args: charged.append(len(job.edges)) or True
     controller._evaluate(1, parents, records, queues, "first", 4, 4)
-    assert attempts == [("A", ("X", "Z", "W"), 2), ("B", ("Y",), 3), ("A", ("Z",), 3)]
-    assert records["W"].fep_reason == "no_mapping"
+    assert charged == [1, 3]
