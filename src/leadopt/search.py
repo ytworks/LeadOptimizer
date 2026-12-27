@@ -204,7 +204,11 @@ class Search:
         control = name + "-control"
         if not self.budget.reserve_extra(name, kind="intermediate", input_ids=[control, name]):
             return None
-        data = self._dock(parent, name, control, {name: mol}, {name: core})
+        try:
+            data = self._dock(parent, name, control, {name: mol}, {name: core})
+        except DockingError as exc:
+            self.runtime.emit("intermediate_rejected", intermediate=name, reason=exc.reason)
+            return None
         if "score" in data[control] and "score" in data[name]:
             return _pose(data[name])
         return None
@@ -462,7 +466,18 @@ class Search:
         """Redistribute spare slots, keeping the parent of each proposal fixed."""
         round_no = 0
         retry = {}
-        while endpoints > 0 and edges > 0 and any(queues.values()):
+        deferred = {}
+        redistributing = False
+        while endpoints > 0 and edges > 0:
+            if not any(queues.values()):
+                # A parent's fair share may have been too small for a complete
+                # bridge. Revisit only where the *remaining* allowance grew.
+                for pid, entries in deferred.items():
+                    queues[pid].extend(target for cost, target in entries if edges > cost)
+                deferred.clear()
+                if not any(queues.values()):
+                    break
+                redistributing = True
             active = [pid for pid in sorted(parents) if queues[pid]]
             for i, pid in enumerate(active):
                 if not endpoints or not edges:
@@ -470,7 +485,8 @@ class Search:
                 p = parents[pid]
                 queue = queues[pid]
                 count = len(active) - i
-                limit = min(ceil(endpoints / count), ceil(edges / count))
+                share = edges if redistributing else ceil(edges / count)
+                limit = min(ceil(endpoints / count), share)
                 work = self.out / "networks" / f"g{n:04d}-{wave}-{round_no:03d}-{pid}"
                 # A failed multi-edge preflight can still identify complete paths.
                 # Rebuild those once in isolation, with no optional new closures.
@@ -480,21 +496,29 @@ class Search:
                 if n > 1 and not recovering and self.observations:
                     fit = self._fit()
                     anchors = {k: self.poses[k] for k in fit.nodes if k != pid and k in self.poses}
-                    via = (
-                        extension(
-                            p.mol,
-                            records[targets[0]].candidate.mol,
-                            anchors,
-                            self.receptor,
-                            self.config,
-                        )
-                        if pid in fit.nodes
-                        else None
-                    )
-                    if via:
-                        origin, pose = via, anchors[via]
-                        targets = targets[:1]
-                        self.runtime.emit("reuse_prefix", parent=pid, via=via, target=targets[0])
+                    if pid in fit.nodes and anchors:
+                        for index, target in enumerate(targets):
+                            via = extension(
+                                p.mol,
+                                records[target].candidate.mol,
+                                anchors,
+                                self.receptor,
+                                self.config,
+                            )
+                            if not via:
+                                continue
+                            # Plan the higher-priority prefix first. Leave the
+                            # anchored endpoint queued for its one-edge job.
+                            if index:
+                                targets = targets[:index]
+                            else:
+                                origin, pose = via, anchors[via]
+                                targets = (target,)
+                                self.runtime.emit(
+                                    "reuse_prefix", parent=pid, via=via, target=target
+                                )
+                            break
+                edge_cap = 1 if origin != pid else share
                 job = native.plan(
                     work,
                     receptor=self.receptor,
@@ -502,18 +526,28 @@ class Search:
                     parent=pose,
                     candidates={k: records[k].candidate.mol for k in targets},
                     config=self.config,
-                    max_edges=1 if origin != pid else ceil(edges / count),
+                    max_edges=edge_cap,
                     max_closures=0 if recovering else ceil(self.repair_remaining / count),
                     max_endpoints=limit,
                     intermediate_pose=lambda name, mol, p=p: self._bridge(p, name, mol),
                 )
                 if job is None:
+                    if (
+                        not recovering
+                        and origin == pid
+                        and share < edges
+                        and self.config.mapping.intermediates != "off"
+                        and share <= self.config.mapping.max_intermediates_per_path
+                    ):
+                        deferred.setdefault(pid, []).extend((share, k) for k in targets)
                     for k in targets:
                         records[k] = replace(records[k], fep_reason="no_feasible_path")
                         queue.remove(k)
                     continue
                 if not job.endpoints or not set(job.endpoints) <= set(targets):
                     raise ValueError("Unplanned endpoint")
+                if not 0 < len(job.edges) <= edge_cap or len(job.endpoints) > limit:
+                    raise ValueError("Native route exceeds the current parent allocation")
                 for k in job.endpoints:
                     queue.remove(k)
                 for k, reason in job.rejected.items():
