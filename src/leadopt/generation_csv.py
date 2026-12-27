@@ -86,6 +86,7 @@ _COLUMNS = (
     "raw_best_docking_score",
     "docking_poses",
     "fep_executed",
+    "fep_role",
     "fep_reused",
     "fep_attempt_ids",
     "fep_reason",
@@ -128,7 +129,9 @@ class GenerationRecord:
     """One origin of a generated structure. Never join by SMILES or path alone.
 
     is_template records the historical selection, even if a later network
-    overturns the evidence. fep_attempt_ids refers to started MD only.
+    overturns the evidence. fep_attempt_ids refers to admitted endpoint MD.
+    helper_attempt_ids records a generated bridge's prefix separately so
+    inclusion in the execution ledger cannot make it a selection candidate.
     """
 
     candidate: Candidate
@@ -158,6 +161,7 @@ class GenerationRecord:
     biohop_reference_ids: tuple[tuple[str, ...], ...] = ()
     generator: str = ""
     parent_tanimoto: float | None = None
+    helper_attempt_ids: tuple[str, ...] = ()
 
     def seed_fields(self):
         """Each rule, atom group and reference group at the same index describe one route."""
@@ -187,7 +191,11 @@ def _row(
     record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_ids: set[str], rules
 ):
     c = record.candidate
-    executed = bool(record.fep_attempt_ids)
+    endpoint = bool(record.fep_attempt_ids or record.fep_reused)
+    if endpoint and record.helper_attempt_ids:
+        raise ValueError("Contradictory FEP roles")
+    attempts = record.fep_attempt_ids or record.helper_attempt_ids
+    executed = bool(attempts)
     has_fep = executed or record.fep_reused
     if bool(record.filter_reasons) != (record.docking_reason == "predock_filtered") or (
         record.filter_reasons and (record.raw_docking or record.docking_score is not None)
@@ -200,16 +208,16 @@ def _row(
             raise ValueError("A failed docking needs a reason and cannot supply an FEP pose")
     elif not isfinite(record.docking_score) or not c.pose_id:
         raise ValueError("Expected a finite docking score and its pose ID")
-    if any(not key for key in record.fep_attempt_ids):
+    if any(not key for key in attempts):
         raise ValueError("Empty FEP attempt ID")
 
     decision = assess(c, fit, config, rules=rules)
     final = c.pose_id in final_pose_ids
-    if (final or record.is_template) and not has_fep:
+    if (final or record.is_template) and not endpoint:
         raise ValueError("Cannot select a proposal without FEP evidence")
     if final and decision.final_failures:
         raise ValueError("Final flag conflicts with the latest network or constraints")
-    if not has_fep and decision.seed.ddg is not None and record.fep_reason != "intermediate_only":
+    if not has_fep and decision.seed.ddg is not None:
         raise ValueError("Missing FEP provenance for a connected pose")
     props = decision.properties
     reason = record.fep_reason
@@ -246,15 +254,16 @@ def _row(
             [asdict(r) for r in record.raw_docking], allow_nan=False, separators=(",", ":")
         ),
         "fep_executed": int(executed),
+        "fep_role": "endpoint" if endpoint else "intermediate_only" if executed else "",
         "fep_reused": int(record.fep_reused),
-        "fep_attempt_ids": _array(record.fep_attempt_ids),
+        "fep_attempt_ids": _array(attempts),
         "fep_reason": reason,
         "direct_mapping_reason": record.direct_mapping_reason,
         "mapping_rescued": int(
             bool(
                 record.direct_mapping_reason
                 and len(record.fep_path) > 2
-                and has_fep
+                and endpoint
                 and not record.fep_reason
                 and decision.parent.status in {"checked", "unchecked"}
             )

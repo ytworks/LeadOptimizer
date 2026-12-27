@@ -75,3 +75,25 @@ def test_virtual_repair_does_not_restore_high_scoring_incompatible_direct(inputs
 
 def test_incompatible_direct_can_leave_no_plan(inputs):
     assert native.plan(**inputs, audit=reject_direct) is None
+
+
+@pytest.mark.parametrize("mode", ["off", "bridge", "auto"])
+def test_existing_shortlist_link_does_not_require_a_generated_suggestion(inputs, mode):
+    args = setup(inputs)
+    args["candidates"]["I"] = posed("Oc1ccc(Cl)cc1")
+    args["config"] = Config(mapping={"intermediates": mode, "hard_quality": 0.4})
+    args["intermediate_pose"] = lambda *_: pytest.fail("unnecessary docking")
+    job = native.plan(**args)
+    assert job.paths == {"C": ("P", "I", "C"), "I": ("P", "I")}
+
+
+@pytest.mark.parametrize("tamper", ["mapping_failures", "rejected", "mapping_evidence_sha256"])
+def test_do_not_reuse_altered_probe_results(inputs, tamper):
+    args = dict(inputs, audit=reject_direct)
+    assert native.plan(**args) is None
+    path = inputs["work"] / "map/leadopt-plan.json"
+    data = json.loads(path.read_text())
+    data.pop(tamper, None)
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="evidence"):
+        native.plan(**args)

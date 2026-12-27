@@ -14,7 +14,13 @@ from rdkit import Chem
 
 from leadopt.adapters import docking, native
 from leadopt.adapters.ankyra import DockingScore
-from leadopt.adapters.history import extension, prefix, same_pose, verification_anchor
+from leadopt.adapters.history import (
+    available_anchors,
+    extension,
+    prefix,
+    same_pose,
+    verification_anchor,
+)
 from leadopt.adapters.replan import surviving_endpoints
 from leadopt.adapters.results import QCReport
 from leadopt.allocation import DockingBatch, fep_limits, reserve_generation
@@ -633,6 +639,21 @@ class Search:
             self.edges[calc] = row
         for target, path in job.paths.items():
             ids = tuple(by_pair[frozenset(pair)] for pair in pairwise(path))
+            # Some bridges have proposal rows of their own. Show only the
+            # admitted prefix to each, never downstream attempts or failures.
+            for i, helper in enumerate(path[1:-1], 1):
+                if helper not in records or helper in job.paths:
+                    continue
+                row = records[helper]
+                if row.helper_attempt_ids or row.fep_attempt_ids or row.fep_reused:
+                    continue
+                causes = [r for k in ids[:i] for r in report.rejected.get(k, ())]
+                records[helper] = replace(
+                    row,
+                    helper_attempt_ids=ids[:i],
+                    fep_path=tuple(path[: i + 1]),
+                    fep_reason=",".join(causes) or "intermediate_only",
+                )
             reasons = [reason for i in ids for reason in report.rejected.get(i, ())]
             record = records[target]
             source = record.candidate.parent_pose_id
@@ -694,17 +715,21 @@ class Search:
                 recovering = retry.pop(pid, ())
                 targets = recovering or tuple(queue)
                 origin, pose = pid, p.mol
+                blocked = self.audit.blocked if self.audit else set()
+                prefer_history = False
                 if not recovering and self.observations:
                     fit = self._fit()
                     anchors = {k: self.poses[k] for k in fit.nodes if k != pid and k in self.poses}
                     if pid in fit.nodes and anchors:
+                        prefer_history = self.audit is not None
                         for index, target in enumerate(targets):
                             via = extension(
                                 p.mol,
                                 records[target].candidate.mol,
-                                anchors,
+                                available_anchors(anchors, target, blocked),
                                 self.receptor,
                                 self.config,
+                                direct_blocked=frozenset((pid, target)) in blocked,
                             )
                             if not via:
                                 continue
@@ -729,18 +754,21 @@ class Search:
                     config=self.config,
                     max_edges=edge_cap,
                     audit=self.audit,
-                    excluded=self.audit.blocked if self.audit else (),
+                    excluded=blocked,
+                    prefer_history=prefer_history,
                     max_closures=0 if recovering else ceil(self.repair_remaining / count),
                     max_endpoints=limit,
                     intermediate_pose=lambda name, mol, p=p: self._bridge(p, name, mol),
                 )
                 reasons = self.audit.collect(work, records) if self.audit else {}
                 if job is None:
+                    if prefer_history and "retry_with_history" in reasons.values():
+                        continue
                     if (
                         not recovering
                         and origin == pid
                         and share < edges
-                        and self.config.mapping.intermediates != "off"
+                        and (self.config.mapping.intermediates != "off" or len(targets) > 1)
                         and share <= self.config.mapping.max_intermediates_per_path
                     ):
                         deferred.setdefault(pid, {}).update(dict.fromkeys(targets, share))
@@ -800,33 +828,45 @@ class Search:
             ):
                 continue
             blocked = {frozenset((e["a"], e["b"])) for e in self.edges.values()}
+            if self.audit:
+                blocked.update(self.audit.blocked)
             anchors = {
                 a: self.poses[a]
                 for a in fit.nodes
                 if a in self.poses and frozenset((a, target)) not in blocked
             }
             child = self.poses[target]
-            via = verification_anchor(parent, target, child, anchors, self.receptor, self.config)
-            if not via:
-                continue
+            job = None
+            while anchors:
+                via = verification_anchor(
+                    parent, target, child, anchors, self.receptor, self.config
+                )
+                if not via:
+                    break
+                work = self.out / "networks" / f"g{n:04d}-verify-{key([via, target])[:24]}"
+                job = native.plan(
+                    work,
+                    receptor=self.receptor,
+                    parent_id=via,
+                    parent=anchors.pop(via),
+                    candidates={target: child},
+                    config=self.config,
+                    max_edges=1,
+                    audit=self.audit,
+                    excluded=self.audit.blocked if self.audit else (),
+                    max_endpoints=1,
+                    max_closures=0,
+                    intermediate_pose=lambda *_: None,
+                )
+                if self.audit:
+                    self.audit.collect(work, records)
+                if (
+                    job is not None
+                    or not self.audit
+                    or frozenset((via, target)) not in self.audit.blocked
+                ):
+                    break
             self._verification_attempts.add((n, target))
-            work = self.out / "networks" / f"g{n:04d}-verify-{key([via, target])[:24]}"
-            job = native.plan(
-                work,
-                receptor=self.receptor,
-                parent_id=via,
-                parent=anchors[via],
-                candidates={target: child},
-                config=self.config,
-                max_edges=1,
-                audit=self.audit,
-                excluded=self.audit.blocked if self.audit else (),
-                max_endpoints=1,
-                max_closures=0,
-                intermediate_pose=lambda *_: None,
-            )
-            if self.audit:
-                self.audit.collect(work, records)
             if job is None:
                 continue
             if (

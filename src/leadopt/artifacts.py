@@ -28,6 +28,7 @@ _LINEAGE = (
     "lineage",
     "is_template",
     "is_final",
+    "fep_role",
     "fep_attempt_ids",
     "fep_path",
     "generator",

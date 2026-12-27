@@ -619,14 +619,14 @@ def test_intermediate_consumes_repair_allowance_before_closure(inputs, allowance
     args = _branch(
         inputs, max_closures=allowance, config=Config(mapping={"intermediates": "bridge"})
     )
-    helper = args["candidates"].pop("A")
-    args["intermediate_pose"] = lambda _, m: (
-        helper if Chem.MolToSmiles(m) == "Fc1ccc(Cl)cc1" else None
-    )
-    job = native.plan(**args)
-    assert len(job.paths["C"]) == 3 and len(job.endpoints) == 2
-    assert len(job.edges) == 3 + count
-    assert len(job.closures) == count
+    # Lock the virtual branch here. Unconstrained planning can now connect
+    # C via shortlisted B and skip the virtual transformation altogether.
+    routes = {"C": ("P", "virtual", "C"), "B": ("P", "B")}
+    pocket = native.read_pocket(inputs["receptor"], native._fixed_pose("P", inputs["parent"]))
+    cfg = native.Settings(budget=args["max_edges"], intermediates="bridge")
+    closures = native._closures(routes, args["candidates"], pocket, cfg, allowance)
+    assert len(closures) == count
+    assert len(native._primary_edges(routes)) + len(closures) == 3 + count
 
 
 @pytest.mark.parametrize("change", ["duplicate", "unplanned", "missing"])

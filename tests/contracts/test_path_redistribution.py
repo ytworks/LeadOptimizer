@@ -94,7 +94,7 @@ def test_later_shortlisted_candidate_can_use_a_validated_anchor(tmp_path, monkey
     for name in records:
         candidate = Candidate(name, name, "A", generation, "A", name)
         records[name] = GenerationRecord(candidate, name, "b", -8.0)
-    monkeypatch.setattr(search, "extension", lambda p, m, *a: "seed" if m == "Y" else None)
+    monkeypatch.setattr(search, "extension", lambda p, m, *a, **kw: "seed" if m == "Y" else None)
     launches = []
 
     def plan(work, *, parent_id, candidates, **kwargs):

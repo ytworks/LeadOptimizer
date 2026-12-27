@@ -59,7 +59,16 @@ def anchor_quality_floor(direct, cfg):
     return None
 
 
-def extension(parent, target, anchors, receptor, config):
+def available_anchors(anchors, target, blocked):
+    """Exclude incompatible pose pairs even if the probe ran in reverse."""
+    return {
+        name: mol
+        for name, mol in anchors.items()
+        if name != target and frozenset((name, target)) not in blocked
+    }
+
+
+def extension(parent, target, anchors, receptor, config, *, direct_blocked=False):
     """Prefer a paid prefix to a new intermediate for missing or weak direct edges."""
     if not anchors:
         return None
@@ -69,15 +78,20 @@ def extension(parent, target, anchors, receptor, config):
         workers=cpu_workers(config.resources.cpu_workers, auto_limit=8),
         budget=1,
     )
-    origin = _fixed_pose("origin", parent)
     try:
         child = _fixed_pose("endpoint", target)
     except ValueError:
         # Native selection will record this proposal's specific rejection.
         return None
-    pocket = read_pocket(receptor, origin)
-    rows, _, _ = assess_pairs([origin, child], [(0, 1)], pocket, cfg)
-    minimum = anchor_quality_floor(rows[0, 1].get("quality"), cfg)
+    # A failed native correspondence makes the direct edge unavailable,
+    # regardless of its geometric score in FastMapper.
+    direct = None
+    if not direct_blocked:
+        origin = _fixed_pose("origin", parent)
+        pocket = read_pocket(receptor, origin)
+        rows, _, _ = assess_pairs([origin, child], [(0, 1)], pocket, cfg)
+        direct = rows[0, 1].get("quality")
+    minimum = anchor_quality_floor(direct, cfg)
     if minimum is None:
         return None
     identity = canonical(target)

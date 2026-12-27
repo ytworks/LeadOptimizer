@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from itertools import combinations, pairwise
 from pathlib import Path
@@ -106,11 +106,18 @@ def _closures(paths, active, pocket, cfg, allowance, blocked=()):
     return chosen
 
 
-def _load(work: Path, request: str, config: Config) -> NativePlan | None:
+def _load(work: Path, request: str, config: Config, *, audited=False) -> NativePlan | None:
     root = work / "map"
     data = _read(root / "leadopt-plan.json")
     if data["request"] != request:
         raise ValueError("Native plan inputs changed")
+    if audited and (
+        "mapping_failures" not in data
+        or "rejected" not in data
+        or data.get("mapping_evidence_sha256")
+        != _key([request, data["mapping_failures"], data["rejected"], data["paths"]])
+    ):
+        raise ValueError("Mapping evidence changed")
     if not data["paths"]:
         if data.get("closures") or data["manifest_sha256"]:
             raise ValueError("Unexpected closures or manifest without primary routes")
@@ -190,10 +197,8 @@ def _repair(
 ):
     """FastMapper proposes chemical structures. Only redocked poses enter choose()."""
     mols = [poses[parent_id], poses[target]]
-    direct = [(0, 1)] if "quality" in row else []
-    proposed = intermediates.suggest(
-        mols, network.components(2, direct), {(0, 1): row}, direct, cfg, {0, 1}
-    )
+    # Switching off virtual generation still allows approved shortlist poses.
+    selector = replace(cfg, intermediates="bridge") if cfg.intermediates == "off" else cfg
     names = [parent_id, target]
 
     def add(name):
@@ -212,7 +217,7 @@ def _repair(
             if "quality" in r and frozenset((names[i], names[j])) not in blocked
         }
         sources = {i: {(0, 1)} for i in range(2, len(names))}
-        _, decisions = intermediates.choose(2, quality, sources, remaining, cfg)
+        _, decisions = intermediates.choose(2, quality, sources, remaining, selector)
         for decision in decisions:
             route = tuple(names[i] for i in decision["path"])
             if route[0] == target:
@@ -221,16 +226,22 @@ def _repair(
                 return route
         return None
 
-    # A later proposal may be exactly the molecule FastMapper would synthesize.
-    # Use its QC-passing pose without another docking or a second structure ID.
-    for text in sorted(proposed):
-        add(existing.get(text))
+    # The shortlist may contain useful bridges outside the suggestion rules.
+    for name in existing.values():
+        add(name)
     if ready := choose():
         return ready
+    if cfg.intermediates == "off":
+        return None
+    direct = [(0, 1)] if "quality" in row else []
+    proposed = intermediates.suggest(
+        mols[:2], network.components(2, direct), {(0, 1): row}, direct, cfg, {0, 1}
+    )
+    before = len(names)
     for text in sorted(proposed):
         if text not in existing:
             add(helper(text))
-    return choose()
+    return choose() if len(names) > before else None
 
 
 def _select(
@@ -336,7 +347,7 @@ def _select(
             if links:
                 _, anchor = min(links)
                 route = (*prefixes[anchor], target)
-            elif remaining >= 2 and cfg.intermediates != "off":
+            elif remaining >= 2:
                 route = (
                     _repair(
                         parent_id,
@@ -355,7 +366,10 @@ def _select(
         if route is None:
             # A missing direct mapping is not conclusive while a longer
             # intermediate path is still outside the current allocation.
-            underfunded = cfg.intermediates != "off" and remaining <= cfg.max_intermediates_per_path
+            underfunded = (
+                cfg.intermediates != "off"
+                or bool(set(existing.values()) - prefixes.keys() - {target})
+            ) and remaining <= cfg.max_intermediates_per_path
             rejected[target] = "insufficient_path_budget" if underfunded else direct["reason"]
             continue
         needed = {frozenset(pair) for pair in pairwise(route)} - used
@@ -384,6 +398,7 @@ def plan(
     max_closures: int | None = None,
     audit: Callable | None = None,
     excluded=(),
+    prefer_history=False,
 ) -> NativePlan | None:
     """Plan one parent in priority order. max_closures is the remaining repair
     allowance before this job's intermediate overhead. Resume reopens the original plan.
@@ -401,7 +416,13 @@ def plan(
     identity = [receptor_hash, signature, settings]
     if audit is not None:
         identity.extend(
-            [max_edges, max_endpoints, max_closures, sorted(sorted(e) for e in blocked)]
+            [
+                max_edges,
+                max_endpoints,
+                max_closures,
+                sorted(sorted(e) for e in blocked),
+                prefer_history,
+            ]
         )
     request = _key(identity)
     # Admission is rechecked by the ledger even when the remaining budget
@@ -409,7 +430,7 @@ def plan(
     root = work / "map"
     with engine_lock(work, "plan"):
         if root.exists():
-            return _load(work, request, config)
+            return _load(work, request, config, audited=audit is not None)
         limit = config.rbfe.max_new_endpoints_per_generation
         if max_endpoints is not None:
             limit = min(limit, max_endpoints)
@@ -435,6 +456,7 @@ def plan(
             allowance = min(allowance, max_closures)
         failures = []
         cache = {}
+        defer = False
 
         def dock(name, mol):
             if name not in cache:
@@ -444,9 +466,23 @@ def plan(
         # Only publish a bundle that passes in its actual engine order. Every
         # retry removes at least one edge from this finite graph.
         while True:
-            paths, active, rejected = _select(
-                parent_id, parent, candidates, pocket, cfg, limit, config, dock, namespace, blocked
-            )
+            if defer:
+                # Let the caller price a previously paid prefix before spending
+                # the last edge on a lower-ranked or multi-edge alternative.
+                paths, active, rejected = {}, {}, dict.fromkeys(candidates, "retry_with_history")
+            else:
+                paths, active, rejected = _select(
+                    parent_id,
+                    parent,
+                    candidates,
+                    pocket,
+                    cfg,
+                    limit,
+                    config,
+                    dock,
+                    namespace,
+                    blocked,
+                )
             closures = _closures(paths, active, pocket, cfg, allowance, blocked)
             with TemporaryDirectory(dir=work) as tmp:
                 folder = Path(tmp) / "map"
@@ -469,6 +505,12 @@ def plan(
                                 raise ValueError("Unexpected rejected mapping edge")
                             blocked.add(pair)
                             failures.append(issue)
+                            if (
+                                prefer_history
+                                and parent_id in pair
+                                and pair.intersection(candidates)
+                            ):
+                                defer = True
                         continue
                 else:
                     folder.mkdir()
@@ -482,7 +524,16 @@ def plan(
                         "closures": closures,
                         "repair_allowance": allowance,
                         "rejected": rejected,
-                        **({"mapping_failures": failures} if audit is not None else {}),
+                        **(
+                            {
+                                "mapping_failures": failures,
+                                "mapping_evidence_sha256": _key(
+                                    [request, failures, rejected, paths]
+                                ),
+                            }
+                            if audit is not None
+                            else {}
+                        ),
                         "manifest_sha256": digest(folder / "common/manifest.json")
                         if paths
                         else None,
@@ -490,7 +541,7 @@ def plan(
                 )
                 folder.rename(root)
                 break
-        return _load(work, request, config)
+        return _load(work, request, config, audited=audit is not None)
 
 
 def _verify_native(path: Path, expected: dict[tuple[str, str], ExpectedEdge]) -> None:
