@@ -80,6 +80,31 @@ class Search:
             rbfe_edges=self.db.count(),
         )
 
+    def counts_by_generation(self):
+        """Compare to the hypothetical cost of one direct edge per proposal, without running it."""
+        if self.result is None:
+            return []
+        latest = {d.candidate.pose_id for d in self.result.finals}
+        history = {**self.history, max(self.result.files): self.result.records}
+        stats = []
+        for generation, rows in sorted(history.items()):
+            charged = [e for e in self.edges.values() if e["generation"] == generation]
+            stats.append(
+                {
+                    "generation": generation,
+                    "completed": generation in self.history,
+                    "generated": len(rows),
+                    "docking_accepted": sum(r.docking_score is not None for r in rows),
+                    "fep_endpoints": sum(bool(r.fep_attempt_ids) for r in rows),
+                    "new_edges": len(charged),
+                    "qc_passed_edges": sum("ddg" in e and not e["reason"] for e in charged),
+                    "templates": sum(r.is_template for r in rows),
+                    "finals": sum(r.candidate.pose_id in latest for r in rows),
+                    "direct_edge_difference_vs_all": len(rows) - len(charged),
+                }
+            )
+        return stats
+
     def _fit(self):
         return fit_network(
             "seed",

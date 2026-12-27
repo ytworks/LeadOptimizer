@@ -384,3 +384,25 @@ def test_verification_allowance_is_shared_across_parents_and_waves(tmp_path, mon
     controller._evaluate(1, parents, records, queues, "first", 2, 4)
     controller._evaluate(1, parents, records, {"A": ["Z"], "B": []}, "next", 1, 1)
     assert plans == [("A", 1), ("B", 1), ("A", 0)]
+
+
+def test_generation_counts_separate_generated_proposals_from_executed_edges(example, capsys):
+    summary = _invoke(example.argv, capsys)
+    first, second = summary["generations"]
+    assert first == {
+        "generation": 1,
+        "completed": True,
+        "generated": 2,
+        "docking_accepted": 1,
+        "fep_endpoints": 1,
+        "new_edges": 1,
+        "qc_passed_edges": 1,
+        "templates": 1,
+        "finals": 0,
+        "direct_edge_difference_vs_all": 1,
+    }
+    assert second["direct_edge_difference_vs_all"] == 0
+    assert second["finals"] == summary["n_final"] == 1
+    assert (
+        sum(g["new_edges"] for g in summary["generations"]) == summary["budget_used"]["rbfe_edges"]
+    )

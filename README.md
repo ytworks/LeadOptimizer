@@ -99,6 +99,11 @@ uv sync --locked
 測定できなかった数値は空欄とし、理由を `docking_reason` または `fep_reason` に記録します。
 対照と仮想中間体は候補の一覧に含めません。
 
+`summary.json` の `generations` で生成数、検査通過数、FEP 終点数、新規計算辺数、
+QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_all` は生成全件に
+各 1 辺を使うと仮定した件数から、実際に計上した辺数を引いた参考値です。
+全件で直接変換が成立する保証はなく、実行時間の節約量も表しません。
+
 `selected` は `is_template` と `is_final` の論理和です。再評価時も親に採用した
 履歴は維持し、最終候補フラグと比較値を更新します。`fep_executed` と `fep_reused`
 で新規実行と再利用を区別します。ドッキング得点は昇格判定に使いません。

@@ -191,6 +191,7 @@ def _run(args, summary):
         summary["budget_used"] = runtime.usage() if search is None else search.usage()
         if search is not None:
             summary["generations_completed"] = len(search.history)
+            summary["generations"] = search.counts_by_generation()
             summary["artifacts"].update(search.files)
             if search.result:
                 summary["n_final"] = len(search.result.finals)
