@@ -11,6 +11,8 @@ evaluation budget. Write all, selected and FEP-executed CSVs per generation.
 
 ## Current Status
 
+[Pre-docking screening](docs/plans/2026-12-27-predock-screening.md) is in progress.
+
 The [follow-up review](docs/plans/2026-12-27-implementation-review.md) is complete.
 The one-GPU check used four TYK2 proposals and a parent control. The accepted
 pose retained its six-atom ring at 0.0237 Å RMSD after FastMapper export.
@@ -41,6 +43,11 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Start screening before docking
+
+The [screening plan](docs/plans/2026-12-27-predock-screening.md) keeps rejected
+proposals visible while reserving GPU work for eligible inputs.
 
 ### 2026-12-27 — Verify fixed cores and correct accounting and QC
 
