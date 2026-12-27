@@ -42,6 +42,7 @@ def inspect(folder):
         for edge in manifest["edges"]:
             x, y = edge["a"], edge["b"]
             a, b = mols[x], mols[y]
+            name_a, name_b = manifest["ligands"][x]["id"], manifest["ligands"][y]["id"]
             requested = dict(edge["all_atom_pairs"])
             _heavy(a, b, requested)
             cfg = RbfeConfig.model_validate(
@@ -55,6 +56,16 @@ def inspect(folder):
                 message = str(exc)
                 actual = {}
             else:
+                # A malformed native map is an engine error. In particular,
+                # never dereference an invalid SDF index to describe a mismatch.
+                if not isinstance(actual, dict) or any(
+                    type(i) is not int
+                    or type(j) is not int
+                    or not 0 <= i < a.GetNumAtoms()
+                    or not 0 <= j < b.GetNumAtoms()
+                    for i, j in actual.items()
+                ):
+                    raise ValueError(f"Invalid Kartograf indices for {name_a} -> {name_b}")
                 try:
                     _check_mapping(a, b, requested, actual)
                 except ValueError as exc:
@@ -68,8 +79,8 @@ def inspect(folder):
                     continue
             rejected.append(
                 {
-                    "a": manifest["ligands"][x]["id"],
-                    "b": manifest["ligands"][y]["id"],
+                    "a": name_a,
+                    "b": name_b,
                     "reason": reason,
                     "message": message,
                     "differences": difference(a, b, requested, actual),

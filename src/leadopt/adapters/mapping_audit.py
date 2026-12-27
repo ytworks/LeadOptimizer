@@ -20,13 +20,30 @@ class MappingAudit:
         )
         report = json.loads(result.stdout)
         manifest = folder / "common/manifest.json"
+        data = json.loads(manifest.read_text())
+        labels = {label: info["id"] for label, info in data["ligands"].items()}
+        expected = {(labels[e["a"]], labels[e["b"]]) for e in data["edges"]}
         if (
             report["manifest"] != digest(manifest)
-            or report["checked"] != len(json.loads(manifest.read_text())["edges"])
+            or type(report["checked"]) is not int
+            or report["checked"] != len(expected)
             or not isinstance(report["rejected"], list)
         ):
             raise ValueError("Mismatched Kartograf check")
-        return report["rejected"]
+        failures = []
+        for issue in report["rejected"]:
+            pair = issue["a"], issue["b"]
+            if pair not in expected or issue["reason"] not in {
+                "no_native_mapping",
+                "element_mismatch",
+                "native_mapping_mismatch",
+            }:
+                raise ValueError("Mismatched Kartograf rejection")
+            expected.remove(pair)
+            # The rejected bundle is temporary. Keep its own checksum,
+            # independent of the final, possibly empty, repaired network.
+            failures.append({**issue, "manifest": report["manifest"]})
+        return failures
 
     def collect(self, work, records):
         """Rebuild diagnostics in planner order, including unadmitted paths on resume."""
