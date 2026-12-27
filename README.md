@@ -9,7 +9,7 @@
 Linux/amd64 の NVIDIA GPU 機で、リポジトリの [Dockerfile](docker/Dockerfile)
 から作業用イメージをビルドします。ビルドには Git と Docker BuildKit、依存先への
 ネットワーク接続が必要です。`leadopt:dev-gpu` はローカルタグです。レジストリへの
-公式リリースは準備中です。
+[公式リリースの検査と配布手順](docs/release.md)を用意しています。
 
 ```bash
 scripts/build-docker.sh
@@ -39,8 +39,9 @@ docker run --rm --init --stop-timeout 210 --network=none --gpus all --shm-size=1
 完了済みの実行では出力ハッシュを照合し、保存済みの結果を返します。
 
 通常探索では `input/constraints.yaml` を [探索設定例](examples/leadopt.example.yaml)
-に置き換えて新しい出力先で起動します。現時点の生成器は `rdkit_local` です。
-`flowr_root` と `hybrid` は重みを組み込んでいないため開始前にエラーを返します。
+に置き換えて新しい出力先で起動します。標準の生成器は `rdkit_local` です。
+`flowr_root` と `hybrid` は [専用環境と重みを含めたビルド](docs/flowr.md) で使えます。
+通常版で指定すると開始前の診断で停止します。
 配置や結合の良否は予測であり、実測活性を示すものではありません。
 
 ## YAML を検査する
@@ -98,6 +99,10 @@ uv sync --locked
 `docking_score` は検査を通ったポーズの最低値で、全ポーズ棄却時は空欄です。
 測定できなかった数値は空欄とし、理由を `docking_reason` または `fep_reason` に記録します。
 対照と仮想中間体は候補の一覧に含めません。
+`generator`、`edit_site`、`generation_attempt` は生成元、変更部位、試行番号、
+`fep_path` は仮想中間体を含む経路です。昇格した時点の親比の根拠は
+`promotion_ddg_vs_parent` と `promotion_se_vs_parent` に残します。
+重複のため新しい枠を使わなかった構造の由来は `lineage.json` の `other_origins` で追えます。
 
 `summary.json` の `generations` で生成数、検査通過数、FEP 終点数、新規計算辺数、
 QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_all` は生成全件に

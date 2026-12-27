@@ -155,6 +155,7 @@ def _sample(args, device, loaded, parent):
 
 
 def _write(output: Path, jobs: list[dict], samples) -> dict:
+    import numpy as np
     from rdkit import Chem
 
     written = attempts = 0
@@ -169,6 +170,8 @@ def _write(output: Path, jobs: list[dict], samples) -> dict:
                     if n > job["count"]:
                         raise RuntimeError("FLOWR.ROOT exceeded the requested attempts")
                     if mol is None or mol.GetNumConformers() != 1 or not mol.GetConformer().Is3D():
+                        continue
+                    if not np.isfinite(mol.GetConformer().GetPositions()).all():
                         continue
                     mol.SetProp("_Name", f"flowr-{job_index}-{sample_index}")
                     mol.SetProp("mode", job["mode"])

@@ -14,6 +14,12 @@ COPY --from=flowr_src /LICENSE /licenses/FLOWR.ROOT-LICENSE
 COPY --from=flowr_src /REVISION /opt/flowr/REVISION
 COPY --from=weights /flowr_root_base_spindr.ckpt /opt/flowr/
 COPY --chmod=755 docker/flowr/entrypoint.sh /usr/local/bin/leadopt-flowr
+# ProLIF imports RDKit Draw even for headless inference. Expose only X11
+# libraries from the pinned base so CUDA, Python and libstdc++ stay isolated.
+RUN mkdir /opt/flowr/x11 && cd /opt/conda/envs/cufep/lib && for lib in \
+        libXrender.so.1 libXext.so.6 libX11.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 ; do \
+      test -s "$lib" && ln -s "$PWD/$lib" /opt/flowr/x11/ || exit 1 ; \
+    done
 # Match the worker, lock and orchestrator from the same GPU base image.
 RUN leadopt-flowr --verify-install
 WORKDIR /work

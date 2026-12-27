@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -113,3 +115,84 @@ def test_all_failed_decodes_are_valid_empty_result(tmp_path):
         "written": 0,
     }
     assert output.read_bytes() == b""
+
+
+@pytest.mark.skipif(
+    os.environ.get("LEADOPT_TEST_FLOWR") != "1",
+    reason="Opt in inside the offline FLOWR image with exactly one visible GPU",
+)
+def test_pinned_model_in_all_four_modes(tmp_path):
+    from leadopt.adapters.flowr import verify
+
+    source = Path(os.environ["LEADOPT_CUFEP_SOURCE"])
+    lock = json.loads(worker.LOCK.read_text())
+    for name in ("protein.pdb", "ligands.sdf"):
+        relative = f"examples/rbfe_tyk2/{name}"
+        assert (
+            hashlib.sha256((source / relative).read_bytes()).hexdigest() == lock["sha256"][relative]
+        )
+    data = source / "examples/rbfe_tyk2"
+    block, end, _ = (data / "ligands.sdf").read_bytes().partition(b"\nM  END\n")
+    assert end and block.startswith(b"ejm_31\n")
+    seed = tmp_path / "seed.sdf"
+    seed.write_bytes(block + end + b"$$$$\n")
+    target = tmp_path / "generated.sdf"
+    jobs = [
+        {"mode": "substructure_inpainting", "change_atoms": [0, 1], "count": 1},
+        {"mode": "fragment_growing", "grow_size": 1, "count": 1},
+        {"mode": "scaffold_hopping", "count": 1},
+        {"mode": "scaffold_elaboration", "count": 1},
+    ]
+    request = tmp_path / "request.json"
+    request.write_text(
+        json.dumps(
+            {
+                "seed": 42,
+                "protein": str(data / "protein.pdb"),
+                "ligand": str(seed),
+                "jobs": jobs,
+                "output": str(target),
+            }
+        )
+    )
+
+    def invoke(*args):
+        result = subprocess.run(
+            ["leadopt-flowr", *args],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+            cwd=tmp_path,
+        )
+        report = json.loads(result.stdout)
+        verify(report)
+        return report
+
+    invoke("--check")
+    report = invoke("--request", str(request))
+    assert report["attempts"] == len(jobs)
+    assert 0 < report["written"] <= report["attempts"]
+    seen = set()
+    with Chem.SDMolSupplier(str(target)) as rows:
+        for mol in rows:
+            assert mol is not None and mol.GetConformer().Is3D()
+            key = int(mol.GetProp("job_index"))
+            assert 0 <= key < len(jobs) and key not in seen
+            assert mol.GetProp("mode") == jobs[key]["mode"]
+            assert mol.GetProp("sample_index") == "0"
+            seen.add(key)
+    assert len(seen) == report["written"]
+
+
+def test_nonfinite_sample_cannot_poison_a_batch_or_renumber_hits(tmp_path):
+    good = Chem.AddHs(Chem.MolFromSmiles("CCO"))
+    AllChem.EmbedMolecule(good, randomSeed=42)
+    bad = Chem.Mol(good)
+    bad.GetConformer().SetAtomPosition(0, (float("nan"), 0, 0))
+    output = tmp_path / "samples.sdf"
+    jobs = [{"mode": "fragment_growing", "count": 2}]
+    result = worker._write(output, jobs, lambda *_: [bad, good])
+    assert result == {"attempts": 2, "written": 1}
+    (survivor,) = Chem.SDMolSupplier(str(output))
+    assert survivor.GetProp("sample_index") == "1"

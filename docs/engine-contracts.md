@@ -10,7 +10,7 @@ FastMapper、cuFEP の各 HEAD に差分はなかった。下記の組合せで�
 | [ankyra](https://github.com/ytworks/ankyra/tree/e0348fca188e142d584fa483067e52cdf0c78f33) | `e0348fca188e142d584fa483067e52cdf0c78f33` | `prep.template.filter_by_common_core`、`prep.ligand.write_sdf_files`、`engines.unidock2.build_config` | 準備後の原子順、親対照、固定部、共有 SDF の各ポーズと得点を照合 |
 | [FastMapper](https://github.com/ytworks/FastMapper/tree/8aa244f228a5b3fa1554ddca71122afa368fbba2) | `8aa244f228a5b3fa1554ddca71122afa368fbba2` | `planner._assess`、`intermediates.suggest/choose`、`output.export`、`fep.load_bundle`、`fastmapper-fep prepare` | 位置決め済みの重原子ビューを与え、実行する経路と補修辺を限定。失敗した束の一部分をそのまま起動しない |
 | [cuFEP](https://github.com/ytworks/cuFEP/tree/d2fe912b2a01f69135640e07753b3e1c7ebd88b8) | `d2fe912b2a01f69135640e07753b3e1c7ebd88b8` | `prep.protein.prepare_protein`、`rbfe.prep.prepared_edge`、`cufep rbfe run`、生成された `analyze.sh` | 準備済みの両脚を照合し、暗黙の代替を禁止。各辺の品質を検査して世代をまたぐ推定を再計算 |
-| [FLOWR.ROOT](https://github.com/jule-c/flowr_root/tree/739a33c2aab74d074dd24605b9a2e34dc809ae9c) | `739a33c2aab74d074dd24605b9a2e34dc809ae9c` | 調査対象のみ | 実行イメージに推論環境と重みを未収録。指定時は開始前に停止 |
+| [FLOWR.ROOT](https://github.com/jule-c/flowr_root/tree/739a33c2aab74d074dd24605b9a2e34dc809ae9c) | `739a33c2aab74d074dd24605b9a2e34dc809ae9c` | `flowr.scriptutil.load_model`、`flowr.gen.utils.load_data_from_pdb`、`flowr.gen.generate.generate_ligands_per_target` | [推論環境](flowr.md)、重みの検証、変更原子、出力の再検査、混合生成 |
 
 ## どのイメージで何を確認したか
 
