@@ -25,7 +25,7 @@ from leadopt.workers import available_cpus
 
 
 @contextmanager
-def outside_neighborhood(out, generation, resample):
+def outside_neighborhood(out, generation, resample, *, biohop=False):
     """Stream rejected hops separately. Replaying a wave replaces its own file."""
     directory = out / "generations" / f"{generation:04d}"
     directory.mkdir(parents=True, exist_ok=True)
@@ -36,22 +36,22 @@ def outside_neighborhood(out, generation, resample):
             writer = csv.writer(stream)
             written = False
 
-            def record(parent, attempt, site, smiles, reason, similarity):
+            def record(parent, attempt, site, smiles, reason, similarity, generation_seed_id=""):
                 nonlocal written
                 if not written:
-                    writer.writerow(
-                        (
-                            "generation",
-                            "parent_pose_id",
-                            "attempt",
-                            "edit_site",
-                            "smiles",
-                            "reason",
-                            "parent_tanimoto",
-                        )
+                    header = (
+                        "generation",
+                        "parent_pose_id",
+                        "attempt",
+                        "edit_site",
+                        "smiles",
+                        "reason",
+                        "parent_tanimoto",
                     )
+                    writer.writerow((*header, "generation_seed_id") if biohop else header)
                     written = True
-                writer.writerow((generation, parent, attempt, site, smiles, reason, similarity))
+                row = generation, parent, attempt, site, smiles, reason, similarity
+                writer.writerow((*row, generation_seed_id) if biohop else row)
 
             yield record
         path = directory / name
@@ -105,6 +105,20 @@ _COLUMNS = (
     "target_penalty",
     *(f"{name}_{mode}_penalty" for mode in ("final", "target") for name in _PROPERTIES),
 )
+_SEED_COLUMNS = (
+    "generation_seed_id",
+    "generation_seed_smiles",
+    "generation_seed_type",
+    "is_biohop_product",
+    "biohop_rule_ids",
+    "biohop_atom_indices",
+    "biohop_reference_ids",
+    "parent_tanimoto",
+)
+
+
+def generation_columns(biohop: bool):
+    return _COLUMNS + _SEED_COLUMNS if biohop else _COLUMNS
 
 
 @dataclass(frozen=True)
@@ -132,9 +146,37 @@ class GenerationRecord:
     promotion_ddg: float | None = None
     promotion_se: float | None = None
     filter_reasons: tuple[str, ...] = ()
+    generation_seed_id: str = ""
+    generation_seed_smiles: str = ""
+    generation_seed_type: str = ""
+    is_biohop_product: bool = False
+    biohop_rule_ids: tuple[str, ...] = ()
+    biohop_atom_indices: tuple[tuple[int, ...], ...] = ()
+    biohop_reference_ids: tuple[tuple[str, ...], ...] = ()
+    generator: str = ""
+    parent_tanimoto: float | None = None
+
+    def seed_fields(self):
+        """Each rule, atom group and reference group at the same index describe one route."""
+        n = len(self.biohop_rule_ids)
+        if len(self.biohop_atom_indices) != n or len(self.biohop_reference_ids) != n:
+            raise ValueError("Misaligned BioHop route provenance")
+        if self.parent_tanimoto is not None and not 0 <= self.parent_tanimoto <= 1:
+            raise ValueError("Invalid parent Tanimoto")
+        return {name: getattr(self, name) for name in _SEED_COLUMNS}
+
+    def seed_csv(self):
+        fields = self.seed_fields()
+        fields["is_biohop_product"] = str(int(self.is_biohop_product))
+        fields["parent_tanimoto"] = (
+            "" if self.parent_tanimoto is None else str(self.parent_tanimoto)
+        )
+        for name in ("biohop_rule_ids", "biohop_atom_indices", "biohop_reference_ids"):
+            fields[name] = _array(fields[name])
+        return fields
 
 
-def _array(items: tuple[str, ...]) -> str:
+def _array(items: tuple) -> str:
     return json.dumps(items, ensure_ascii=False, separators=(",", ":")) if items else ""
 
 
@@ -172,6 +214,9 @@ def _row(
         reason = reason or "not_run"
     elif decision.seed.ddg is None:
         reason = reason or decision.seed.status
+    generator = record.generator
+    if not generator and record.edit_site:
+        generator = "flowr_root" if record.edit_site.startswith("flowr:") else "rdkit_local"
     return {
         "generation": c.generation,
         "batch_id": record.batch_id,
@@ -181,9 +226,7 @@ def _row(
         "parent_pose_id": c.parent_pose_id,
         "lineage": c.lineage,
         "smiles": decision.smiles,
-        "generator": ("flowr_root" if record.edit_site.startswith("flowr:") else "rdkit_local")
-        if record.edit_site
-        else "",
+        "generator": generator,
         "edit_site": record.edit_site,
         "generation_attempt": record.attempt,
         "predock_filtered": int(bool(record.filter_reasons)),
@@ -219,6 +262,7 @@ def _row(
         "target_penalty": props.target.total,
         **{f"{name}_final_penalty": score for name, score in props.final.penalties.items()},
         **{f"{name}_target_penalty": score for name, score in props.target.penalties.items()},
+        **(record.seed_csv() if config.biohop.enabled else {}),
     }
 
 
@@ -288,6 +332,7 @@ def write_generation_csv(
         return r.candidate.parent_pose_id, r.batch_id, r.proposal_id
 
     seen, posed = set(), set()
+    columns = generation_columns(config.biohop.enabled)
     with TemporaryDirectory(dir=directory) as tmp:
         with ExitStack() as stack:
             writers = {}
@@ -295,7 +340,7 @@ def write_generation_csv(
                 handle = stack.enter_context(
                     (Path(tmp) / path.name).open("w", encoding="utf-8", newline="")
                 )
-                writers[key] = csv.DictWriter(handle, fieldnames=_COLUMNS, lineterminator="\n")
+                writers[key] = csv.DictWriter(handle, fieldnames=columns, lineterminator="\n")
                 writers[key].writeheader()
             ordered = sorted(records, key=identity)
             for record in ordered:

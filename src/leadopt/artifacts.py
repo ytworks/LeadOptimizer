@@ -13,7 +13,7 @@ from rdkit import Chem
 
 from leadopt.chemistry.generate import canonical
 from leadopt.generation import GenerationResult
-from leadopt.generation_csv import _COLUMNS, GenerationRecord
+from leadopt.generation_csv import GenerationRecord, generation_columns
 from leadopt.network import NetworkFit
 
 _FILES = ("compounds.csv", "templates.csv", "final.csv", "final.sdf", "edges.csv", "lineage.json")
@@ -35,7 +35,7 @@ _LINEAGE = (
     "promotion_ddg_vs_parent",
     "promotion_se_vs_parent",
 )
-_FINAL = ("rank", "seed_bound_kcal_mol", *_COLUMNS)
+_ORIGIN = ("structure_id", "generation", "parent_pose_id", "edit_site")
 
 
 def _edges(edges, fit):
@@ -100,6 +100,7 @@ def publish(
     edges: list[dict],
     poses: dict[str, Chem.Mol],
     other_origins=(),
+    biohop: bool = False,
 ) -> dict[str, str]:
     """Stage all views before replacement. Stream nonfinal rows to bound memory."""
     out.mkdir(parents=True, exist_ok=True)
@@ -111,6 +112,9 @@ def publish(
     if set(generations) != set(files):
         raise ValueError("Incomplete generation exports")
     graph = _edges(edges, fit)
+    columns = generation_columns(biohop)
+    final_columns = ("rank", "seed_bound_kcal_mol", *columns)
+    origin_columns = (*_ORIGIN, "generation_seed_id") if biohop else _ORIGIN
     with TemporaryDirectory(dir=out) as tmp:
         directory = Path(tmp)
         with ExitStack() as stack:
@@ -124,24 +128,18 @@ def publish(
                 return writer
 
             table("edges.csv", _EDGE).writerows(graph)
-            compounds = table("compounds.csv", _COLUMNS)
-            templates = table("templates.csv", _COLUMNS)
-            selected = table("final.csv", _FINAL)
+            compounds = table("compounds.csv", columns)
+            templates = table("templates.csv", columns)
+            selected = table("final.csv", final_columns)
             sdf = stack.enter_context(Chem.SDWriter(str(directory / "final.sdf")))
-            sdf.SetProps(list(_FINAL))
+            sdf.SetProps(list(final_columns))
             lineage = stack.enter_context((directory / "lineage.json").open("w", encoding="utf-8"))
             meta = {
                 "seed_pose_id": fit.nodes[0],
                 "energy_unit": "kcal/mol",
                 "cycles": [asdict(c) for c in fit.cycles],
                 "other_origins": [
-                    {
-                        "structure_id": structure,
-                        "generation": generation,
-                        "parent_pose_id": pid,
-                        "edit_site": site,
-                    }
-                    for structure, generation, pid, site in other_origins
+                    dict(zip(origin_columns, origin, strict=True)) for origin in other_origins
                 ],
                 "excluded": fit.excluded,
                 "edges": graph,
@@ -155,22 +153,26 @@ def publish(
             for generation, records in sorted(generations.items()):
                 with files[generation]["all"].open(encoding="utf-8", newline="") as handle:
                     reader = csv.DictReader(handle)
-                    if tuple(reader.fieldnames or ()) != _COLUMNS:
+                    if tuple(reader.fieldnames or ()) != columns:
                         raise ValueError("Unexpected generation CSV header")
                     expected = {
-                        (r.candidate.parent_pose_id, r.batch_id, r.proposal_id): (
-                            r.candidate.structure_id,
-                            r.candidate.pose_id,
-                        )
-                        for r in records
+                        (r.candidate.parent_pose_id, r.batch_id, r.proposal_id): r for r in records
                     }
                     for row in reader:
                         origin = row["parent_pose_id"], row["batch_id"], row["proposal_id"]
-                        if int(row["generation"]) != generation or expected.pop(origin, None) != (
-                            row["structure_id"],
-                            row["pose_id"],
+                        record = expected.pop(origin, None)
+                        if (
+                            int(row["generation"]) != generation
+                            or record is None
+                            or row["structure_id"] != record.candidate.structure_id
+                            or row["pose_id"] != record.candidate.pose_id
                         ):
                             raise ValueError("Generation CSV mismatch")
+                        if biohop and (
+                            any(row[k] != v for k, v in record.seed_csv().items())
+                            or (record.generator and record.generator != row["generator"])
+                        ):
+                            raise ValueError("Generation seed mismatch")
                         compounds.writerow(row)
                         if row["is_template"] == "1":
                             templates.writerow(row)
@@ -180,6 +182,8 @@ def publish(
                                 raise ValueError(f"Duplicate final pose {key}")
                             final_rows[key] = row
                         proposal = {k: row[k] for k in _LINEAGE}
+                        if biohop:
+                            proposal.update(record.seed_fields())
                         proposal["generation"] = generation
                         proposal["fep_attempt_ids"] = json.loads(row["fep_attempt_ids"] or "[]")
                         proposal["fep_path"] = json.loads(row["fep_path"] or "[]")

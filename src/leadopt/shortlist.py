@@ -23,6 +23,7 @@ class _Pose:
     delta: float
     final: float
     target: float
+    generation_seed_id: str
 
 
 def _front(rows: list[_Pose]) -> set[str]:
@@ -73,7 +74,8 @@ def _diversify(rows: list[_Pose], config: Config) -> list[_Pose]:
     # YAML shortlists. Clusters and sites get first choices before repeats;
     # the template similarity cap is only a soft preference at this stage.
     leaders = []
-    sites, clusters = Counter(), Counter()
+    sites, clusters, seeds = Counter(), Counter(), Counter()
+    multiple_seeds = config.biohop.enabled and len({r.generation_seed_id for r in rows}) > 1
     order = {}
     limit = 64
     threshold = config.generation.max_tanimoto_between_templates
@@ -85,14 +87,18 @@ def _diversify(rows: list[_Pose], config: Config) -> list[_Pose]:
             leaders.append(row.fingerprint)
         else:
             cluster = sims.index(nearest)
+        # A local edit site is meaningful only in its own generation seed.
+        site = row.generation_seed_id, row.site
+        repeats = seeds[row.generation_seed_id] if multiple_seeds else 0
         order[row.pose] = (
             row.pose not in front,
-            max(sites[row.site], clusters[cluster]),
-            sites[row.site] + clusters[cluster],
+            max(sites[site], clusters[cluster], repeats),
+            sites[site] + clusters[cluster] + repeats,
             priority(row),
         )
-        sites[row.site] += 1
+        sites[site] += 1
         clusters[cluster] += 1
+        seeds[row.generation_seed_id] += 1
     return sorted(rows, key=lambda row: order[row.pose])
 
 
@@ -138,15 +144,16 @@ def shortlist(
         seen.add(c.pose_id)
         # The best control-relative pose represents each structure. Preserve
         # the other origins in the caller's complete generation records.
-        entry = (score - control, c.pose_id, c)
+        entry = (score - control, c.pose_id, record)
         if c.structure_id not in best or entry[:2] < best[c.structure_id][:2]:
             best[c.structure_id] = entry
 
     rows = []
     rules = None
     if config.properties:
-        rules = prepare_chemistry((c for _, _, c in best.values()), config)
-    for delta, pose, candidate in best.values():
+        rules = prepare_chemistry((r.candidate for _, _, r in best.values()), config)
+    for delta, pose, record in best.values():
+        candidate = record.candidate
         mol = Chem.RemoveHs(candidate.mol)
         if Chem.GetFormalCharge(mol):
             continue
@@ -167,6 +174,7 @@ def shortlist(
                 delta,
                 final,
                 target,
+                record.generation_seed_id if config.biohop.enabled else "",
             )
         )
     ranked = _diversify(rows, config)
