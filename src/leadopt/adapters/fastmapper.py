@@ -1,4 +1,4 @@
-"""Export only the requested direct edges using fixed receptor-frame poses.
+"""Export only requested routes using fixed receptor-frame poses.
 
 FastMapper 0.2.2 normally embeds and orients every non-reference ligand.
 Construct its Plan at the point after placement instead. Keep the native
@@ -8,6 +8,7 @@ mapping, geometry gates, export and bundle validation.
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -44,15 +45,37 @@ def _fixed_pose(name: str, pose: Chem.Mol) -> Chem.Mol:
     return view
 
 
-def _direct_plan(series: Series, pocket, cfg: Settings, inputs: Mapping[str, Chem.Mol]) -> Plan:
-    n = len(series.ids)
+def assess_pairs(mols, pairs, pocket, cfg: Settings):
+    """Assess fixed poses. Keep provisional cores only for intermediate suggestions."""
     metrics = {}
-    for i, mol in enumerate(series.mols):
+    for i, mol in enumerate(mols):
         info = assess_pose(mol, pocket)
-        if info["clashes"] > cfg.max_clashes:
-            raise ValueError(f"{series.ids[i]}: receptor_clash")
         # assess_pose's placeholder zero is not a measured core RMSD.
         info.pop("core_rmsd")
+        metrics[i] = dict(info, eligible=info["clashes"] <= cfg.max_clashes, source="fixed")
+    scores = network.neighbors(mols, len(mols) - 1)
+    xyz = [m.GetConformer().GetPositions() for m in mols]
+    candidates = {}
+    with (
+        ThreadPoolExecutor(cfg.workers) as pool,
+        closing(Search(mols, cfg.timeout, pool, backend=cfg.backend)) as search,
+    ):
+        search.evaluate(pairs)
+        for pair in pairs:
+            row = _assess(pair, scores[pair], search, cfg, metrics, xyz)
+            options = search.results[pair].options
+            if options and "quality" not in row:
+                row["mapping"] = options[0]
+            candidates[pair] = row
+        return candidates, metrics, dict(search.stats)
+
+
+def _fixed_plan(series, pocket, cfg, inputs, pairs, paths, original) -> Plan:
+    n = len(series.ids)
+    candidates, metrics, stats = assess_pairs(series.mols, pairs, pocket, cfg)
+    for i, mol in enumerate(series.mols):
+        if not metrics[i]["eligible"]:
+            raise ValueError(f"{series.ids[i]}: receptor_clash")
         # FastMapper writes heavy atoms first, then supplied H, then added H.
         source = inputs[series.ids[i]]
         order = sorted(
@@ -60,28 +83,20 @@ def _direct_plan(series: Series, pocket, cfg: Settings, inputs: Mapping[str, Che
             key=lambda k: source.GetAtomWithIdx(k).GetAtomicNum() == 1,
         )
         added = atoms.full_molecule(mol).GetNumAtoms() - len(order)
-        metrics[i] = dict(
-            info,
-            eligible=True,
-            source="fixed",
-            input_atom_indices=order + [None] * added,
-        )
-
-    pairs = [(0, j) for j in range(1, n)]
-    scores = network.neighbors(series.mols, n - 1)
-    xyz = [m.GetConformer().GetPositions() for m in series.mols]
-    candidates = {}
-    with (
-        ThreadPoolExecutor(cfg.workers) as pool,
-        closing(Search(series.mols, cfg.timeout, pool, backend=cfg.backend)) as search,
-    ):
-        search.evaluate(pairs)
-        for pair in pairs:
-            row = _assess(pair, scores[pair], search, cfg, metrics, xyz)
-            if "quality" not in row:
-                raise ValueError(f"{series.ids[0]} -> {series.ids[pair[1]]}: {row['reason']}")
-            candidates[pair] = row
-        stats = dict(search.stats, budget=len(pairs), selected=len(pairs), intermediates=0)
+        metrics[i]["input_atom_indices"] = order + [None] * added
+    for (i, j), row in candidates.items():
+        if "quality" not in row:
+            raise ValueError(f"{series.ids[i]} -> {series.ids[j]}: {row['reason']}")
+    stats.update(budget=len(pairs), selected=len(pairs), intermediates=n - original)
+    accepted = [
+        {
+            "id": name,
+            "smiles": atoms.identity(series.mols[i]),
+            "parents": [[route[0], route[-1]] for route in paths.values() if name in route],
+        }
+        for i, name in enumerate(series.ids)
+        if i >= original
+    ]
     return Plan(
         poses=dict(enumerate(series.mols)),
         metrics=metrics,
@@ -91,7 +106,7 @@ def _direct_plan(series: Series, pocket, cfg: Settings, inputs: Mapping[str, Che
         stats=stats,
         times={},
         series=series,
-        intermediates={"original_count": n, "accepted": [], "skipped": "disabled"},
+        intermediates={"original_count": original, "accepted": accepted},
     )
 
 
@@ -104,6 +119,27 @@ def export_direct_bundle(
     The caller supplies a prepared receptor and preselected parent-child pairs.
     No additional edges may be substituted during native preparation.
     """
+    paths = {name: (parent_id, name) for name in sorted(poses) if name != parent_id}
+    return export_routes(
+        poses,
+        parent_id=parent_id,
+        receptor=receptor,
+        destination=destination,
+        paths=paths,
+        cfg=Settings(backend="cpu", intermediates="off", budget=len(paths)),
+    )
+
+
+def export_routes(
+    poses: Mapping[str, Chem.Mol],
+    *,
+    parent_id: str,
+    receptor: Path,
+    destination: Path,
+    paths: Mapping[str, tuple[str, ...]],
+    cfg: Settings,
+) -> dict:
+    """Keep original ligands first, with shared virtual nodes and edges stored once."""
     if fastmapper.__version__ != "0.2.2":
         raise RuntimeError("Fixed poses require the pinned FastMapper 0.2.2 API")
     if destination.exists() or destination.is_symlink():
@@ -113,15 +149,37 @@ def export_direct_bundle(
     for name in poses:
         if not name or name != name.strip() or any(c in name for c in "\r\n\0"):
             raise ValueError(f"Invalid ligand ID {name!r}")
-    ids = [parent_id, *sorted(poses.keys() - {parent_id})]
+    originals = [parent_id, *sorted(paths)]
+    ids = originals + sorted(poses.keys() - set(originals))
+    index = {name: i for i, name in enumerate(ids)}
+    if (
+        parent_id in paths
+        or {name for route in paths.values() for name in route} != poses.keys()
+        or any(
+            not route
+            or route[0] != parent_id
+            or route[-1] != target
+            or len(set(route)) != len(route)
+            for target, route in paths.items()
+        )
+    ):
+        raise ValueError("Invalid fixed-pose paths")
+    pairs = sorted(
+        {
+            (min(index[a], index[b]), max(index[a], index[b]))
+            for route in paths.values()
+            for a, b in pairwise(route)
+        }
+    )
+    if cfg.budget is None or len(pairs) > cfg.budget:
+        raise ValueError("Fixed-pose network exceeds edge limit")
     mols = [_fixed_pose(name, poses[name]) for name in ids]
     if len({atoms.identity(m) for m in mols}) != len(ids):
         raise ValueError("Duplicate ligand structure")
 
     series = Series(ids, mols, ref=0, aliases={}, undefined=set())
-    cfg = Settings(backend="cpu", intermediates="off", budget=len(ids) - 1)
     pocket = read_pocket(receptor, mols[0])
-    plan = _direct_plan(series, pocket, cfg, poses)
+    plan = _fixed_plan(series, pocket, cfg, poses, pairs, paths, len(originals))
 
     # Check the same on-disk representation fastmapper-fep will consume. Only
     # expose the directory once the common and per-edge SDFs pass readback.
@@ -138,7 +196,7 @@ def export_direct_bundle(
         if (
             sorted(labels.values()) != sorted(ids)
             or manifest["alternatives"]
-            or actual != [(parent_id, child) for child in ids[1:]]
+            or actual != [(ids[i], ids[j]) for i, j in pairs]
         ):
             raise ValueError("FastMapper changed the requested edges")
         for key, mol in restored.items():

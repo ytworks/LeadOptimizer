@@ -1,0 +1,230 @@
+"""CPU-only contracts for real mapping and the guarded native launch boundary."""
+
+import json
+import subprocess
+
+import numpy as np
+import pytest
+from fastmapper.fep import prepare
+from rdkit import Chem
+from rdkit.Chem import AllChem
+from test_preparation import FakeAdapter
+from test_results import edge
+
+from leadopt.adapters import native
+from leadopt.config import Config
+
+
+def posed(smiles):
+    mol = Chem.MolFromSmiles(smiles)
+    AllChem.Compute2DCoords(mol)
+    conf = mol.GetConformer()
+    conf.Set3D(True)
+    for i, (x, y, _) in enumerate(conf.GetPositions()):
+        conf.SetAtomPosition(i, (x, y, 0.1))
+    return mol
+
+
+@pytest.fixture
+def inputs(tmp_path):
+    receptor = tmp_path / "pocket.pdb"
+    receptor.write_text(
+        "ATOM      1  CA  ALA A   1       1.000   2.000   7.000  1.00  0.00           C  \nEND\n"
+    )
+    return {
+        "work": tmp_path / "wave",
+        "parent_id": "P",
+        "parent": posed("Fc1ccc(F)cc1"),
+        "candidates": {"C": posed("Clc1ccc(Cl)cc1")},
+        "receptor": receptor,
+        "max_edges": 1,
+        "intermediate_pose": lambda *args: pytest.fail("unexpected docking"),
+        "config": Config(mapping={"hard_quality": 1.0, "min_improvement": 0.01}),
+    }
+
+
+def test_real_intermediate_is_redocked_and_retained_as_helper_on_resume(inputs):
+    called = []
+
+    def dock(name, mol):
+        called.append(name)
+        smiles = Chem.MolToSmiles(mol)
+        return posed(smiles) if smiles == "Fc1ccc(Cl)cc1" else None
+
+    job = native.plan(**dict(inputs, max_edges=2, intermediate_pose=dock))
+    parent, helper, child = job.paths["C"]
+    assert helper in called
+    assert (parent, child) == ("P", "C")
+    assert job.endpoints == ("C",)
+    assert set(job.edges) == {("P", helper), ("C", helper)}
+    assert len(job.calculations) == 2
+    manifest = json.loads((job.work / "map/common/manifest.json").read_text())
+    assert [v["id"] for v in manifest["ligands"].values() if v["intermediate"]] == [helper]
+    assert manifest["alternatives"] == []
+    assert manifest["budget"] == 2
+    replay = native.plan(**dict(inputs, max_edges=0))
+    assert replay.calculations == job.calculations
+    assert replay.paths == job.paths
+    for name, mol in job.poses.items():
+        np.testing.assert_array_equal(
+            mol.GetConformer().GetPositions(), replay.poses[name].GetConformer().GetPositions()
+        )
+
+
+def test_direct_limit_and_changed_pose_on_resume(inputs):
+    inputs["candidates"]["D"] = posed("Brc1ccc(Br)cc1")
+    job = native.plan(**inputs)
+    assert job.edges == (("P", "C"),)
+    assert job.rejected == {"D": "allocation_limit"}
+    inputs["candidates"]["C"].GetConformer().SetAtomPosition(0, (8, 8, 8))
+    with pytest.raises(ValueError, match="inputs changed"):
+        native.plan(**inputs)
+
+
+def test_helper_rejections_never_substitute_an_arbitrary_docked_molecule(inputs):
+    inputs.update(max_edges=2, intermediate_pose=lambda *_: posed("C1CCCCC1"))
+    job = native.plan(**inputs)
+    assert job.paths == {"C": ("P", "C")}
+    assert len(job.calculations) == 1
+
+
+def test_existing_endpoint_supplies_one_shared_route_before_helper_docking(inputs):
+    a = posed("Fc1ccc(Cl)cc1")
+    c = inputs["candidates"]["C"]
+    for mol, offset in ((a, 0.9), (c, 1.8)):
+        conf = mol.GetConformer()
+        conf.SetPositions(conf.GetPositions() + [offset, 0, 0])
+    inputs.update(
+        candidates={"A": a, "C": c}, max_edges=2, config=Config(mapping={"intermediates": "bridge"})
+    )
+    job = native.plan(**inputs)
+    assert job.paths == {"A": ("P", "A"), "C": ("P", "A", "C")}
+    assert len(job.calculations) == 2
+
+
+def test_disconnected_endpoints_need_budget_for_the_whole_bridge(inputs):
+    target = inputs["candidates"]["C"].GetConformer()
+    target.SetPositions(target.GetPositions() + [1.8, 0, 0])
+    inputs.update(config=Config(mapping={"intermediates": "bridge"}))
+    assert native.plan(**inputs) is None
+
+    def intermediate(_name, molecule):
+        if Chem.MolToSmiles(molecule) != "Fc1ccc(Cl)cc1":
+            return None
+        mol = posed("Fc1ccc(Cl)cc1")
+        conf = mol.GetConformer()
+        conf.SetPositions(conf.GetPositions() + [0.9, 0, 0])
+        return mol
+
+    inputs.update(
+        work=inputs["work"].parent / "second", max_edges=2, intermediate_pose=intermediate
+    )
+    job = native.plan(**inputs)
+    assert job.endpoints == ("C",)
+    assert len(job.paths["C"]) == 3
+    assert len(job.edges) == 2
+
+
+def test_preflight_error_never_reserves_edges(inputs):
+    job = native.plan(**inputs)
+
+    def fail(argv, *, cwd, stage, gpus):
+        assert stage == "prepare"
+        raise subprocess.CalledProcessError(3, argv)
+
+    with pytest.raises(native.PreparationError, match="failed"):
+        native.execute(
+            job,
+            config=inputs["config"],
+            protocol="v1",
+            run=fail,
+            reserve=lambda *_: pytest.fail("unprepared reservation"),
+        )
+
+
+def test_guarded_production_resumes_analysis_without_repeating_md(inputs, monkeypatch):
+    job = native.plan(**inputs)
+    calls = []
+    folder = job.work / "map/cufep"
+    summary = folder / "runs/0001/summary.json"
+
+    def verify(path, expected):
+        assert list(expected) == [("L00001", "L00002")]
+        cfg = json.loads((folder / "component-0001.yaml").read_text())
+        assert "fallback" not in cfg["backend"]
+        cfg["backend"]["fallback"] = "none"
+        assert json.loads(path.read_text()) == cfg
+
+    monkeypatch.setattr(native, "_verify_native", verify)
+
+    def run(argv, *, cwd, stage, gpus):
+        calls.append(stage)
+        if stage == "prepare":
+            assert gpus == 8 and cwd == job.work
+            assert argv == [
+                "fastmapper-fep",
+                "prepare",
+                "--input",
+                str(job.work / "map"),
+                "--engine",
+                "cufep",
+                "--platform",
+                "cuda",
+                "--preflight",
+                "all",
+                "--smoke-test",
+                "representative",
+            ]
+            prepare(job.work / "map", "cufep", adapter_class=FakeAdapter, smoke=True)
+        elif stage == "rbfe":
+            assert gpus == 8 and cwd == folder
+            assert calls[-2] == "reserve"
+            assert argv == [
+                "cufep",
+                "rbfe",
+                "run",
+                "leadopt-strict.yaml",
+                "--gpus",
+                "0,1,2,3,4,5,6,7",
+            ]
+            summary.write_text(json.dumps({"edges": [edge("L00001", "L00002")]}))
+        else:
+            assert stage == "analyze" and gpus == 0 and cwd == folder
+            assert argv == ["./analyze.sh"]
+            if calls.count("analyze") == 1:
+                raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def reserve(planned):
+        assert planned.calculations == job.calculations
+        calls.append("reserve")
+
+    kwargs = {"config": inputs["config"], "protocol": "v1", "run": run, "reserve": reserve}
+    with pytest.raises(subprocess.CalledProcessError):
+        native.execute(job, **kwargs)
+    result = native.execute(native.plan(**inputs), **kwargs)
+    (observation,) = result.observations
+    assert (observation.a, observation.b, observation.ddg) == ("P", "C", -0.8)
+    assert observation.calculation_id in job.calculations
+    assert native.execute(job, **kwargs) == result
+    assert calls == ["prepare", "reserve", "rbfe", "analyze", "analyze"]
+    with pytest.raises(ValueError, match="protocol"):
+        native.execute(job, **dict(kwargs, protocol="different"))
+    summary.write_text("{}")
+    with pytest.raises(ValueError, match="summary changed"):
+        native.execute(job, **kwargs)
+
+
+def test_changed_validated_input_is_rejected_before_reservation(inputs):
+    job = native.plan(**inputs)
+    root = job.work / "map"
+    prepare(root, "cufep", adapter_class=FakeAdapter, smoke=True)
+    (root / "cufep/protein.pdb").write_text("changed")
+    with pytest.raises(native.PreparationError, match="changed"):
+        native.execute(
+            job,
+            config=inputs["config"],
+            protocol="v1",
+            run=lambda *args, **kwargs: pytest.fail("unverified launch"),
+            reserve=lambda *_: pytest.fail("unverified reservation"),
+        )

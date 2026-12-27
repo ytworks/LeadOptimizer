@@ -1,0 +1,488 @@
+"""Fixed-pose FastMapper planning and restartable, single-component cuFEP execution."""
+
+import json
+import os
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+from hashlib import sha256
+from itertools import combinations, pairwise
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from fastmapper import atoms, intermediates, network
+from fastmapper.fep import load_bundle
+from fastmapper.planner import Settings
+from fastmapper.pose import assess_pose, read_pocket
+from fastmapper.publication import digest, engine_lock
+from rdkit import Chem
+
+from leadopt.adapters.cufep import _audit
+from leadopt.adapters.fastmapper import _fixed_pose, assess_pairs, export_routes
+from leadopt.adapters.results import ExpectedEdge, QCReport, read_summary
+from leadopt.config import Config
+
+
+class PreparationError(RuntimeError):
+    """No approved native component. Do not reserve or launch any edge."""
+
+
+@dataclass(frozen=True)
+class NativePlan:
+    work: Path
+    endpoints: tuple[str, ...]
+    paths: dict[str, tuple[str, ...]]
+    edges: tuple[tuple[str, str], ...]
+    poses: dict[str, Chem.Mol]
+    rejected: dict[str, str]
+    calculations: dict[str, tuple[str, str]]
+    manifest_sha256: str
+
+
+def _key(value) -> str:
+    return sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _write(path: Path, data: dict) -> None:
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        source = Path(tmp) / "record"
+        source.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        source.replace(path)
+
+
+def _read(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _load(work: Path, request: str) -> NativePlan | None:
+    root = work / "map"
+    data = _read(root / "leadopt-plan.json")
+    if data["request"] != request:
+        raise ValueError("Native plan inputs changed")
+    if not data["paths"]:
+        return None
+    if digest(root / "common/manifest.json") != data["manifest_sha256"]:
+        raise ValueError("FastMapper manifest changed")
+    manifest, molecules = load_bundle(root)
+    labels = {key: entry["id"] for key, entry in manifest["ligands"].items()}
+    poses = {}
+    for label, mol in molecules.items():
+        name = labels[label]
+        mol.SetProp("_Name", name)
+        poses[name] = mol
+    paths = {endpoint: tuple(route) for endpoint, route in data["paths"].items()}
+    edges = tuple((labels[e["a"]], labels[e["b"]]) for e in manifest["edges"])
+    needed = {frozenset(pair) for path in paths.values() for pair in pairwise(path)}
+    originals = {entry["id"] for entry in manifest["ligands"].values() if not entry["intermediate"]}
+    if (
+        originals != {data["parent"], *paths}
+        or any(p[0] != data["parent"] or p[-1] != target for target, p in paths.items())
+        or needed != {frozenset(pair) for pair in edges}
+    ):
+        raise ValueError("Planned routes do not match published edges")
+    calculations = {_key([data["id"], data["manifest_sha256"], a, b]): (a, b) for a, b in edges}
+    return NativePlan(
+        work,
+        tuple(paths),
+        paths,
+        edges,
+        poses,
+        data["rejected"],
+        calculations,
+        data["manifest_sha256"],
+    )
+
+
+def _repair(
+    parent_id,
+    target,
+    poses,
+    row,
+    cfg,
+    pocket,
+    remaining,
+    helper,
+    existing,
+):
+    """FastMapper proposes chemical structures. Only redocked poses enter choose()."""
+    mols = [poses[parent_id], poses[target]]
+    direct = [(0, 1)] if "quality" in row else []
+    proposed = intermediates.suggest(
+        mols, network.components(2, direct), {(0, 1): row}, direct, cfg, {0, 1}
+    )
+    names = [parent_id, target]
+    for smiles in sorted(proposed):
+        if smiles in existing:
+            continue
+        name = helper(smiles)
+        if name is not None:
+            names.append(name)
+            mols.append(poses[name])
+    if len(names) == 2:
+        return None
+    pairs = list(combinations(range(len(names)), 2))
+    rows, _, _ = assess_pairs(mols, pairs, pocket, cfg)
+    quality = {pair: r["quality"] for pair, r in rows.items() if "quality" in r}
+    sources = {i: {(0, 1)} for i in range(2, len(names))}
+    _, decisions = intermediates.choose(2, quality, sources, remaining, cfg)
+    for decision in decisions:
+        route = tuple(names[i] for i in decision["path"])
+        if route[0] == target:
+            route = route[::-1]
+        if route[0] == parent_id and route[-1] == target:
+            return route
+    return None
+
+
+def _select(
+    parent_id,
+    parent,
+    candidates,
+    pocket,
+    cfg,
+    limit,
+    config,
+    intermediate_pose,
+    namespace,
+):
+    poses = {parent_id: parent}
+    views = {parent_id: _fixed_pose(parent_id, parent)}
+    existing = {atoms.identity(views[parent_id])}
+    rejected = {}
+    paths = {}
+    helpers = {}
+    forbidden = [Chem.MolFromSmarts(s) for s in config.structural_filters.forbidden_smarts]
+
+    def helper(smiles):
+        if smiles in helpers:
+            return helpers[smiles]
+        helpers[smiles] = None
+        mol = Chem.MolFromSmiles(smiles)
+        if (
+            mol is None
+            or Chem.GetFormalCharge(mol)
+            or any(mol.HasSubstructMatch(q) for q in forbidden)
+            or any(
+                s.specified != Chem.StereoSpecified.Specified for s in Chem.FindPotentialStereo(mol)
+            )
+        ):
+            return None
+        name = "FM_INT_" + _key([namespace, parent_id, smiles])[:20]
+        if name in poses or name in candidates:
+            raise ValueError("Intermediate ID collision")
+        docked = intermediate_pose(name, mol)
+        if docked is None:
+            return None
+        try:
+            view = _fixed_pose(name, docked)
+        except ValueError:
+            return None
+        if atoms.identity(view) != smiles or assess_pose(view, pocket)["clashes"] > cfg.max_clashes:
+            return None
+        views[name], poses[name] = view, docked
+        helpers[smiles] = name
+        return name
+
+    for name, mol in candidates.items():
+        try:
+            view = _fixed_pose(name, mol)
+            if atoms.identity(view) in existing:
+                raise ValueError("duplicate_structure")
+            if assess_pose(view, pocket)["clashes"] > cfg.max_clashes:
+                raise ValueError("receptor_clash")
+        except ValueError as exc:
+            rejected[name] = str(exc)
+            continue
+        views[name], poses[name] = view, mol
+        existing.add(atoms.identity(view))
+    used = set()
+    for target in candidates:
+        if target in rejected:
+            continue
+        remaining = cfg.budget - len(used)
+        if remaining < 1 or len(paths) >= limit:
+            rejected[target] = "allocation_limit"
+            continue
+        # Prefer one new edge, including a connection through an already
+        # selected original. The comparison parent remains the generating pose.
+        anchors = [parent_id, *paths]
+        mols = [*(views[k] for k in anchors), views[target]]
+        pairs = [(i, len(anchors)) for i in range(len(anchors))]
+        rows, _, _ = assess_pairs(mols, pairs, pocket, cfg)
+        direct = rows[0, len(anchors)]
+        route = (parent_id, target) if "quality" in direct else None
+        if route is None:
+            links = [(r["quality"], anchors[i]) for (i, _), r in rows.items() if "quality" in r]
+            if links:
+                _, anchor = max(links)
+                route = (*paths[anchor], target)
+        if (
+            remaining >= 2
+            and cfg.intermediates != "off"
+            and (
+                route is None
+                or (
+                    cfg.intermediates == "auto"
+                    and len(route) == 2
+                    and direct["quality"] < cfg.hard_quality
+                )
+            )
+        ):
+            route = (
+                _repair(parent_id, target, views, direct, cfg, pocket, remaining, helper, existing)
+                or route
+            )
+        if route is None:
+            rejected[target] = direct["reason"]
+            continue
+        needed = {frozenset(pair) for pair in pairwise(route)} - used
+        if len(needed) > remaining:
+            rejected[target] = "insufficient_path_budget"
+            continue
+        paths[target] = route
+        used.update(needed)
+    selected = {name: poses[name] for route in paths.values() for name in route}
+    return paths, selected, rejected
+
+
+def plan(
+    work: Path,
+    *,
+    receptor: Path,
+    parent_id: str,
+    parent: Chem.Mol,
+    candidates: dict[str, Chem.Mol],
+    config: Config,
+    max_edges: int,
+    intermediate_pose: Callable[[str, Chem.Mol], Chem.Mol | None],
+    max_endpoints: int | None = None,
+) -> NativePlan | None:
+    """Plan one parent in candidate priority order. Reopen an immutable plan on resume."""
+    if parent_id in candidates or max_edges < 0:
+        raise ValueError("Invalid native planning inputs")
+    work = work.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    signature = [
+        (k, Chem.MolToMolBlock(mol)) for k, mol in [(parent_id, parent), *candidates.items()]
+    ]
+    request = _key([digest(receptor), signature, config.model_dump(mode="json")])
+    # Admission is rechecked by the ledger even when the remaining budget
+    # changed after a crash between reservation and recording the result.
+    root = work / "map"
+    with engine_lock(work, "plan"):
+        if root.exists():
+            return _load(work, request)
+        limit = config.rbfe.max_new_endpoints_per_generation
+        if max_endpoints is not None:
+            limit = min(limit, max_endpoints)
+        if not candidates or limit < 1 or not max_edges:
+            return None
+        workers = config.resources.cpu_workers
+        cfg = Settings(
+            **config.mapping.model_dump(),
+            seed=config.seed,
+            workers=1 if workers == "auto" else workers,
+            budget=min(
+                max_edges,
+                config.budget.max_rbfe_edges_per_generation,
+                config.budget.max_rbfe_edges_total,
+            ),
+        )
+        pocket = read_pocket(receptor, _fixed_pose(parent_id, parent))
+        namespace = _key([str(work), request])
+        paths, active, rejected = _select(
+            parent_id, parent, candidates, pocket, cfg, limit, config, intermediate_pose, namespace
+        )
+        with TemporaryDirectory(dir=work) as tmp:
+            folder = Path(tmp) / "map"
+            if paths:
+                export_routes(
+                    active,
+                    parent_id=parent_id,
+                    receptor=receptor,
+                    destination=folder,
+                    paths=paths,
+                    cfg=cfg,
+                )
+            else:
+                folder.mkdir()
+            _write(
+                folder / "leadopt-plan.json",
+                {
+                    "id": namespace,
+                    "request": request,
+                    "parent": parent_id,
+                    "paths": paths,
+                    "rejected": rejected,
+                    "manifest_sha256": digest(folder / "common/manifest.json") if paths else None,
+                },
+            )
+            folder.rename(root)
+        return _load(work, request)
+
+
+def _verify_native(path: Path, expected: dict[tuple[str, str], ExpectedEdge]) -> None:
+    """Use the cuFEP loader and the same preparation fingerprint used by run_rbfe."""
+    if (
+        os.environ.get("RDK_USE_LEGACY_STEREO_PERCEPTION") != "1"
+        or not Chem.GetUseLegacyStereoPerception()
+    ):
+        raise ValueError("Start the RBFE environment with RDK_USE_LEGACY_STEREO_PERCEPTION=1")
+    from cufep.rbfe.config import load_rbfe_config
+    from cufep.rbfe.prep import prepared_edge
+    from cufep.rbfe.run import edges_of, experiment_of, ligands_of
+
+    cfg = load_rbfe_config(path)
+    if (cfg.backend.name, cfg.backend.platform, cfg.backend.fallback) != (
+        "cupotential",
+        "CUDA",
+        "none",
+    ):
+        raise ValueError("cuPotential/CUDA without fallback is required")
+    ligands = ligands_of(cfg)
+    if experiment_of(cfg, ligands) or edges_of(cfg, ligands)[0] != list(expected):
+        raise ValueError("Native loader changed the requested network or found experimental data")
+    by_name = {lig.name: lig for lig in ligands}
+    for a, b in expected:
+        directory = path.parent / cfg.output.dir / "edges" / f"{a}~{b}"
+        if prepared_edge(cfg, by_name[a], by_name[b], directory, cfg.solvation.box_shape) is None:
+            raise ValueError(f"cuFEP would rebuild the validated edge {a}~{b}")
+
+
+def _guard(job: NativePlan):
+    root = job.work / "map"
+    if digest(root / "common/manifest.json") != job.manifest_sha256:
+        raise ValueError("FastMapper inputs changed before launch")
+    if set(job.calculations.values()) != set(job.edges) or len(job.calculations) != len(job.edges):
+        raise ValueError("Missing or duplicate calculation identity")
+    component = _audit(root, set(job.edges))
+    manifest = _read(root / "common/manifest.json")
+    labels = {v["id"]: k for k, v in manifest["ligands"].items()}
+    expected = {
+        (labels[a], labels[b]): ExpectedEdge(key, a, b) for key, (a, b) in job.calculations.items()
+    }
+    # The upstream launcher loads a component whose implicit backend fallback
+    # is OpenMM. Leave that entire validated inventory intact; derive one
+    # separate file that changes only the fallback, never sampling settings.
+    strict = _read(component)
+    strict["backend"]["fallback"] = "none"
+    path = component.parent / "leadopt-strict.yaml"
+    if not path.exists():
+        _write(path, strict)
+    if path.is_symlink() or _read(path) != strict:
+        raise ValueError("Unexpected changes in the strict production config")
+    _verify_native(path, expected)
+    return path, expected
+
+
+def execute(
+    job: NativePlan,
+    *,
+    config: Config,
+    protocol: str,
+    run: Callable,
+    reserve: Callable[[NativePlan], None],
+) -> QCReport:
+    """Preflight, charge once through the ledger, resume cuFEP and consume only QC-passing edges.
+
+    The caller's runner assigns the GPUs before spawning each process and raises
+    on failure. The ledger callback must be idempotent for the calculation IDs.
+    """
+    if not protocol or not job.edges:
+        raise ValueError("Expected a protocol fingerprint and nonempty network")
+    root = job.work / "map"
+    folder = root / "cufep"
+    summary = folder / "runs/0001/summary.json"
+    gpus = config.resources.rbfe_gpu_limit
+    with engine_lock(job.work, "execute"):
+        if (
+            not (folder / "report.json").exists()
+            or not (root / "common/charges/cufep.json").exists()
+        ):
+            if (folder / "report.json").exists() and not _read(folder / "report.json").get(
+                "prepared"
+            ):
+                raise PreparationError(f"Native preparation already rejected all edges: {folder}")
+            try:
+                run(
+                    [
+                        "fastmapper-fep",
+                        "prepare",
+                        "--input",
+                        str(root),
+                        "--engine",
+                        "cufep",
+                        "--platform",
+                        "cuda",
+                        "--preflight",
+                        "all",
+                        "--smoke-test",
+                        "representative",
+                    ],
+                    cwd=job.work,
+                    stage="prepare",
+                    gpus=gpus,
+                )
+            except subprocess.CalledProcessError as exc:
+                raise PreparationError(
+                    f"Native preflight failed ({exc.returncode}): {folder}"
+                ) from exc
+
+        # Keep publication locked between the full validated.json audit and launch.
+        with engine_lock(root, "cufep"):
+            try:
+                path, expected = _guard(job)
+            except (
+                OSError,
+                KeyError,
+                IndexError,
+                TypeError,
+                AttributeError,
+                RuntimeError,
+                ValueError,
+            ) as exc:
+                raise PreparationError(f"Rejected native component: {exc}") from exc
+            record = {
+                "protocol": protocol,
+                "config": digest(path),
+                "inputs": digest(folder / "validated.json"),
+                "calculations": list(job.calculations),
+            }
+            launch = job.work / "launch.json"
+            if launch.exists():
+                if _read(launch) != record:
+                    raise ValueError("Native protocol, inputs or calculation IDs changed on resume")
+            else:
+                if summary.exists():
+                    raise ValueError("Unowned cuFEP output before reservation")
+                _write(launch, record)
+            completed = job.work / "production.json"
+            if not completed.exists():
+                reserve(job)
+                # Explicit logical indices force cuFEP to validate the whole
+                # UUID mask instead of silently scheduling on zero devices.
+                run(
+                    ["cufep", "rbfe", "run", path.name, "--gpus", ",".join(map(str, range(gpus)))],
+                    cwd=folder,
+                    stage="rbfe",
+                    gpus=gpus,
+                )
+                _write(completed, {"summary_sha256": digest(summary)})
+            if _read(completed) != {"summary_sha256": digest(summary)}:
+                raise ValueError("cuFEP summary changed after production")
+            analyzed = job.work / "analysis.json"
+            if not analyzed.exists():
+                # Pinned analyze without --write reads the results; run already
+                # wrote summary.json, including failures from that invocation.
+                run(["./analyze.sh"], cwd=folder, stage="analyze", gpus=0)
+                _write(analyzed, _read(completed))
+            if _read(analyzed) != _read(completed) or _read(analyzed) != {
+                "summary_sha256": digest(summary)
+            }:
+                raise ValueError("Unexpected analysis summary")
+            return read_summary(
+                summary,
+                expected=expected,
+                protocol=protocol,
+                require_sufficient_samples=config.rbfe.require_sufficient_samples,
+            )
