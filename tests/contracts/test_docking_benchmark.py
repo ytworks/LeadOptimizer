@@ -36,6 +36,16 @@ def test_configuration_keeps_limits_and_rejects_oversubscription(bench):
         bench._config(base, 9, 10, None)
 
 
+def test_development_default_never_inherits_a_full_production_generation(bench):
+    base = Config()
+    trial = bench._config(base, 1, None, None)
+    assert trial.generation.proposals_per_parent == trial.generation.proposals_per_generation == 128
+    assert base.generation.proposals_per_generation == 30_000
+    assert bench._config(base, 1, 30_000, None).generation.proposals_per_generation == 30_000
+    small = Config(generation={"proposals_per_parent": 12})
+    assert bench._config(small, 1, None, None).generation.proposals_per_generation == 12
+
+
 def test_device_sampling_excludes_other_gpus(monkeypatch, bench):
     def query(*args, **kwargs):
         return SimpleNamespace(stdout="GPU-x, 90, 0\nGPU-y, 120, 0\nGPU-z, 8000, 100\n")

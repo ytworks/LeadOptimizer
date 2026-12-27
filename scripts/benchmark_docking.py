@@ -4,7 +4,7 @@ Mount this file read-only in the GPU image. For example, run with
 --entrypoint /opt/leadopt/env/bin/python and pass the file path followed by
 --protein /input/target.pdb --ligand /input/seed.sdf --config /input/limits.yaml
 --out /results/docking-test --gpu-counts 1 2 4 --proposals 512 --batch-size 512.
-For a single full-scale run, use the example configuration and --gpu-counts 2.
+Omit --proposals for a development check of up to 128 candidates per layout.
 Each GPU count has its own budget. This harness never starts mapping or MD.
 """
 
@@ -39,14 +39,14 @@ def _config(base: Config, count: int, proposals: int | None, batch_size: int | N
     settings["resources"].update(
         gpu_count=count, docking_gpu_limit=count, rbfe_gpu_limit=1, generation_gpu_limit=0
     )
-    if proposals is not None:
-        if proposals > min(
-            base.generation.proposals_per_generation, base.generation.proposals_per_parent
-        ):
-            raise ValueError("Requested proposals exceed YAML limits")
-        settings["generation"].update(
-            proposals_per_generation=proposals, proposals_per_parent=proposals
-        )
+    limit = min(base.generation.proposals_per_generation, base.generation.proposals_per_parent)
+    if proposals is None:
+        proposals = min(limit, 128)
+    if proposals > limit:
+        raise ValueError("Requested proposals exceed YAML limits")
+    settings["generation"].update(
+        proposals_per_generation=proposals, proposals_per_parent=proposals
+    )
     if batch_size is not None:
         settings["docking"]["max_candidates_per_parent"] = batch_size
     return Config.model_validate(settings)
