@@ -13,6 +13,12 @@ PASSED = Observation("calc-1", "pose:parent", "pose:child", -0.8, 0.2, "protocol
 
 
 def edge(a="L1", b="L2"):
+    water = {
+        "enabled": True,
+        "excess_chemical_potential_kcal_per_mol": -6.09,
+        "standard_volume_nm3": 0.030345,
+        "velocities_of_an_inserted_water": "turned with it",
+    }
     shared = {
         "ddg": -0.8,
         "se": 0.2,
@@ -31,6 +37,8 @@ def edge(a="L1", b="L2"):
         "solvent_se": 0.16,
         "windows": {"complex": 13, "solvent": 11},
         "backend": {"complex": "cupotential", "solvent": "cupotential"},
+        "water_moves": deepcopy(water),
+        "dummy_bonded_terms": "separated",
     }
     return {
         **shared,
@@ -40,6 +48,15 @@ def edge(a="L1", b="L2"):
         "windows": {"complex": [13], "solvent": [11]},
         "backend": {"complex": ["cupotential"], "solvent": ["cupotential"]},
         "repeats": [repeat],
+        "conditions": {
+            "temperature_K": 298.15,
+            "pressure_bar": 1.0,
+            "lrc_method": "none",
+            "water_moves": water,
+            "dummy_bonded_terms": "separated",
+        },
+        "water_values_not_recorded": [],
+        "water_rule_not_recorded": [],
     }
 
 
@@ -123,6 +140,51 @@ def test_incompatible_conditions_are_never_assigned_the_requested_protocol(tmp_p
     result = read(tmp_path, edge(), inconsistent_edges=["temperature mismatch"])
     assert not result.observations
     assert "temperature mismatch" in result.rejected["calc-1"][0]
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("temperature_K", 310),
+        ("pressure_bar", 0.5),
+        ("lrc_method", "analytical"),
+        ("dummy_bonded_terms", "all"),
+        ("water_moves", {"enabled": False}),
+    ],
+)
+def test_single_edge_cannot_silently_replace_pinned_conditions(tmp_path, key, value):
+    row = edge()
+    row["conditions"][key] = value
+    if key in row["repeats"][0]:
+        row["repeats"][0][key] = value
+    report = read(tmp_path, row)
+    assert not report.observations
+    assert any(key in reason for reason in report.rejected["calc-1"])
+
+
+@pytest.mark.parametrize("change", ["water", "missing", "unrecorded", "dummy"])
+def test_repeat_must_confirm_gcmc_and_dummy_treatment(tmp_path, change):
+    row = edge()
+    if change == "water":
+        row["repeats"][0]["water_moves"]["standard_volume_nm3"] = 0.01
+    elif change == "missing":
+        del row["conditions"]
+    elif change == "unrecorded":
+        row["water_rule_not_recorded"] = [0]
+    else:
+        row["repeats"][0]["dummy_bonded_terms"] = None
+    assert not read(tmp_path, row).observations
+
+
+def test_edge_without_dummy_atoms_is_valid(tmp_path):
+    row = edge()
+    row["conditions"]["dummy_bonded_terms"] = row["repeats"][0]["dummy_bonded_terms"] = None
+    assert read(tmp_path, row).observations == (PASSED,)
+
+
+def test_conflicting_ligand_inventory_invalidates_even_a_successful_run(tmp_path):
+    with pytest.raises(ValueError, match="ligand"):
+        read(tmp_path, edge(), ligands=["L1", "L3"])
 
 
 @pytest.mark.parametrize("unexpected", [edge("L2", "L1"), edge("L1", "L4"), edge()])

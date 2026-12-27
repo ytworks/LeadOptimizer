@@ -17,7 +17,7 @@ from fastmapper.pose import assess_pose, read_pocket
 from fastmapper.publication import digest, engine_lock
 from rdkit import Chem
 
-from leadopt.adapters.cufep import _audit
+from leadopt.adapters.cufep import _audit, audit_resolved
 from leadopt.adapters.fastmapper import (
     _fixed_pose,
     assess_pairs,
@@ -242,7 +242,7 @@ def _select(
         if (
             mol is None
             or Chem.GetFormalCharge(mol)
-            or any(mol.HasSubstructMatch(q) for q in forbidden)
+            or any(mol.HasSubstructMatch(q, useChirality=True) for q in forbidden)
             or any(
                 s.specified != Chem.StereoSpecified.Specified for s in Chem.FindPotentialStereo(mol)
             )
@@ -284,9 +284,13 @@ def _select(
         if remaining < 1 or len(paths) >= limit:
             rejected[target] = "allocation_limit"
             continue
-        # Prefer one new edge, including a connection through an already
-        # selected original. The comparison parent remains the generating pose.
-        anchors = [parent_id, *paths]
+        # Every selected prefix is already paid for, even when it ends
+        # at a virtual node. The comparison parent remains unchanged.
+        prefixes = {parent_id: (parent_id,)}
+        for path in paths.values():
+            for i, name in enumerate(path[1:], 1):
+                prefixes.setdefault(name, path[: i + 1])
+        anchors = list(prefixes)
         mols = [*(views[k] for k in anchors), views[target]]
         pairs = [(i, len(anchors)) for i in range(len(anchors))]
         rows, _, _ = assess_pairs(mols, pairs, pocket, cfg)
@@ -296,7 +300,7 @@ def _select(
             links = [(r["quality"], anchors[i]) for (i, _), r in rows.items() if "quality" in r]
             if links:
                 _, anchor = max(links)
-                route = (*paths[anchor], target)
+                route = (*prefixes[anchor], target)
         if (
             remaining >= 2
             and cfg.intermediates != "off"
@@ -373,9 +377,10 @@ def plan(
             ),
         )
         pocket = read_pocket(receptor, _fixed_pose(parent_id, parent))
-        namespace = _key([str(work), request])
+        # Docking derives the helper's RNG seed from its ID. The same
+        # chemical request must survive a change of output directory.
         paths, active, rejected = _select(
-            parent_id, parent, candidates, pocket, cfg, limit, config, intermediate_pose, namespace
+            parent_id, parent, candidates, pocket, cfg, limit, config, intermediate_pose, request
         )
         allowance = config.rbfe.reserved_repair_edges_per_generation
         if max_closures is not None:
@@ -398,7 +403,7 @@ def plan(
             _write(
                 folder / "leadopt-plan.json",
                 {
-                    "id": namespace,
+                    "id": _key([work.name, request]),
                     "request": request,
                     "parent": parent_id,
                     "paths": paths,
@@ -548,6 +553,15 @@ def execute(
 
             if not completed.exists():
                 previous = summary.stat() if summary.is_file() else None
+
+                def fresh_summary() -> bool:
+                    # cuFEP publishes a new inode via os.replace on every run.
+                    return (
+                        not summary.is_symlink()
+                        and summary.is_file()
+                        and (previous is None or not os.path.samestat(previous, summary.stat()))
+                    )
+
                 reserve(job)
                 # Explicit logical indices force cuFEP to validate the whole
                 # UUID mask instead of silently scheduling on zero devices.
@@ -569,14 +583,10 @@ def execute(
                     # Exit 1 can mean either a fatal CLI error or a completed
                     # network with failed jobs. cuFEP publishes via os.replace.
                     # Never accept a previous invocation's summary on resume.
-                    if (
-                        error.returncode != 1
-                        or summary.is_symlink()
-                        or not summary.is_file()
-                        or (previous is not None and os.path.samestat(previous, summary.stat()))
-                    ):
+                    if error.returncode != 1 or not fresh_summary():
                         raise
                     try:
+                        audit_resolved(path, gpus)
                         partial = read_results()
                     except (OSError, TypeError, ValueError) as invalid:
                         raise error from invalid
@@ -585,9 +595,12 @@ def execute(
                     # Keep the run's own exclusions. Do not mark it complete
                     # or analyze older leg files in place of the failed legs.
                     return partial
+                if not fresh_summary():
+                    raise ValueError("Expected a fresh cuFEP summary after production")
                 _write(completed, {"summary_sha256": digest(summary)})
             if _read(completed) != {"summary_sha256": digest(summary)}:
                 raise ValueError("cuFEP summary changed after production")
+            audit_resolved(path, gpus)
             analyzed = job.work / "analysis.json"
             if not analyzed.exists():
                 # Pinned analyze without --write reads the results; run already

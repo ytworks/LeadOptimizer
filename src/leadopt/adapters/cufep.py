@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 import networkx as nx
+import yaml
 from fastmapper.engines.cufep import _CHECK, _config, _effective, _validate_ligand
 from fastmapper.fep import _validated, load_bundle
 from fastmapper.publication import digest, engine_lock
@@ -96,6 +97,46 @@ def _check_edge(prep: dict, edge: dict, row: dict, mols: dict, charges: dict) ->
             raise ValueError(f"{name} disagrees with native preparation")
     # Reuse the pinned engine's finite endpoint, effective map, charge and MD checks.
     _validated(edge, result, mols, charges, smoke=row["smoke"])
+
+
+def audit_resolved(strict: Path, gpus: int) -> None:
+    """Check cuFEP's actual run settings before importing any edge under the protocol ID."""
+    path = strict.parent / _RUN / "resolved_config.yaml"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Missing or redirected cuFEP resolved configuration")
+    try:
+        resolved = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError("Malformed cuFEP resolved configuration") from exc
+    expected = _read(strict)
+    for name in ("protein", "ligands"):
+        expected["system"][name] = str(strict.parent / expected["system"][name])
+    # FastMapper supplies a partial config. Check that cuFEP resolved
+    # these protocol defaults, leaving the final window counts adaptive.
+    expected.update(
+        resources={"gpus": list(range(gpus))},
+        sampling={
+            "equilibration_ns": 1.0,
+            "production_ns": 5.0,
+            "repeats": 1,
+            "rest2": {"scale": 1.5},
+            "gcmc": {"enabled": True},
+            "terminal_flip": {"enabled": True},
+            "gamd": {"enabled": False},
+        },
+        lambda_schedule={"mode": "adaptive", "adaptive": {"initial_windows": 12, "legs": "each"}},
+        analysis={"estimator": "mbar", "lrc": "none"},
+        alchemy={"dummy_bonded_terms": "separated"},
+    )
+
+    def check(actual, wanted, name):
+        if isinstance(wanted, dict) and isinstance(actual, dict):
+            for key, value in wanted.items():
+                check(actual.get(key), value, f"{name}.{key}")
+        elif type(actual) is not type(wanted) or actual != wanted:
+            raise ValueError(f"Unexpected cuFEP resolved configuration: {name}")
+
+    check(resolved, expected, "config")
 
 
 def _audit(root: Path, reserved: set[tuple[str, str]]) -> Path:

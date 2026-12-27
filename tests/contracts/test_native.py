@@ -25,6 +25,31 @@ def posed(smiles):
     return mol
 
 
+def resolved_config(folder, gpus):
+    """Write the subset of cuFEP's resolved configuration used in the protocol audit."""
+    data = json.loads((folder / "leadopt-strict.yaml").read_text())
+    for name in ("protein", "ligands"):
+        data["system"][name] = str(folder / data["system"][name])
+    data.update(
+        resources={"gpus": list(range(gpus))},
+        sampling={
+            "equilibration_ns": 1.0,
+            "production_ns": 5.0,
+            "repeats": 1,
+            "rest2": {"scale": 1.5},
+            "gcmc": {"enabled": True},
+            "terminal_flip": {"enabled": True},
+            "gamd": {"enabled": False},
+        },
+        lambda_schedule={"mode": "adaptive", "adaptive": {"initial_windows": 12, "legs": "each"}},
+        analysis={"estimator": "mbar", "lrc": "none"},
+        alchemy={"dummy_bonded_terms": "separated"},
+    )
+    path = folder / "runs/0001/resolved_config.yaml"
+    path.write_text(json.dumps(data))
+    return path
+
+
 @pytest.fixture
 def inputs(tmp_path):
     receptor = tmp_path / "pocket.pdb"
@@ -81,11 +106,36 @@ def test_direct_limit_and_changed_pose_on_resume(inputs):
         native.plan(**inputs)
 
 
+def test_helper_identity_is_independent_of_output_directory(inputs):
+    def dock(_name, mol):
+        return posed(Chem.MolToSmiles(mol))
+
+    args = dict(inputs, max_edges=2, intermediate_pose=dock)
+    first = native.plan(**args)
+    second = native.plan(**dict(args, work=inputs["work"].parent / "other"))
+    assert len(first.paths["C"]) == 3
+    assert first.paths == second.paths
+
+
 def test_helper_rejections_never_substitute_an_arbitrary_docked_molecule(inputs):
     inputs.update(max_edges=2, intermediate_pose=lambda *_: posed("C1CCCCC1"))
     job = native.plan(**inputs)
     assert job.paths == {"C": ("P", "C")}
     assert len(job.calculations) == 1
+
+
+@pytest.mark.parametrize("blocked,expected_calls", [("C[C@H](F)Cl", 0), ("C[C@@H](F)Cl", 1)])
+def test_forbidden_smarts_respects_helper_stereo(inputs, monkeypatch, blocked, expected_calls):
+    proposed = "C[C@H](F)Cl"
+    monkeypatch.setattr(native.intermediates, "suggest", lambda *_: {proposed: None})
+    called = []
+    config = Config(
+        mapping={"hard_quality": 1.0},
+        structural_filters={"forbidden_smarts": [blocked]},
+    )
+    inputs.update(max_edges=2, config=config, intermediate_pose=lambda name, _: called.append(name))
+    native.plan(**inputs)
+    assert len(called) == expected_calls
 
 
 def test_existing_endpoint_supplies_one_shared_route_before_helper_docking(inputs):
@@ -187,6 +237,7 @@ def test_guarded_production_resumes_analysis_without_repeating_md(inputs, monkey
                 "--gpus",
                 "0,1,2,3,4,5,6,7",
             ]
+            resolved_config(folder, gpus)
             summary.write_text(json.dumps({"edges": [edge("L00001", "L00002")]}))
         else:
             assert stage == "analyze" and gpus == 0 and cwd == folder
@@ -292,6 +343,7 @@ def test_failed_job_preserves_valid_sibling_only_when_fresh_and_can_resume(parti
     def run(argv, *, stage, **_):
         calls.append(stage)
         if stage == "rbfe":
+            resolved_config(job.work / "map/cufep", 8)
             if calls.count("rbfe") == 2:
                 # A CLI fatal error must never look like a second partial result.
                 raise subprocess.CalledProcessError(1, argv)
@@ -324,6 +376,59 @@ def test_failed_job_preserves_valid_sibling_only_when_fresh_and_can_resume(parti
     assert calls == ["rbfe", "rbfe", "rbfe", "analyze"]
 
 
+def test_exit_zero_requires_fresh_summary_on_retry(partial_run):
+    job, config, data = partial_run
+    summary = job.work / "map/cufep/runs/0001/summary.json"
+
+    def run(argv, *, stage, **_):
+        if stage == "rbfe" and not summary.exists():
+            resolved_config(job.work / "map/cufep", 8)
+            summary.write_text(json.dumps(data))
+            raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    kwargs = {"config": config, "protocol": "v1", "run": run, "reserve": lambda _: None}
+    assert native.execute(job, **kwargs).execution_error
+    with pytest.raises(ValueError, match="fresh"):
+        native.execute(job, **kwargs)
+    assert not (job.work / "production.json").exists()
+
+
+@pytest.mark.parametrize(
+    "section,key,value",
+    [
+        ("sampling", "production_ns", 0.1),
+        ("sampling", "rest2", {"scale": 1.0}),
+        ("sampling", "gcmc", {"enabled": False}),
+        ("sampling", "terminal_flip", {"enabled": False}),
+        ("sampling", "gamd", {"enabled": True}),
+        ("lambda_schedule", "mode", "fixed"),
+        ("mapping", "allow_partial_fused_rings", True),
+        ("resources", "gpus", [0]),
+        ("backend", "fallback", "openmm"),
+        ("network", "edges", [["L00001", "L00003"]]),
+        ("forcefield", "water", "other"),
+        ("system", "protein", "other.pdb"),
+    ],
+)
+def test_resolved_protocol_must_match_before_accepting_results(partial_run, section, key, value):
+    job, config, data = partial_run
+    data["edges"][1] = edge("L00001", "L00003")
+    data["failed_in_this_run"] = []
+
+    def run(argv, *, cwd, stage, gpus):
+        if stage == "rbfe":
+            path = resolved_config(cwd, gpus)
+            changed = json.loads(path.read_text())
+            changed[section][key] = value
+            path.write_text(json.dumps(changed))
+            (cwd / "runs/0001/summary.json").write_text(json.dumps(data))
+
+    with pytest.raises(ValueError, match=section):
+        native.execute(job, config=config, protocol="v1", run=run, reserve=lambda _: None)
+    assert not (job.work / "analysis.json").exists()
+
+
 @pytest.mark.parametrize(
     "invalid",
     ["empty", "wrong_leg", "unplanned", "stale_value", "ligands", "missing_edge", "exit2"],
@@ -345,6 +450,7 @@ def test_rejects_inconsistent_or_non_leg_failure_summary(partial_run, invalid):
 
     def run(argv, *, stage, cwd, **_):
         assert stage == "rbfe"
+        resolved_config(cwd, 8)
         (cwd / "runs/0001/summary.json").write_text(json.dumps(data))
         raise subprocess.CalledProcessError(2 if invalid == "exit2" else 1, argv)
 
@@ -374,6 +480,27 @@ def _branch(inputs, **options):
         "config": Config(mapping={"intermediates": "off"}),
         **options,
     }
+
+
+def test_shared_virtual_intermediate_can_connect_one_more_target_for_one_edge(inputs):
+    # C and B are outside the direct mapping gate to P and each other.
+    # The shared helper is within 1 A of all three.
+    helper = _shifted("Fc1ccc(Cl)cc1", 0.65)
+    child = posed("Brc1ccc(Cl)cc1")
+    for mol, shift in ((helper, 0.65), (child, 1.3)):
+        conf = mol.GetConformer()
+        conf.SetPositions(conf.GetPositions() + [0, shift, 0])
+    args = _branch(
+        inputs,
+        candidates={"C": _shifted("Clc1ccc(Cl)cc1", 1.3), "B": child},
+        config=Config(mapping={"intermediates": "bridge"}),
+        max_edges=3,
+        intermediate_pose=lambda _, m: helper if Chem.MolToSmiles(m) == "Fc1ccc(Cl)cc1" else None,
+    )
+    job = native.plan(**args)
+    assert job.endpoints == ("C", "B")
+    assert len(job.edges) == 3
+    assert job.paths["B"][:-1] == job.paths["C"][:-1]
 
 
 def test_one_independent_closure_verifies_long_path_and_is_charged_once(inputs, monkeypatch):

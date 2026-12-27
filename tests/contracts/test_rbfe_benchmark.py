@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from fastmapper.fep import prepare
-from test_native import posed
+from test_native import posed, resolved_config
 from test_preparation import FakeAdapter
 from test_results import edge
 
@@ -129,6 +129,7 @@ def test_real_audit_qc_and_isolated_layouts(tmp_path, bench, monkeypatch, capsys
         if stage == "rbfe":
             assert argv[-1] == ",".join(map(str, range(gpus)))
             calls.append((cwd, tuple(self._uuids)))
+            resolved_config(cwd, gpus)
             observed = edge("L00001", "L00002")
             if gpus == 4 and "GPU-0" in self._uuids:
                 observed["few_samples"] = ["complex"]
@@ -170,6 +171,7 @@ def test_three_layouts_measure_four_independent_jobs_without_sharing_outputs(
     def run(self, argv, *, cwd, stage, gpus):
         if stage == "rbfe":
             masks.append(tuple(self._uuids))
+            resolved_config(cwd, gpus)
             (cwd / "runs/0001/summary.json").write_text(
                 json.dumps({"edges": [edge("L00001", "L00002")]})
             )

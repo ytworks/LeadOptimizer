@@ -43,6 +43,25 @@ class _Legs[T](_Record):
     solvent: T
 
 
+class _WaterMoves(_Record):
+    enabled: bool
+    excess_chemical_potential_kcal_per_mol: float
+    standard_volume_nm3: float
+    velocities_of_an_inserted_water: str
+
+
+class _Treatment(_Record):
+    water_moves: _WaterMoves
+    # cuFEP emits null when the edge has no dummy atoms.
+    dummy_bonded_terms: Literal["separated"] | None
+
+
+class _Conditions(_Treatment):
+    temperature_K: float
+    pressure_bar: float
+    lrc_method: Literal["none"]
+
+
 class _Result(_Record):
     ddg: float
     se: PositiveFloat
@@ -55,7 +74,7 @@ class _Result(_Record):
     fewest_independent_samples: _Legs[PositiveFloat]
 
 
-class _Repeat(_Result):
+class _Repeat(_Result, _Treatment):
     repeat: Annotated[int, Field(ge=0, le=0)]
     complex_se: PositiveFloat
     solvent_se: PositiveFloat
@@ -69,11 +88,32 @@ class _Edge(_Result):
     repeats: list[_Repeat] = Field(min_length=1, max_length=1)
     windows: _Legs[list[int]]
     backend: _Legs[list[str]]
+    conditions: _Conditions
+    water_values_not_recorded: list[int] = Field(max_length=0)
+    water_rule_not_recorded: list[int] = Field(max_length=0)
 
 
 def _issues(edge: _Edge, require_samples: bool) -> list[str]:
     repeat = edge.repeats[0]
     issues = []
+    # cuFEP checks consistency within one run. Also check the pinned
+    # FastMapper/TIP3P protocol across independently launched networks.
+    conditions = edge.conditions
+    if conditions.temperature_K != 298.15:
+        issues.append("protocol_mismatch:temperature_K")
+    if conditions.pressure_bar != 1.0:
+        issues.append("protocol_mismatch:pressure_bar")
+    water = conditions.water_moves
+    if (
+        not water.enabled
+        or water.excess_chemical_potential_kcal_per_mol != -6.09
+        or water.standard_volume_nm3 != 0.030345
+        or water.velocities_of_an_inserted_water != "turned with it"
+    ):
+        issues.append("protocol_mismatch:water_moves")
+    for name in _Treatment.model_fields:
+        if getattr(conditions, name) != getattr(repeat, name):
+            issues.append(f"repeat_mismatch:{name}")
     if not math.isclose(repeat.ddg, repeat.complex_dg - repeat.solvent_dg, abs_tol=1e-10):
         issues.append("ddg_leg_mismatch")
     if not math.isclose(repeat.se, math.hypot(repeat.complex_se, repeat.solvent_se), abs_tol=1e-10):
@@ -147,12 +187,7 @@ def _failed_legs(summary, rows, expected) -> dict[tuple[str, str], list[str]]:
         raise ValueError("Malformed cuFEP failed_in_this_run")
     if not failures:
         return {}
-    ligands = summary.get("ligands")
-    if (
-        rows.keys() != expected.keys()
-        or not isinstance(ligands, list)
-        or sorted(ligands) != sorted({name for pair in expected for name in pair})
-    ):
+    if rows.keys() != expected.keys() or "ligands" not in summary:
         raise ValueError("Partial summary does not cover the reserved network")
     errors = {}
     for line in failures:
@@ -198,6 +233,14 @@ def read_summary(
     summary = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
     if not isinstance(summary, dict) or not isinstance(summary.get("edges"), list):
         raise TypeError("Expected cuFEP summary.json with an edges array")
+    if "ligands" in summary:
+        ligands = summary["ligands"]
+        if (
+            not isinstance(ligands, list)
+            or not all(isinstance(name, str) for name in ligands)
+            or sorted(ligands) != sorted({name for pair in expected for name in pair})
+        ):
+            raise ValueError("cuFEP ligand inventory differs from the reserved network")
     rows = {}
     for row in summary["edges"]:
         if not isinstance(row, dict):
