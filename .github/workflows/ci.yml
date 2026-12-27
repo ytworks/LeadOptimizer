@@ -21,3 +21,34 @@ jobs:
         run: python3 scripts/check_progress_size.py
       - name: Test the harness
         run: python3 -m unittest discover -s tests -v
+
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Read pinned mapping engine revision
+        id: mapper
+        run: |
+          jq -er '"sha=" + .repositories["ytworks/FastMapper"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          repository: ytworks/FastMapper
+          ref: ${{ steps.mapper.outputs.sha }}
+          path: .engines/FastMapper
+          persist-credentials: false
+      - name: Install CPU test environment
+        run: |
+          python -m pip install uv==0.12.23
+          uv sync --locked
+      - name: Run CPU contracts
+        env:
+          PYTHONPATH: .engines/FastMapper/src
+        run: |
+          .venv/bin/ruff check src tests/contracts
+          .venv/bin/python -m pytest -q tests/contracts

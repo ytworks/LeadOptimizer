@@ -1,0 +1,26 @@
+{
+  "repositories": {
+    "ytworks/ankyra": "e0348fca188e142d584fa483067e52cdf0c78f33",
+    "ytworks/FastMapper": "8aa244f228a5b3fa1554ddca71122afa368fbba2",
+    "ytworks/cuFEP": "d2fe912b2a01f69135640e07753b3e1c7ebd88b8",
+    "ytworks/cuPotential": "92c0a4f298c44a612e984cd0143cce025c6406dc",
+    "dptech-corp/Uni-Dock2": "76478be3a6d3b5d9f87b4ad57f4ae400df846bd1",
+    "jule-c/flowr_root": "739a33c2aab74d074dd24605b9a2e34dc809ae9c"
+  },
+  "linux_amd64": {
+    "ghcr.io/ytworks/ankyra:gpu": "sha256:276b1b295179a96cc494d8a6c634ea96306e29d41d42f9c801454952d7a85400",
+    "nvcr.io/nvidia/cuda:13.4.3-base-ubuntu24.04": "sha256:2de4aea22e7fab4ea9ba930d31b633d66774fb28f8e49e516439e4fba4c40adc",
+    "nvcr.io/nvidia/cuda:13.4.3-devel-ubuntu24.04": "sha256:cd530dd9b42a4866c2480b21cad7db0ff7b9c5b48c36455e7284328922963367"
+  },
+  "sha256": {
+    "libcupo.so.0.3.5": "da4f3a289acc208f08c1fd3212f51de4260a0a3b408a61d63b5a284995f4e966",
+    "unidock2-0.6.3-cuda13_py310_2.conda": "57223f7d7f08f4ec1493be3d0a588e173c472bdf647752f5c93857bce5ab91a0",
+    "examples/rbfe_tyk2/protein.pdb": "48f74bbee93e858b1af628edb4620ec12061f51dc0f93850346c68d0626f6a52",
+    "examples/rbfe_tyk2/ligands.sdf": "94a5547f3809a81b37cb95837a84e34991d8900ac43c4885429caf3905eae268"
+  },
+  "flowr_checkpoint": {
+    "file": "flowr_root_base_spindr.ckpt",
+    "drive_id": "16vtd6a-av5lHvuwKFOVoqdY5YlzzvX-a",
+    "sha256": "78ef9ebe4459df1ce2668685785602a37288594db83d2bb5d970c8bc06e1ce9d"
+  }
+}
