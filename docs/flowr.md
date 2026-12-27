@@ -86,3 +86,12 @@ docker run --rm --init --network=none --pull=never --gpus device=0 --shm-size=16
   --entrypoint /opt/leadopt/env/bin/python leadopt:dev-flowr \
   -m pytest -q -p no:cacheprovider /checks/test_flowr_worker.py::test_pinned_model_in_all_four_modes
 ```
+
+## 実機で確認した範囲
+
+固定した重みを使い、上記の 4 方式で GPU 推論の呼び出しを確認した。
+別に、3 入力の `hybrid` 実行で 12 回のモデル試行のうち 2 件が構造検査等を通過し、
+RDKit 由来の 22 件と合わせて 24 件をドッキングした。生の得点は 23 件、
+採用可能なポーズは 20 件だった。この実行では時間上限を小さく設定し、
+本計算の停止猶予を確保できない段階で MD 前に終了した。モデル由来の候補について
+結合改善が検証されたことを意味しない。

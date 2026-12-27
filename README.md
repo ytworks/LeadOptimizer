@@ -116,6 +116,9 @@ QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_al
 `selected` は `is_template` と `is_final` の論理和です。再評価時も親に採用した
 履歴は維持し、最終候補フラグと比較値を更新します。`fep_executed` と `fep_reused`
 で新規実行と再利用を区別します。ドッキング得点は昇格判定に使いません。
+`fep_reason` の `not_shortlisted` は親内での絞り込みで落ちた候補、
+`shortlisted_not_run` は絞り込みを通過し、予算枠などにより未実行の候補です。
+昇格条件と最終条件の未達理由は `promotion_failures` と `final_failures` に分かれます。
 
 ## 開発者向け検証
 
