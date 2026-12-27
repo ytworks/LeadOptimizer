@@ -13,6 +13,7 @@ from rdkit import Chem
 
 from leadopt.adapters import docking, native
 from leadopt.adapters.ankyra import DockingScore
+from leadopt.adapters.replan import surviving_endpoints
 from leadopt.adapters.results import QCReport
 from leadopt.allocation import fep_limits, reserve_generation
 from leadopt.artifacts import publish
@@ -327,6 +328,7 @@ class Search:
     def _evaluate(self, n, parents, records, queues, wave, endpoints, edges):
         """Redistribute spare slots, keeping the parent of each proposal fixed."""
         round_no = 0
+        retry = {}
         while endpoints > 0 and edges > 0 and any(queues.values()):
             active = [pid for pid in sorted(parents) if queues[pid]]
             for i, pid in enumerate(active):
@@ -337,23 +339,27 @@ class Search:
                 count = len(active) - i
                 limit = min(ceil(endpoints / count), ceil(edges / count))
                 work = self.out / "networks" / f"g{n:04d}-{wave}-{round_no:03d}-{pid}"
+                # A failed multi-edge preflight can still identify complete paths.
+                # Rebuild those once in isolation, with no optional new closures.
+                recovering = retry.pop(pid, ())
+                targets = recovering or tuple(queue)
                 job = native.plan(
                     work,
                     receptor=self.receptor,
                     parent_id=pid,
                     parent=p.mol,
-                    candidates={k: records[k].candidate.mol for k in queue},
+                    candidates={k: records[k].candidate.mol for k in targets},
                     config=self.config,
                     max_edges=ceil(edges / count),
                     max_endpoints=limit,
                     intermediate_pose=lambda name, mol, p=p: self._bridge(p, name, mol),
                 )
                 if job is None:
-                    for k in queue:
+                    for k in targets:
                         records[k] = replace(records[k], fep_reason="no_feasible_path")
-                    queue.clear()
+                        queue.remove(k)
                     continue
-                if not job.endpoints or not set(job.endpoints) <= set(queue):
+                if not job.endpoints or not set(job.endpoints) <= set(targets):
                     raise ValueError("Unplanned endpoint")
                 for k in job.endpoints:
                     queue.remove(k)
@@ -363,6 +369,10 @@ class Search:
                 if self._compute(job, n, records):
                     endpoints -= len(job.endpoints)
                     edges -= len(job.edges)
+                elif not recovering and (survivors := surviving_endpoints(job)):
+                    retry[pid] = survivors
+                    queue[:0] = survivors
+                    self.runtime.emit("preparation_replan", endpoints=survivors, parent=pid)
             round_no += 1
 
     def _admissible(self, records):

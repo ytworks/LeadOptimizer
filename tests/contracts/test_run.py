@@ -336,3 +336,27 @@ def test_native_report_with_execution_error_marks_partial(example, monkeypatch, 
     assert result["status"] == "partial"
     assert "cuFEP exited with incomplete results" in result["warnings"]
     assert result["n_final"] == 0
+
+
+@pytest.mark.parametrize("still_fails", [False, True])
+def test_partial_preparation_only_replans_complete_paths_once(
+    example, monkeypatch, capsys, still_fails
+):
+    execute = search.native.execute
+    attempts = []
+    example.config.write_text(
+        example.config.read_text().replace("max_generations: 2", "max_generations: 1")
+    )
+
+    def reject_bundle(job, **kwargs):
+        attempts.append(job.work)
+        if len(attempts) == 1 or still_fails:
+            raise search.native.PreparationError("partial native graph")
+        return execute(job, **kwargs)
+
+    monkeypatch.setattr(search.native, "execute", reject_bundle)
+    monkeypatch.setattr(search, "surviving_endpoints", lambda job: job.endpoints, raising=False)
+    result = _invoke(example.argv, capsys)
+    assert len(set(attempts)) == len(attempts) == 2
+    assert result["budget_used"]["rbfe_edges"] == int(not still_fails)
+    assert len(_rows(example.out / "generations/0001/fep.csv")) == int(not still_fails)
