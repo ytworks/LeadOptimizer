@@ -91,6 +91,19 @@ def _underfunded_paths(targets, job, edge_cap):
             yield target, edge_cap - len(used)
 
 
+def _unattempted(record):
+    return not (record.fep_attempt_ids or record.helper_attempt_ids or record.fep_reused)
+
+
+def _requeue(queue, targets, records):
+    """Undo only provisional decisions. Keep the original mapping diagnostics."""
+    pending = tuple(k for k in targets if _unattempted(records[k]))
+    for k in pending:
+        records[k] = replace(records[k], fep_reason="shortlisted_not_run")
+    queue[:] = list(dict.fromkeys((*pending, *queue)))
+    return pending
+
+
 class Search:
     audit = None
 
@@ -691,7 +704,11 @@ class Search:
                 if redistributing:
                     break
                 for pid, entries in deferred.items():
-                    queues[pid].extend(k for k, previous in entries.items() if edges > previous)
+                    queues[pid].extend(
+                        k
+                        for k, previous in entries.items()
+                        if edges > previous and _unattempted(records[k])
+                    )
                 if not any(queues.values()):
                     break
                 redistributing = True
@@ -784,31 +801,36 @@ class Search:
                     raise ValueError("Native route exceeds the current parent allocation")
                 for k in job.endpoints:
                     queue.remove(k)
-                if not redistributing and not recovering and origin == pid:
-                    for k, available in _underfunded_paths(targets, job, edge_cap):
-                        if available < edges:
-                            deferred.setdefault(pid, {})[k] = available
                 for k, reason in job.rejected.items():
                     if k in queue and reason != "allocation_limit":
                         queue.remove(k)
-                        records[k] = replace(records[k], fep_reason=reason)
-                if self._compute(job, n, records):
-                    endpoints -= len(job.endpoints)
-                    edges -= len(job.edges)
-                    overhead = len(job.edges) - len(job.endpoints)
-                    self.repair_remaining = max(0, self.repair_remaining - overhead)
-                elif self.audit and (issues := failed_mappings(job)):
+                        # Only _record can confirm a helper's participation.
+                        if reason != "intermediate_only":
+                            records[k] = replace(records[k], fep_reason=reason)
+                admitted = self._compute(job, n, records)
+                if not admitted and self.audit and (issues := failed_mappings(job)):
                     # No reservation has been made. Each retry must remove a
                     # newly failed pair and re-export the whole input afresh.
                     if any(frozenset((e["a"], e["b"])) in blocked for e in issues):
                         raise ValueError("Rejected mapping reappeared in native preflight")
                     self.audit.record_rejections(work, origin, records, issues)
-                    queue[:] = list(dict.fromkeys((*targets, *queue)))
-                    self.runtime.emit("preparation_replan", endpoints=targets, parent=pid)
+                    pending = _requeue(queue, targets, records)
+                    self.runtime.emit("preparation_replan", endpoints=pending, parent=pid)
+                    continue
+                # Only a surviving plan establishes a meaningful per-target
+                # allowance. A discarded plan would leave stale retry entries.
+                if not redistributing and not recovering and origin == pid:
+                    for k, available in _underfunded_paths(targets, job, edge_cap):
+                        if available < edges:
+                            deferred.setdefault(pid, {})[k] = available
+                if admitted:
+                    endpoints -= len(job.endpoints)
+                    edges -= len(job.edges)
+                    overhead = len(job.edges) - len(job.endpoints)
+                    self.repair_remaining = max(0, self.repair_remaining - overhead)
                 elif not recovering and (survivors := surviving_endpoints(job)):
-                    retry[pid] = survivors
-                    queue[:0] = survivors
-                    self.runtime.emit("preparation_replan", endpoints=survivors, parent=pid)
+                    retry[pid] = _requeue(queue, survivors, records)
+                    self.runtime.emit("preparation_replan", endpoints=retry[pid], parent=pid)
             round_no += 1
 
     def _verify_cycles(self, n, records, edge_limit):

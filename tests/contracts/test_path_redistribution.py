@@ -252,3 +252,43 @@ def test_deferred_targets_can_still_share_one_intermediate(tmp_path, monkeypatch
     controller._compute = lambda job, *args: charged.append(len(job.edges)) or True
     controller._evaluate(1, parents, records, queues, "first", 4, 4)
     assert charged == [1, 3]
+
+
+def test_discarded_plan_cannot_defer_a_later_paid_endpoint(tmp_path, monkeypatch):
+    from leadopt.adapters.mapping_audit import MappingAudit
+
+    controller, parents, records, queues = _two_parents(tmp_path)
+    controller.audit = MappingAudit(controller.runtime)
+    records["Z"] = GenerationRecord(Candidate("Z", "Z", "A", 1, "A", None), "Z", "b", -8)
+    queues["A"].append("Z")
+    launched = []
+
+    def plan(work, *, parent_id, candidates, max_edges, excluded, **kwargs):
+        if parent_id == "B":
+            return None
+        if not excluded:
+            assert max_edges == 3
+            return SimpleNamespace(
+                paths={"X": ("A", "I", "X")},
+                endpoints=("X",),
+                edges=[("A", "I"), ("I", "X")],
+                rejected={"Z": "insufficient_path_budget"},
+            )
+        # Once B has released its share, both targets fit in A's new plan.
+        return SimpleNamespace(
+            endpoints=tuple(candidates), edges=range(2 * len(candidates)), rejected={}
+        )
+
+    def compute(job, *args):
+        if job.endpoints == ("X",):
+            return False
+        launched.extend(job.endpoints)
+        return True
+
+    monkeypatch.setattr(search.native, "plan", plan)
+    monkeypatch.setattr(
+        search, "failed_mappings", lambda job: [{"a": "I", "b": "X", "reason": "element_mismatch"}]
+    )
+    controller._compute = compute
+    controller._evaluate(1, parents, records, queues, "first", 5, 6)
+    assert launched == ["X", "Z"]
