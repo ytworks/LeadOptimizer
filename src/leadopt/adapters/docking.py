@@ -296,7 +296,7 @@ def dock_batch(
             pose = result.pose
             if pose is not None:
                 pose = replace(pose, mol=_ordered_pose(molecules[key], pose.mol))
-            results[key] = PoseResult(pose, result.reasons)
+            results[key] = replace(result, pose=pose)
     return {key: results[key] for key in inputs}
 
 

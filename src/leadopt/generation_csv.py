@@ -4,7 +4,7 @@ import csv
 import json
 from collections.abc import Iterable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +12,7 @@ from typing import get_args
 
 from rdkit import Chem
 
+from leadopt.adapters.ankyra import DockingScore
 from leadopt.config import Config, PropertyName
 from leadopt.network import NetworkFit
 from leadopt.selection import Candidate, assess
@@ -29,6 +30,8 @@ _COLUMNS = (
     *_PROPERTIES,
     "docking_score",
     "docking_reason",
+    "raw_best_docking_score",
+    "docking_poses",
     "fep_executed",
     "fep_reused",
     "fep_attempt_ids",
@@ -68,6 +71,7 @@ class GenerationRecord:
     fep_reused: bool = False
     fep_reason: str = ""
     is_template: bool = False
+    raw_docking: tuple[DockingScore, ...] = ()
 
 
 def _array(items: tuple[str, ...]) -> str:
@@ -117,6 +121,10 @@ def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_i
         **decision.values,
         "docking_score": record.docking_score,
         "docking_reason": record.docking_reason,
+        "raw_best_docking_score": min((r.score for r in record.raw_docking), default=None),
+        "docking_poses": json.dumps(
+            [asdict(r) for r in record.raw_docking], allow_nan=False, separators=(",", ":")
+        ),
         "fep_executed": int(executed),
         "fep_reused": int(record.fep_reused),
         "fep_attempt_ids": _array(record.fep_attempt_ids),

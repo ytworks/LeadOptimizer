@@ -23,9 +23,20 @@ class SelectedPose:
 
 
 @dataclass(frozen=True)
+class DockingScore:
+    """A unique source record. Rejected poses never supply a binding pose."""
+
+    pose_number: int
+    record_index: int
+    score: float
+    rejection: str | None
+
+
+@dataclass(frozen=True)
 class PoseResult:
     pose: SelectedPose | None
     reasons: tuple[str, ...]
+    raw_docking: tuple[DockingScore, ...] = ()
 
 
 def _identity(mol: Chem.Mol) -> str:
@@ -71,6 +82,7 @@ def select_poses(
     expected = {key: _prepared_identity(path, key) for path, key in sources.items()}
     reasons: dict[str, list[str]] = {key: [] for key in prepared}
     poses: dict[str, dict[int, SelectedPose]] = {key: {} for key in prepared}
+    scores: dict[str, dict[int, DockingScore]] = {key: {} for key in prepared}
     seen: set[tuple[str, int]] = set()
 
     # ankyra can return the same dump path for every input in a batch.
@@ -101,6 +113,7 @@ def select_poses(
             if (key, number) in seen:
                 reasons[key].append("duplicate_pose")
                 poses[key].pop(number, None)
+                scores[key].pop(number, None)
                 continue
             seen.add((key, number))
             try:
@@ -118,6 +131,7 @@ def select_poses(
                 reasons[key].append("structure_mismatch")
                 continue
             rejection = validate(key, Chem.Mol(mol))
+            scores[key][number] = DockingScore(number, index, score, rejection)
             if rejection is not None:
                 reasons[key].append(rejection)
                 continue
@@ -134,5 +148,5 @@ def select_poses(
         )
         if best is None and not reasons[key]:
             reasons[key].append("missing_pose")
-        results[key] = PoseResult(best, tuple(reasons[key]))
+        results[key] = PoseResult(best, tuple(reasons[key]), tuple(scores[key].values()))
     return results

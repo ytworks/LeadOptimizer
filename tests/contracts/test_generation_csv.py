@@ -178,3 +178,17 @@ def test_rejected_record_does_not_replace_previous_exports(tmp_path):
     with pytest.raises(ValueError, match="Duplicate"):
         export(tmp_path, [good, good], network())
     assert original == {k: path.read_bytes() for k, path in files.items()}
+
+
+def test_rejected_score_is_visible_without_assigning_a_pose(tmp_path):
+    from leadopt.adapters.ankyra import DockingScore
+
+    scores = (DockingScore(0, 5, -12.0, "receptor_clash"),)
+    failed = record("A", score=None, docking_reason="receptor_clash", raw_docking=scores)
+    files = export(tmp_path, [failed], network())
+    (row,) = rows(files["all"])
+    assert float(row["raw_best_docking_score"]) == -12
+    assert row["docking_score"] == row["pose_id"] == ""
+    assert row["selected"] == "0"
+    assert "receptor_clash" in row["docking_poses"]
+    assert not rows(files["fep"])

@@ -100,6 +100,12 @@ def test_auto_keeps_displaced_score_out_and_reports_every_id(inputs):
     assert results["P"].pose.score == -11
     assert results["D"].reasons == ("small_common_core",)
     assert results["C"].reasons == ("outside_box", "receptor_clash", "parent_core_rmsd")
+    assert [(r.pose_number, r.score, r.rejection) for r in results["C"].raw_docking] == [
+        (0, -11, "outside_box"),
+        (1, -10, "receptor_clash"),
+        (2, -9, "parent_core_rmsd"),
+        (3, -8, None),
+    ]
     child = results["C"].pose
     assert (child.input_id, child.parent_id, child.pose_number, child.score) == ("C", "P", 3, -8)
     np.testing.assert_allclose(
