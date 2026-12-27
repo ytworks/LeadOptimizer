@@ -147,3 +147,13 @@ def test_optional_model_image_has_no_generic_release_approval(tmp_path):
     (tmp_path / "opt/flowr").mkdir()
     with pytest.raises(ValueError, match="Checkpoint"):
         release.inventory(tmp_path)
+
+
+def test_production_mapping_dependencies_are_present_without_dev_tools():
+    import tomllib
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    runtime = {dep.split("==")[0] for dep in project["dependencies"]}
+    assert {"networkx", "scipy"} <= runtime
+    dockerfile = (ROOT / "docker/Dockerfile").read_text()
+    assert "uv sync --locked --no-dev --no-install-project" in dockerfile

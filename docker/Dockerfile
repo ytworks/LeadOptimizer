@@ -13,7 +13,7 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/leadopt/env UV_COMPILE_BYTECODE=0 \
 COPY --from=ghcr.io/astral-sh/uv:0.12.23@sha256:61d393e44e249f2e4b526b6c7ddcecce245946826e608e11c93ad4f5bba55b21 /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock LICENSE ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-install-project \
+    uv sync --locked --no-dev --no-install-project \
  && mkdir -p /home/leadopt /licenses /work && chmod 1777 /home/leadopt /work \
  && cp /src/LICENSE /licenses/ankyra-LICENSE && cp LICENSE /licenses/leadopt-LICENSE
 COPY --from=mapper_src /src/fastmapper ./mapper/fastmapper
