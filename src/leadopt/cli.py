@@ -170,6 +170,13 @@ def _run(args, summary):
                 summary["artifacts"].update(
                     {"environment.json": "environment.json", "receptor.pdb": "receptor.pdb"}
                 )
+        except DiagnosticError as exc:
+            code = 2
+            summary.update(
+                status="invalid_environment", stop_reason="invalid_environment", error=str(exc)
+            )
+            summary["warnings"].append(str(exc))
+            runtime.emit("diagnostic_failed", reason=str(exc))
         except BudgetStop as exc:
             summary.update(status="completed", stop_reason=exc.reason)
         except KeyboardInterrupt:
@@ -236,8 +243,13 @@ def _main(args):
     )
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(f"{self.prog}: {message}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="leadopt", allow_abbrev=False)
+    parser = _Parser(prog="leadopt", allow_abbrev=False)
     commands = parser.add_subparsers(required=True, dest="command")
     for name in ["schema", "doctor", "run"]:
         cmd = commands.add_parser(name, allow_abbrev=False)
@@ -252,8 +264,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 help="CPU input checks and small RDKit preview only",
             )
             cmd.add_argument("--resume", action="store_true")
-    args = parser.parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    args = argparse.Namespace(command=next(iter(arguments), None), json="--json" in arguments)
     try:
+        args = parser.parse_args(arguments)
         with redirect_stdout(sys.stderr):
             code, data = _main(args)
     except (OSError, ValueError, ImportError) as exc:
