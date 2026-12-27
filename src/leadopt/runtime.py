@@ -1,0 +1,324 @@
+"""Stage-exclusive subprocesses with isolated output and resumable time budgets."""
+
+import fcntl
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from contextlib import suppress
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from leadopt.config import Config
+
+
+class DiagnosticError(EnvironmentError):
+    """No certified GPU execution path is available."""
+
+
+class BudgetStop(Exception):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _visible(inventory: str, count: int) -> tuple[list[str], str]:
+    devices, drivers = {}, set()
+    for line in inventory.splitlines():
+        if not line.strip():
+            continue
+        index, uid, driver = (s.strip() for s in line.split(","))
+        if (
+            not index.isdigit()
+            or not uid.startswith("GPU-")
+            or index in devices
+            or uid in devices.values()
+            or not re.fullmatch(r"\d+(?:\.\d+)+", driver)
+        ):
+            raise DiagnosticError("Invalid NVIDIA inventory")
+        devices[index] = uid
+        drivers.add(driver)
+    uuids = list(devices.values())
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is not None:
+        uuids = []
+        for token in mask.split(","):
+            token = token.strip()
+            matches = [
+                u
+                for i, u in devices.items()
+                if i == token or (token.startswith("GPU-") and u.startswith(token))
+            ]
+            if len(matches) != 1 or matches[0] in uuids:
+                raise DiagnosticError("Invalid or ambiguous CUDA_VISIBLE_DEVICES")
+            uuids.append(matches[0])
+    if len(uuids) < count:
+        raise DiagnosticError(f"Expected {count} visible GPUs, found {len(uuids)}")
+    if len(drivers) != 1:
+        raise DiagnosticError("Inconsistent NVIDIA driver versions")
+    return uuids[:count], drivers.pop()
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt("SIGTERM")
+
+
+class Runtime:
+    def __init__(self, out: Path, config: Config):
+        self.out = out.resolve()
+        self.config = config
+        self._state = self.out / "runtime.json"
+        self._uuids = []
+        self._account = {"gpu_hours": 0.0, "wall_hours": 0.0}
+        self._start = None
+        self._slots = 0
+        self._previous = None
+
+    def __enter__(self):
+        try:
+            (self.out / "logs").mkdir(parents=True, exist_ok=True)
+            lock = (self.out / ".runtime.lock").open("a")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if self._state.exists():
+                    usage = json.loads(self._state.read_text())
+                    for key in self._account:
+                        value = float(usage[key])
+                        if not math.isfinite(value) or value < 0:
+                            raise ValueError("Invalid recorded usage")
+                        self._account[key] = value
+                self._start = time.monotonic()
+                self._lock = lock
+                if threading.current_thread() is threading.main_thread():
+                    self._previous = signal.signal(signal.SIGTERM, _interrupt)
+                return self
+            except BaseException:
+                lock.close()
+                raise
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise DiagnosticError(f"Cannot open or lock {self.out}: {exc}") from exc
+
+    def __exit__(self, *args):
+        try:
+            self._save()
+            self._start = None
+        finally:
+            if self._previous is not None:
+                signal.signal(signal.SIGTERM, self._previous)
+            self._lock.close()
+
+    def usage(self) -> dict:
+        elapsed = 0 if self._start is None else (time.monotonic() - self._start) / 3600
+        return {
+            "gpu_hours": self._account["gpu_hours"] + elapsed * self._slots,
+            "wall_hours": self._account["wall_hours"] + elapsed,
+        }
+
+    def _save(self):
+        now = time.monotonic()
+        elapsed = (now - self._start) / 3600
+        self._account["wall_hours"] += elapsed
+        self._account["gpu_hours"] += elapsed * self._slots
+        self._start = now
+        tmp = self._state.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._account, allow_nan=False) + "\n")
+        tmp.replace(self._state)
+
+    def _remaining(self):
+        return {
+            key: None
+            if (cap := getattr(self.config.budget, "max_" + key)) is None
+            else max(0.0, cap - value)
+            for key, value in self.usage().items()
+        }
+
+    def emit(self, stage: str, **kwargs):
+        event = {
+            "stage": stage,
+            "time": datetime.now(UTC).isoformat(),
+            "remaining": self._remaining(),
+            "eta_seconds": None,
+        }
+        event.update(kwargs)
+        line = json.dumps(event, ensure_ascii=False, allow_nan=False, default=str)
+        with (self.out / "events.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(line + "\n")
+        print(line, file=sys.stderr, flush=True)
+
+    def _deadline(self, gpus):
+        limits = []
+        for key, remaining in self._remaining().items():
+            rate = gpus if key == "gpu_hours" else 1
+            if remaining is not None and rate:
+                limits.append((3600 * remaining / rate, "max_" + key))
+        return min(limits, default=(math.inf, ""))
+
+    def check(self, gpus: int = 0):
+        seconds, reason = self._deadline(gpus)
+        if seconds <= 0:
+            raise BudgetStop(reason)
+
+    def _wait(self, process, stage):
+        remaining, reason = self._deadline(self._slots)
+        # Allow the RBFE supervisor to drain its workers before the hard deadline.
+        grace = min(60 if stage == "rbfe" else 5, remaining * 0.1)
+        stop = time.monotonic() + remaining - grace
+        try:
+            while process.poll() is None:
+                seconds = stop - time.monotonic()
+                if seconds <= 0:
+                    raise BudgetStop(reason)
+                try:
+                    process.wait(timeout=min(15, seconds))
+                except subprocess.TimeoutExpired:
+                    self._save()
+                    self.emit(stage, status="running", usage=self.usage())
+        except BaseException:
+            if process.poll() is None:
+                with suppress(ProcessLookupError):
+                    if stage == "rbfe":
+                        process.terminate()
+                    else:
+                        os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=grace)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+            raise
+
+    def __call__(
+        self, argv: list[str], *, cwd: Path, stage: str, gpus: int
+    ) -> subprocess.CompletedProcess[str]:
+        if not 0 <= gpus <= len(self._uuids):
+            raise DiagnosticError("Requested GPUs exceed the diagnosed inventory")
+        self.check(gpus)
+        devices = self._uuids[:gpus]
+        workers = self.config.resources.cpu_workers
+        if workers == "auto":
+            workers = (
+                len(os.sched_getaffinity(0))
+                if hasattr(os, "sched_getaffinity")
+                else os.cpu_count() or 1
+            )
+        threads = str(workers) if not gpus else "1"
+        env = dict(
+            os.environ,
+            CUDA_VISIBLE_DEVICES=",".join(devices),
+            CUDA_DEVICE_ORDER="PCI_BUS_ID",
+            OMP_NUM_THREADS=threads,
+            OPENBLAS_NUM_THREADS=threads,
+            MKL_NUM_THREADS=threads,
+            OPENMM_CPU_THREADS=threads,
+            RDK_USE_LEGACY_STEREO_PERCEPTION="1",
+        )
+        prefix = self.out / "logs" / uuid4().hex
+        stdout, stderr = prefix.with_suffix(".stdout"), prefix.with_suffix(".stderr")
+        self.emit(
+            stage,
+            status="starting",
+            argv=argv,
+            logical_gpus=dict(enumerate(devices)),
+            stdout=str(stdout.relative_to(self.out)),
+            stderr=str(stderr.relative_to(self.out)),
+        )
+        self._save()
+        started = self._start
+        self._slots = gpus
+        try:
+            with stdout.open("xb") as out, stderr.open("xb") as err:
+                process = subprocess.Popen(
+                    argv,
+                    cwd=cwd,
+                    env=env,
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=err,
+                )
+                self._wait(process, stage)
+        except BaseException as exc:
+            self.emit(stage, status="stopped", reason=str(exc))
+            raise
+        finally:
+            self._save()
+            self._slots = 0
+        result = subprocess.CompletedProcess(
+            argv,
+            process.returncode,
+            stdout.read_text(encoding="utf-8", errors="replace"),
+            stderr.read_text(encoding="utf-8", errors="replace"),
+        )
+        self.emit(
+            stage,
+            status="failed" if result.returncode else "completed",
+            returncode=result.returncode,
+            elapsed_seconds=self._start - started,
+            allocated_gpu_hours=(self._start - started) * gpus / 3600,
+            usage=self.usage(),
+        )
+        result.check_returncode()
+        return result
+
+    def diagnose(self) -> dict:
+        if self.config.generation.provider != "rdkit_local":
+            raise DiagnosticError("FLOWR.ROOT weights and runner are unavailable")
+        self._uuids = []
+        try:
+            disk = shutil.disk_usage(self.out).free
+            shm = shutil.disk_usage("/dev/shm").free
+            if disk < 2**30 or shm < 2**30:
+                raise DiagnosticError(
+                    f"Insufficient free space (results={disk}, /dev/shm={shm}); use --shm-size=16g"
+                )
+            with TemporaryDirectory(dir=self.out) as tmp:
+                (Path(tmp) / "probe").write_text("ok")
+            inventory = self(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=index,uuid,driver_version",
+                    "--format=csv,noheader,nounits",
+                ],
+                cwd=self.out,
+                stage="inventory",
+                gpus=0,
+            )
+            self._uuids, driver = _visible(inventory.stdout, self.config.resources.gpu_count)
+            doctor = self(
+                ["ankyra", "doctor", "--json"], cwd=self.out, stage="ankyra_doctor", gpus=1
+            )
+            report = json.loads(doctor.stdout)
+            if (
+                not isinstance(report, dict)
+                or report.get("ok", True) is not True
+                or report["capabilities"]["unidock2"] is not True
+            ):
+                raise DiagnosticError("Uni-Dock2 unavailable")
+            probe = self(["cufep", "check-env"], cwd=self.out, stage="cufep_check", gpus=1)
+            if not re.search(
+                r"^cuPotential on GPU 0: OK(?:\s|$)", probe.stdout, flags=re.MULTILINE
+            ):
+                raise DiagnosticError("cuPotential on GPU 0 did not pass check-env")
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
+            self._uuids = []
+            raise DiagnosticError(f"GPU diagnostic failed: {exc}") from exc
+        return {
+            "gpu_uuids": self._uuids.copy(),
+            "driver_version": driver,
+            "cuda_version": report.get("cuda_version"),
+            "disk_free_bytes": disk,
+            "shm_free_bytes": shm,
+            "docking": "unidock2",
+            "backend": "cupotential",
+            "generator": "rdkit_local",
+            "weights": [],
+        }
