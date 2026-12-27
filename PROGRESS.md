@@ -6,12 +6,16 @@ Build a single-run GPU CLI for lead optimization from a receptor PDB, one posed
 ligand SDF and a constraints YAML. Use RDKit, ankyra, FastMapper and cuFEP.
 Require parent-relative RBFE improvement for promotion and seed-relative
 improvement plus all final constraints for the cross-generation shortlist.
-Dock every valid generated proposal, stopping generation at the global
-evaluation budget. Write all, selected and FEP-executed CSVs per generation.
+Screen generated proposals before docking and dock only survivors. Stop
+generation at the global evaluation budget. Write all, selected and
+FEP-executed CSVs per generation, retaining every screened proposal and reason.
 
 ## Current Status
 
-[Pre-docking screening](docs/plans/2026-12-27-predock-screening.md) is in progress.
+[Pre-docking screening](docs/plans/2026-12-27-predock-screening.md) is enabled
+by default. Candidate and intermediate rejections never start docking or MD.
+Verified with CPU tests, a 12-proposal TYK2 preview, mocked engine calls and
+legacy benchmark replay. This change has not been run on GPUs.
 
 The [follow-up review](docs/plans/2026-12-27-implementation-review.md) is complete.
 The one-GPU check used four TYK2 proposals and a parent control. The accepted
@@ -28,7 +32,7 @@ new MD. Native preflight validated a separate two-edge intermediate route.
 All four FLOWR.ROOT modes ran on CUDA. Hybrid mode docked 24 proposals and
 stopped at the configured time budget before MD.
 
-The CPU suite passed 527 tests. It covers cycle quarantine, an independent
+The CPU suite passed 599 tests. It covers cycle quarantine, an independent
 verification edge, sparse generator recovery and parallel CSV equivalence.
 The 1/2/4 GPU docking pilot compared 512 proposals per layout. The user
 requested small development tests. We stopped the optional 30,000-candidate
@@ -43,6 +47,13 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Exclude screened molecules from docking
+
+Completed [screening](docs/plans/2026-12-27-predock-screening.md). Preserve
+original proposal IDs and per-rule reasons in CSV. Keep only admitted IDs in
+the execution ledger across retries and release empty batches with controls.
+The CPU suite passed 599 tests with four environment-specific skips.
 
 ### 2026-12-27 — Start screening before docking
 

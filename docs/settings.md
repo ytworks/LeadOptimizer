@@ -39,6 +39,34 @@
   終了目標は最終候補のシード比に同じ保守幅を加えた値で判定する。
   マッピングの `min_improvement` は変換品質の改善幅を指定する。
 
+## ドッキング前の除外条件
+
+`predock_filter.enabled` の既定値は `true`。以下の有効な判定のうち一つでも
+一致すれば、その分子はドッキング、変換設計、親への昇格、最終候補から外れる。
+全件が除外されても条件は緩和しない。シードと対照はこの検査の対象外。
+仮想中間体はドッキング予約前に判定し、除外理由はイベントに残す。
+
+| キー | 除外条件 |
+|---|---|
+| `max_ring_size` | RDKit の環を構成する原子数が上限を超える。既定は 8 員環以上を除外 |
+| `charged` | 反対符号の隣接原子がない −1 の原子、またはその条件で暗黙の水素を持つ +1 の原子 |
+| `unstable_rings` | 3・4 員環の原子間に二重・三重・芳香族結合がある |
+| `quaternary` | 脂肪族炭素が C、N、O、S のいずれか 4 原子と単結合する |
+| `imine` | C=N 結合を含む |
+| `unstable_structure` | ハロゲン、連続するヘテロ原子、多重結合、環の組合せなどの構造アラートに一致。Br を含む分子も該当 |
+| `bredt_rule` | 環の共有経路の端点での多重結合・芳香族結合、孤立した不飽和の環接合部、指定した芳香環の橋かけ構造 |
+| `sulfur_cation` | 形式電荷 +1 の硫黄と隣接原子の電荷合計が 0 以外。複数ある場合は原子順で最後の +1 の硫黄で判定 |
+| `max_bridgeheads` | RDKit の橋頭原子数が上限を超える。既定は 3 個以上を除外 |
+| `unstable_sulfur` | ケクレ化し水素を付加したコピー上で、硫黄の電荷、結合種・本数、相手原子が許容条件から外れる |
+| `exclude_pains` | RDKit の PAINS に一致。既定は無効。最終選抜時の `structural_filters.pains` と独立 |
+| `minimums` | 指定した 13 物性のいずれかが個別の下限未満または非有限。既定は空。例は `{mw: 200, qed: 0.45}` |
+
+二つの上限の無効化には `null` を使う。重複して一致する条件は全て記録する。
+例えば C=N は `imine` と `unstable_structure` の両方に該当し得る。
+構造アラートは探索範囲を絞るための規則であり、実測した安定性や毒性を示すものではない。
+`enabled: false` にしても、使用可能な元素、正味電荷 0、固定部分、禁止 SMARTS など
+生成時の基本条件は引き続き適用される。
+
 D は [rdMolDescriptors](https://www.rdkit.org/docs/source/rdkit.Chem.rdMolDescriptors.html)
 を示す。関数の詳細は [Descriptors](https://www.rdkit.org/docs/source/rdkit.Chem.Descriptors.html)、
 [Crippen](https://www.rdkit.org/docs/source/rdkit.Chem.Crippen.html)、

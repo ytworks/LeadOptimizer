@@ -66,6 +66,27 @@ generation:
 固定部 RMSD が上限を超えたポーズを除外します。上限は各世代でシードを基準に
 適用します。未指定の既定設定では親ごとに共通部分を判定します。
 
+## ドッキング前に候補を絞る
+
+`predock_filter` は既定で有効です。RDKit、FLOWR.ROOT、混合生成と再生成に
+共通の条件を適用します。仮想中間体も検査し、親対照はそのまま残します。
+大きな環、局所電荷、不安定な小員環、四置換炭素、イミン、構造アラート、
+橋頭部と硫黄の結合状態を調べます。[各条件の説明](docs/settings.md#ドッキング前の除外条件)
+と [全設定例](examples/leadopt.example.yaml) を参照してください。
+
+分子量 200 Da 未満と PAINS 一致も除外する場合は、既存の設定欄を次のように編集します。
+
+```yaml
+predock_filter:
+  enabled: true
+  minimums: {mw: 200}
+  exclude_pains: true
+```
+
+通常の `properties.final` や `target` から外れただけでは除外しません。
+事前除外を無効にする場合は `predock_filter.enabled: false` を設定します。
+RDKit 生成では `--dry-run` の `preview.csv` で事前に理由を確認できます。
+
 ## YAML を検査する
 
 [全項目の既定値・単位・許容範囲](docs/settings.md) は製品と同じスキーマから生成し、
@@ -93,7 +114,7 @@ uv sync --locked
 | `generation.proposals_per_parent` | 30,000 | 1 親の新規構造数 |
 | `generation.max_attempts_per_parent` | 240,000 | 1 親の試行上限。重複や不適合も含む |
 | `generation.resample_proposals_per_parent` | 128 | 昇格ゼロ時の追加生成用に親の配分内で確保する件数 |
-| `docking.max_candidates_per_parent` | 128 | 全件ドッキングの 1 バッチの候補数。対照は別途 1 件 |
+| `docking.max_candidates_per_parent` | 128 | 1 バッチの候補上限。1 件以上通過したときだけ対照を追加 |
 | `docking.shortlist_per_parent` | 12 | 各親の全バッチからマッピングに進める件数 |
 | `rbfe.max_new_endpoints_per_generation` | 6 | 全親の新規終点数。初回 5 件と予備 1 件 |
 | `rbfe.reserved_repair_edges_per_generation` | 2 | 補修・閉路・再検証の優先枠 |
@@ -114,12 +135,16 @@ uv sync --locked
 
 | ファイル | 行の範囲 |
 |---|---|
-| `all.csv` | 生成した全候補。ドッキング失敗や物性未達も保持 |
+| `all.csv` | 生成した全候補。事前除外、ドッキング失敗、物性未達も保持 |
 | `selected.csv` | 次世代の親に採用済み、または最新の最終候補。両方を満たす場合も 1 行 |
 | `fep.csv` | 新たに FEP を実行した候補。失敗・保留も含み、過去の結果を再利用しただけの候補は除外 |
 
 3 ファイルは同じ列を持ちます。立体込み SMILES、13 物性、各違反量、親・系列・ポーズ ID、
 採用ポーズのドッキング得点、親比とシード比の ΔΔG・SE（kcal/mol）、品質状態を収録します。
+`predock_filtered=1` はドッキング前の除外です。`filter_reasons` に該当条件を
+JSON 配列で残し、ドッキング得点と FEP の計算値は空欄とします。
+除外した分子は生成件数に含め、ドッキングと FEP の予算には計上しません。
+再生成を含めた世代の全件が除外された場合は `all_filtered` で正常終了します。
 `docking_poses` は入力との対応を照合できた全ポーズの番号、SDF レコード番号、
 得点、棄却理由を JSON 配列で保持します。`raw_best_docking_score` は検査前の最低値です。
 `docking_score` は検査を通ったポーズの最低値で、全ポーズ棄却時は空欄です。
