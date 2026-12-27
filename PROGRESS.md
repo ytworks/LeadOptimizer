@@ -14,6 +14,10 @@ seeds. Keep the generation's original parent for docking and RBFE.
 
 ## Current Status
 
+[Rescue follow-up](docs/plans/2026-12-27-rescue-followup.md) is in progress.
+Four reported failures and a stale deferred route can affect replay and
+accounting. Verification will use existing TYK2 data without new MD.
+
 [Mapping rescue and the BioHop review](docs/plans/2026-12-27-mapping-rescue.md)
 are complete. Image 4bee5cd rescued all four archived TYK2 poses through
 two existing candidates and one docked FastMapper intermediate. All seven
@@ -27,12 +31,8 @@ with six skips. Docker passed 105 focused and 11 historical replay tests.
 No large run or second production network was started.
 
 [BioHop integration](docs/plans/2026-12-27-biohop.md) supports fixed cores,
-direct products and descendants under shared limits. Each stereo mode passed
-758 CPU tests with six skips. On eight GPUs, 0d1b661 docked 24 TYK2 proposals
-and one control. Four preflight element mismatches left the run partial.
-One alternative passed both legs and QC but failed the improvement gate.
-Resume preserved all candidate tables and the single MD charge. The rebuilt
-0c7b4c5 image passed fixed-core previews and read-only Docker replay.
+direct products and descendants. The original one-edge pilot exposed
+four element mismatches. Image 0c7b4c5 passed fixed-core preview and replay.
 Its hybrid build ran FLOWR.ROOT on CUDA for the template and two replacements,
 docked 16 proposals plus a control and stopped before MD at the wall budget.
 The inventory check verified 14 license and notice files. BioHop has no
@@ -40,10 +40,7 @@ full-scale or multi-generation production run yet.
 
 [Follow-up fixes](docs/plans/2026-12-27-review-recovery.md) recover pending
 CPU analysis after GPU exhaustion, reconsider paths when their actual edge
-allowance grows and preserve verified outputs on early exit. Each stereo
-mode passed 705 CPU tests with six skips. Docker passed 60 checks with the
-updated source, including read-only replay of one and two generations and
-a 512-proposal docking run. No new GPU work or production build in this round.
+allowance grows and preserve verified outputs on early exit.
 
 The [post-review GPU test](docs/plans/2026-12-27-reviewed-gpu-smoke.md)
 completed on eight GPUs. The 7bc98cb image docked 12 TYK2 proposals and a
@@ -92,6 +89,11 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Start rescue follow-up
+
+[PR #2 follow-up](docs/plans/2026-12-27-rescue-followup.md) covers stale
+routing decisions, CPU analysis recovery, screening counts and helper poses.
 
 ### 2026-12-27 — Complete the four-candidate GPU rescue
 
