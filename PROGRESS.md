@@ -12,6 +12,10 @@ FEP-executed CSVs per generation, retaining every screened proposal and reason.
 
 ## Current Status
 
+The [post-review GPU test](docs/plans/2026-12-27-reviewed-gpu-smoke.md)
+is running on a separate build of 7bc98cb. Check a production edge on eight
+GPUs and read-only replay without installing test tools in the runtime image.
+
 [PR #2 fixes](docs/plans/2026-12-27-pr2-review.md) address all 21 inline findings
 against f727569. Both RDKit stereo modes passed 674 local CPU tests each, with
 five skips for CUDA or complete GPU recordings. The Docker tools stage passed
@@ -54,6 +58,11 @@ unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
 
+### 2026-12-27 — Start the post-review GPU test
+
+Rebuild the [reviewed image](docs/plans/2026-12-27-reviewed-gpu-smoke.md)
+and verify the three-input run, resume and offline replay.
+
 ### 2026-12-27 — Address all 21 PR review findings
 
 The [review fixes](docs/plans/2026-12-27-pr2-review.md) preserve stereo and
@@ -77,42 +86,3 @@ The CPU suite passed 599 tests with four environment-specific skips.
 
 The [screening plan](docs/plans/2026-12-27-predock-screening.md) keeps rejected
 proposals visible while reserving GPU work for eligible inputs.
-
-### 2026-12-27 — Verify fixed cores and correct accounting and QC
-
-The [review](docs/plans/2026-12-27-implementation-review.md) fixed symmetric
-ring ordering, partial stereochemistry, bridge allocation, protocol checks,
-FEP admission records, recovery and budget enforcement. Separate CSVs record
-excluded scaffold edits. The Docker checks mounted the reviewed source
-read-only over the existing image. No new MD or full-scale campaign ran.
-
-### 2026-12-27 — Review the implementation against the agreed search behavior
-
-Started a [small-fixture review](docs/plans/2026-12-27-implementation-review.md)
-to check edge cases and interactions across the engine boundaries.
-
-### 2026-12-27 — Finish integration and keep development runs small
-
-Completed the [implementation](docs/plans/2026-12-27-lead-optimization.md)
-with a checked SDF reader, independent cycle rechecks and resume coverage.
-The [docking harness](docs/gpu-benchmarks.md) now defaults to at most 128
-proposals per layout. The 12-proposal smoke test preserves MD settings.
-
-### 2026-12-27 — Complete a two-generation search and verify its outputs
-
-[Both TYK2 edges](docs/engine-contracts.md) passed QC. The second candidate
-lost affinity against its actual generating parent. The offline replay
-checked both generations without repeating docking or MD. The build produced
-an SPDX inventory and checked 13 license and notice files.
-
-### 2026-12-27 — Check the intermediate route and retain the original decision
-
-Extended the [evidence tests](docs/engine-contracts.md) for two generations
-and a two-edge intermediate route. Generation exports preserve the original
-promotion estimate and the route used to evaluate the endpoint.
-
-### 2026-12-27 — Start remaining GPU and release checks
-
-Extended the [active plan](docs/plans/2026-12-27-lead-optimization.md) for
-multi-generation validation, docking at scale, optional generation and
-release checks. Keep GPU validation separate from distribution.
