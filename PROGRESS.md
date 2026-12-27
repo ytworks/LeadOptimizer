@@ -14,10 +14,12 @@ seeds. Keep the generation's original parent for docking and RBFE.
 
 ## Current Status
 
-[Preflight recovery](docs/plans/2026-12-27-preflight-helpers.md) is complete.
-Unused bridges retain their priority. Retried endpoints keep their bridge
-poses without promoting helpers. Both stereo modes passed 866 tests each
-including the separate TYK2 planning check. Six opt-in checks remain unrun.
+[Retry budget checks](docs/plans/2026-12-27-retry-budget.md) now restrict
+recovery to queued endpoints and their bridges after redistribution.
+Both stereo modes passed 870 tests each with six opt-in checks skipped.
+
+[Preflight recovery](docs/plans/2026-12-27-preflight-helpers.md) preserves
+the priority of unused bridges and the roles of retried endpoints.
 
 [Rescue follow-up](docs/plans/2026-12-27-rescue-followup.md) cleared stale
 decisions, unblocked CPU analysis and fixed screening counts and pose checks.
@@ -92,6 +94,17 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Recheck prepared routes against the remaining budget
+
+Four [three-parent cases](docs/plans/2026-12-27-retry-budget.md) verified
+normal fallback and partial recovery after the budget fell from four edges
+to two. No stale target was submitted. The tests used simulated admissions.
+
+### 2026-12-27 — Reproduce a stale retry after redistribution
+
+The [retry plan](docs/plans/2026-12-27-retry-budget.md) covers the case
+where the queue shrinks after another parent spends the shared budget.
 
 ### 2026-12-27 — Recover prepared routes with their shortlisted bridges
 

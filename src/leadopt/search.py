@@ -104,11 +104,14 @@ def _requeue(queue, targets, records):
     return pending
 
 
-def _recovery_helpers(job, survivors, queue, records):
-    """Keep unused shortlist poses in priority order. Virtual nodes have no queue entry."""
-    bridges = {k for target in survivors for k in job.paths[target][1:-1]}
-    bridges.difference_update(job.endpoints)
-    return tuple(k for k in queue if k in bridges and _unattempted(records[k]))
+def _recovery_candidates(paths, queue, records):
+    """Another parent may have spent the surplus since these paths passed preflight."""
+    targets = tuple(k for k in paths if k in queue)
+    if not targets:
+        return (), ()
+    bridges = {k for target in targets for k in paths[target][1:-1]} - paths.keys()
+    helpers = tuple(k for k in queue if k in bridges and _unattempted(records[k]))
+    return targets, helpers
 
 
 class Search:
@@ -750,7 +753,7 @@ class Search:
                 work = self.out / "networks" / f"g{n:04d}-{wave}-{round_no:03d}-{pid}"
                 # A failed multi-edge preflight can still identify complete paths.
                 # Rebuild those once in isolation, with no optional new closures.
-                recovering, helpers = retry.pop(pid, ((), ()))
+                recovering, helpers = _recovery_candidates(retry.pop(pid, {}), queue, records)
                 targets = recovering or tuple(queue)
                 if recovering:
                     limit = min(limit, len(recovering))
@@ -857,7 +860,7 @@ class Search:
                 elif not recovering and (survivors := surviving_endpoints(job)):
                     pending = _requeue(queue, survivors, records)
                     if pending:
-                        retry[pid] = pending, _recovery_helpers(job, pending, queue, records)
+                        retry[pid] = {k: job.paths[k] for k in pending}
                         self.runtime.emit("preparation_replan", endpoints=pending, parent=pid)
             round_no += 1
 

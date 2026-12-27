@@ -1,5 +1,6 @@
 """A fair first pass must leave room to reconsider initially unaffordable paths."""
 
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
@@ -220,6 +221,75 @@ def test_deferred_candidates_recheck_after_another_parent_spends_edges(tmp_path,
     controller._compute = lambda *args: True
     controller._evaluate(1, parents, records, queues, "first", 3, 3)
     assert attempts == [("A", 1), ("B", 2), ("C", 3), ("A", 3)]
+
+
+@pytest.mark.parametrize("outcome", ["no_path", "ordinary", "shared", "separate"])
+def test_retry_tracks_current_queue_after_another_parent_spends_edges(
+    tmp_path, monkeypatch, outcome
+):
+    controller, parents, records, _ = _two_parents(tmp_path)
+    parents["P"] = search.Parent("P", None, (), "P")
+    partial = outcome in {"shared", "separate"}
+    queues = {"A": list("CXEI" if partial else "CXDI"), "B": list("YZ"), "P": ["W"]}
+    for pid, names in queues.items():
+        for k in names:
+            records[k] = GenerationRecord(Candidate(k, k, pid, 1, pid, None), k, "b", -8)
+    retries, charges = [], []
+
+    def job(paths, **rejected):
+        edges = {pair for path in paths.values() for pair in pairwise(path)}
+        return SimpleNamespace(endpoints=tuple(paths), paths=paths, edges=edges, rejected=rejected)
+
+    def plan(work, *, parent_id, candidates, max_edges, helper_only, max_closures, **kwargs):
+        if parent_id == "P":
+            return None
+        if "X" in candidates or "Y" in candidates:
+            # C precedes X and had two edges available. D, E and I had only one.
+            k = "X" if parent_id == "A" else "Y"
+            deferred = {name: "insufficient_path_budget" for name in candidates if name != k}
+            return job({k: (parent_id, k)}, **deferred)
+        if parent_id == "B":
+            return job({"Z": ("B", "V", "Z")})
+        if max_edges == 4:
+            paths = {"C": ("A", "I", "C")}
+            if partial:
+                paths["E"] = ("A", "I", "E") if outcome == "shared" else ("A", "E")
+                planned = job(paths, I="intermediate_only")
+                planned.edges.add(("C", "E"))  # Only the optional closure fails.
+                return planned
+            return job({**paths, "D": ("A", "D")}, I="intermediate_only")
+        # B has spent two of the four edges. C is no longer eligible.
+        retries.append((tuple(candidates), helper_only, max_closures, max_edges))
+        if outcome == "no_path":
+            return None
+        if "E" in candidates and "I" in helper_only:
+            return job({"E": ("A", "I", "E")}, I="intermediate_only")
+        return job({k: ("A", k) for k in candidates if k not in helper_only})
+
+    def compute(planned, *args):
+        if "C" in planned.endpoints:
+            return False
+        charges.append((planned.endpoints, len(planned.edges)))
+        return True
+
+    monkeypatch.setattr(search.native, "plan", plan)
+    monkeypatch.setattr(
+        search, "surviving_endpoints", lambda job: tuple(k for k in job.paths if k != "D")
+    )
+    controller._compute = compute
+    controller._evaluate(1, parents, records, queues, "first", 6, 6)
+
+    ordinary = (("I",), frozenset(), 1, 2)
+    if outcome == "shared":
+        assert retries == [(("E", "I"), {"I"}, 0, 2)]
+    elif outcome == "separate":
+        assert retries == [(("E",), frozenset(), 0, 2)]
+    else:
+        assert retries == [ordinary]
+    expected = [(("X",), 1), (("Y",), 1), (("Z",), 2)]
+    if outcome != "no_path":
+        expected.append((("E",) if partial else ("I",), 2 if outcome == "shared" else 1))
+    assert charges == expected
 
 
 def test_deferred_targets_can_still_share_one_intermediate(tmp_path, monkeypatch):
