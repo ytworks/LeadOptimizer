@@ -1,23 +1,28 @@
 """Deterministic generation barriers. No engine produces a promotion decision."""
 
 import base64
+import sqlite3
 import subprocess
+from contextlib import closing
 from dataclasses import asdict, dataclass, replace
-from itertools import islice, pairwise
+from itertools import pairwise
 from math import ceil
 from pathlib import Path
 
 from rdkit import Chem
 
 from leadopt.adapters import docking, native
+from leadopt.adapters.ankyra import DockingScore
+from leadopt.adapters.results import QCReport
 from leadopt.allocation import fep_limits, reserve_generation
 from leadopt.artifacts import publish
 from leadopt.chemistry.generate import canonical, generate
 from leadopt.docking_budget import DockingBudget
-from leadopt.generation import finish_generation
-from leadopt.generation_csv import GenerationRecord
+from leadopt.generation import GenerationResult, finish_generation
+from leadopt.generation_csv import GenerationRecord, write_generation_csv
 from leadopt.network import fit_network
-from leadopt.selection import Candidate, next_templates
+from leadopt.runtime import BudgetStop
+from leadopt.selection import Candidate, final_candidates, next_templates
 from leadopt.shortlist import shortlist
 from leadopt.state import State, key
 
@@ -36,10 +41,12 @@ def _number(seed, *parts):
 
 def _encode(result):
     pose = result.pose
+    raw = [asdict(item) for item in result.raw_docking]
     if pose is None:
-        return {"reason": ",".join(result.reasons) or "no_pose"}
+        return {"reason": ",".join(result.reasons) or "no_pose", "raw": raw}
     return {
         "score": pose.score,
+        "raw": raw,
         "coordinates": base64.b64encode(pose.mol.ToBinary()).decode("ascii"),
         "source": str(pose.source_path),
         "record": pose.record_index,
@@ -152,7 +159,7 @@ class Search:
             return _pose(data[name])
         return None
 
-    def _generate(self, generation, parents, resample):
+    def _generate(self, generation, parents, resample, records):
         cfg = self.config
         batches = reserve_generation(
             cfg, self.budget, generation=generation, parents=list(parents), resample=resample
@@ -169,18 +176,27 @@ class Search:
                 limit=total,
                 max_attempts=cfg.generation.max_attempts_per_parent - self.attempts[pid],
             )
-        records = {}
         sites, controls = {}, {}
         for batch in batches:
             pid = batch.parent_pose_id
             parent = parents[pid]
-            proposals = list(islice(streams[pid], len(batch.proposal_ids)))
-            keys = self.budget.trim(batch.batch_id, len(proposals))
-            if not proposals:
+            proposed = {}
+            # Keep every proposal even if the generator or its docking process is interrupted.
+            for name, item in zip(batch.proposal_ids, streams[pid], strict=False):
+                structure = "S" + key(item.smiles)[:24]
+                candidate = Candidate(
+                    structure, "", pid, generation, parent.lineage or structure, item.mol
+                )
+                records[name] = GenerationRecord(
+                    candidate, name, batch.batch_id, None, "docking_incomplete"
+                )
+                proposed[name] = item
+                self.attempts[pid] = self.offsets[pid] + item.attempt
+            if self.budget.trim(batch.batch_id, len(proposed)) != tuple(proposed):
+                raise ValueError("Generated IDs differ from reserved slots")
+            if not proposed:
                 continue
-            self.attempts[pid] = self.offsets[pid] + proposals[-1].attempt
-            self.seen.update(item.smiles for item in proposals)
-            proposed = dict(zip(keys, proposals, strict=True))
+            self.seen.update(item.smiles for item in proposed.values())
             cores = {k: v.fixed for k, v in proposed.items()}
             self.cores.update(cores)
             data = self._dock(
@@ -199,23 +215,17 @@ class Search:
                 )
             for name, item in proposed.items():
                 row = data[name]
-                valid = "score" in row
-                structure = "S" + key(item.smiles)[:24]
-                c = Candidate(
-                    structure,
-                    name if valid else "",
-                    pid,
-                    generation,
-                    parent.lineage or structure,
-                    _pose(row) if valid else item.mol,
-                )
+                candidate = records[name].candidate
+                if "score" in row:
+                    candidate = replace(candidate, pose_id=name, mol=_pose(row))
                 sites[name] = item.site
                 records[name] = GenerationRecord(
-                    c,
+                    candidate,
                     name,
                     batch.batch_id,
                     row.get("score"),
                     row.get("reason", ""),
+                    raw_docking=tuple(DockingScore(**score) for score in row.get("raw", [])),
                     fep_reason="not_shortlisted" if "score" in control else "invalid_control",
                 )
             self.runtime.emit(
@@ -227,12 +237,25 @@ class Search:
             )
         queues = {}
         for pid, parent in parents.items():
-            group = [r for r in records.values() if r.candidate.parent_pose_id == pid]
+            group = [records[k] for k in sites if records[k].candidate.parent_pose_id == pid]
             queues[pid] = shortlist(
                 group, parent=parent.mol, controls=controls, sites=sites, config=cfg
             )
         self.offsets = self.attempts.copy()
-        return records, queues
+        return queues
+
+    def _admitted(self, job, generation):
+        # The signal can arrive just after commit, or during analysis on resume
+        # when native.execute no longer calls reserve. Read the durable decision.
+        with closing(sqlite3.connect(self.db.path)) as db:
+            return all(
+                db.execute(
+                    "SELECT generation, a, b, manifest, protocol FROM calculations WHERE id = ?",
+                    (calc,),
+                ).fetchone()
+                == (generation, a, b, job.manifest_sha256, self.protocol)
+                for calc, (a, b) in job.calculations.items()
+            )
 
     def _compute(self, job, generation, records):
         # Replaying an existing production marker never incurs a second charge.
@@ -251,16 +274,28 @@ class Search:
             report = native.execute(
                 job, config=self.config, protocol=self.protocol, run=self.runtime, reserve=reserve
             )
+        except (BudgetStop, KeyboardInterrupt):
+            if self._admitted(job, generation):
+                incomplete = QCReport((), {k: ("incomplete",) for k in job.calculations})
+                self._record(job, generation, records, incomplete)
+            else:
+                for target in job.endpoints:
+                    records[target] = replace(records[target], fep_reason="not_admitted")
+            raise
         except native.PreparationError as exc:
             self.runtime.emit("preparation_rejected", reason=str(exc), endpoints=job.endpoints)
             for target in job.endpoints:
                 records[target] = replace(records[target], fep_reason="preparation_rejected")
             return False
         except subprocess.CalledProcessError as exc:
-            from leadopt.adapters.results import QCReport
-
             self.errors.append(f"MD or analysis failed: {job.work.name} ({exc.returncode})")
             report = QCReport((), {k: ("execution_failed",) for k in job.calculations})
+        if error := getattr(report, "execution_error", None):
+            self.errors.append(error)
+        self._record(job, generation, records, report)
+        return True
+
+    def _record(self, job, generation, records, report):
         self.poses.update(job.poses)
         self.observations.extend(report.observations)
         passed = {obs.calculation_id: obs for obs in report.observations}
@@ -288,7 +323,6 @@ class Search:
                 fep_attempt_ids=ids,
                 fep_reason=",".join(reasons),
             )
-        return True
 
     def _evaluate(self, n, parents, records, queues, wave, endpoints, edges):
         """Redistribute spare slots, keeping the parent of each proposal fixed."""
@@ -336,14 +370,14 @@ class Search:
             [r.candidate for r in records.values() if r.fep_attempt_ids], self._fit(), self.config
         )
 
-    def generation(self, n, parents):
+    def _explore(self, n, parents, records):
         self.attempts = dict.fromkeys(parents, 0)
         self.offsets = self.attempts.copy()
         self.cores = {}
         cfg = self.config
         limits = fep_limits(cfg, remaining_edges=cfg.budget.max_rbfe_edges_total - len(self.edges))
         self.runtime.emit("generation", generation=n, parents=list(parents), limits=asdict(limits))
-        records, queues = self._generate(n, parents, False)
+        queues = self._generate(n, parents, False, records)
         self._evaluate(
             n, parents, records, queues, "first", limits.initial_endpoints, limits.initial_edges
         )
@@ -357,8 +391,7 @@ class Search:
             slots = sum(bool(r.fep_attempt_ids) for r in records.values())
             left = limits.initial_edges + limits.held_edge - spent
             if left and slots < cfg.rbfe.max_new_endpoints_per_generation:
-                extra, q = self._generate(n, parents, True)
-                records.update(extra)
+                q = self._generate(n, parents, True, records)
                 self._evaluate(
                     n,
                     parents,
@@ -368,11 +401,8 @@ class Search:
                     cfg.rbfe.max_new_endpoints_per_generation - slots,
                     left,
                 )
-        fit = self._fit()
-        self.result = finish_generation(
-            self.out, n, records.values(), previous=self.history, fit=fit, config=cfg
-        )
-        self.history[n] = self.result.records
+
+    def _publish(self, fit):
         self.files = publish(
             self.out,
             result=self.result,
@@ -382,6 +412,43 @@ class Search:
             poses=self.poses,
         )
         self.files["generations"] = "generations"
+
+    def _snapshot(self, n, records):
+        """Publish the current evidence without choosing parents or completing the generation."""
+        fit = self._fit()
+        rows = tuple(records.values())
+        history = {**self.history, n: rows}
+        verified = (
+            r.candidate
+            for group in history.values()
+            for r in group
+            if (r.fep_attempt_ids or r.fep_reused) and r.fep_reason != "incomplete"
+        )
+        finals = tuple(final_candidates(verified, fit, self.config))
+        final_ids = {d.candidate.pose_id for d in finals}
+        files = {
+            i: write_generation_csv(
+                self.out, i, group, fit=fit, config=self.config, final_pose_ids=final_ids
+            )
+            for i, group in history.items()
+        }
+        self.result = GenerationResult(rows, (), finals, files)
+        self._publish(fit)
+
+    def generation(self, n, parents):
+        records = {}
+        try:
+            self._explore(n, parents, records)
+            fit = self._fit()
+            self.result = finish_generation(
+                self.out, n, records.values(), previous=self.history, fit=fit, config=self.config
+            )
+        except (BudgetStop, KeyboardInterrupt):
+            if records:
+                self._snapshot(n, records)
+            raise
+        self.history[n] = self.result.records
+        self._publish(fit)
         self.runtime.emit(
             "generation_completed",
             generation=n,
@@ -395,6 +462,20 @@ class Search:
             for row in self.result.templates
             for c in (row.candidate,)
         }
+
+    def _docking_exhausted(self, next_generation):
+        if self.budget.counts().started + 2 <= self.config.budget.max_docking_evaluations:
+            return False
+        # Completed docking checkpoints for the next generation may have spent
+        # the last slots before an interrupted FEP. Reading them costs nothing.
+        with closing(sqlite3.connect(self.db.path)) as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM checkpoints WHERE id GLOB ? LIMIT 1",
+                    (f"g{next_generation:04d}-p*-r0-b*",),
+                ).fetchone()
+                is None
+            )
 
     def run(self):
         parents = {"seed": self.seed}
@@ -421,7 +502,7 @@ class Search:
                     return "stale_generations"
             if len(self.edges) >= self.config.budget.max_rbfe_edges_total:
                 return "max_rbfe_edges_total"
-            if self.budget.counts().started + 2 > self.config.budget.max_docking_evaluations:
+            if self._docking_exhausted(n + 1):
                 return "max_docking_evaluations"
             if not self.result.records:
                 return "candidates_exhausted"

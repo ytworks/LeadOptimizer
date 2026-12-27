@@ -245,3 +245,94 @@ def test_deadline_before_admission_does_not_charge_md(example, capsys):
     assert result["stop_reason"] == "max_gpu_hours"
     assert result["budget_used"]["rbfe_edges"] == 0
     assert not example.calls["execute"]
+    assert result["generations_completed"] == 0
+    pending, rejected = _rows(example.out / "generations/0001/all.csv")
+    assert pending["fep_executed"] == "0" and pending["fep_reason"] == "not_admitted"
+    assert pending["docking_score"] and not pending["fep_attempt_ids"]
+    assert rejected["docking_reason"] == "receptor_clash"
+    assert _rows(example.out / "generations/0001/fep.csv") == []
+    assert _rows(example.out / "edges.csv") == []
+
+
+def test_deadline_during_md_preserves_charged_endpoint_without_promotion(
+    example, monkeypatch, capsys
+):
+    def expire(job, *, reserve, **kwargs):
+        reserve(job)
+        raise runtime.BudgetStop("max_wall_hours")
+
+    monkeypatch.setattr(search.native, "execute", expire)
+    result = _invoke(example.argv, capsys)
+    assert result["stop_reason"] == "max_wall_hours" and result["generations_completed"] == 0
+    assert result["budget_used"]["rbfe_edges"] == 1
+    (edge,) = _rows(example.out / "edges.csv")
+    (attempted,) = _rows(example.out / "generations/0001/fep.csv")
+    assert json.loads(attempted["fep_attempt_ids"]) == [edge["calculation_id"]]
+    assert attempted["fep_executed"] == "1"
+    assert attempted["fep_reason"] == edge["reason"] == "incomplete"
+    assert attempted["ddg_vs_parent"] == attempted["se_vs_parent"] == ""
+    assert attempted["is_template"] == attempted["is_final"] == "0"
+    assert _rows(example.out / "generations/0001/selected.csv") == []
+    assert len(_rows(example.out / "compounds.csv")) == 2
+
+
+def test_interrupted_second_generation_keeps_history_and_resumes(example, monkeypatch, capsys):
+    execute = search.native.execute
+
+    def interrupt(job, *, reserve, **kwargs):
+        if job.edges[0][0] == "seed":
+            return execute(job, reserve=reserve, **kwargs)
+        reserve(job)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(search.native, "execute", interrupt)
+    result = _invoke(example.argv, capsys, expected=3)
+    assert result["status"] == "interrupted" and result["generations_completed"] == 1
+    assert result["budget_used"]["rbfe_edges"] == 2
+    promoted, _, pending = _rows(example.out / "compounds.csv")
+    assert promoted["is_template"] == "1" and pending["parent_pose_id"] == promoted["pose_id"]
+    assert pending["fep_reason"] == "incomplete" and not pending["ddg_vs_seed"]
+    assert _rows(example.out / "generations/0002/fep.csv") == [pending]
+    assert _rows(example.out / "templates.csv") == [promoted]
+    monkeypatch.setattr(search.native, "execute", execute)
+    resumed = _invoke([*example.argv, "--resume"], capsys)
+    assert resumed["budget_used"]["rbfe_edges"] == 2 and resumed["n_final"] == 1
+    assert example.calls["dock"] == 2
+    assert len(_rows(example.out / "compounds.csv")) == 3
+
+
+def test_interrupt_in_next_docking_batch_retains_both_proposals(example, monkeypatch, capsys):
+    example.config.write_text(
+        example.config.read_text() + "docking: {max_candidates_per_parent: 1}\n"
+    )
+    dock = search.docking.dock_batch
+
+    def interrupt(*args, **kwargs):
+        if example.calls["dock"]:
+            raise KeyboardInterrupt
+        return dock(*args, **kwargs)
+
+    monkeypatch.setattr(search.docking, "dock_batch", interrupt)
+    result = _invoke(example.argv, capsys, expected=3)
+    assert result["budget_used"]["rbfe_edges"] == 0
+    complete, pending = _rows(example.out / "generations/0001/all.csv")
+    assert complete["docking_score"] and complete["pose_id"]
+    assert pending["docking_reason"] == "docking_incomplete"
+    assert pending["docking_score"] == pending["pose_id"] == ""
+    assert _rows(example.out / "compounds.csv") == [complete, pending]
+
+
+def test_native_report_with_execution_error_marks_partial(example, monkeypatch, capsys):
+    def incomplete(job, *, reserve, **kwargs):
+        reserve(job)
+        return SimpleNamespace(
+            observations=(),
+            rejected={k: ("execution_failed",) for k in job.calculations},
+            execution_error="cuFEP exited with incomplete results",
+        )
+
+    monkeypatch.setattr(search.native, "execute", incomplete)
+    result = _invoke(example.argv, capsys, expected=3)
+    assert result["status"] == "partial"
+    assert "cuFEP exited with incomplete results" in result["warnings"]
+    assert result["n_final"] == 0
