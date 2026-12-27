@@ -129,3 +129,52 @@ def test_distinct_poses_of_one_structure_keep_their_own_parent_and_score(tmp_pat
     assert float(x["se_vs_parent"]) == pytest.approx(0.10)
     assert float(x["ddg_vs_seed"]) == pytest.approx(-1.30)
     assert float(x["se_vs_seed"]) == pytest.approx(0.05**0.5)
+
+
+@pytest.mark.parametrize("parents", [1, 2])
+def test_yaml_drives_parent_flags_without_truncating_finals(tmp_path, parents):
+    from leadopt.config import load_config
+    from leadopt.generation import finish_generation
+
+    config = tmp_path / "constraints.yaml"
+    config.write_text(f"properties: {{}}\nsearch:\n  parents_per_generation: {parents}\n")
+    cfg = load_config(config)
+    records = [
+        record("A", fep_attempt_ids=("PA",)),
+        record("B", smiles="CCN", fep_attempt_ids=("PB",)),
+        record("C", smiles="CCCl", fep_reason="not_shortlisted"),
+    ]
+    edges = [("P", "A", -0.8, 0.2), ("P", "B", -0.4, 0.1)]
+    first = finish_generation(tmp_path, 1, records, previous={}, fit=network(*edges), config=cfg)
+    assert len(first.templates) == parents
+    assert len(first.finals) == 2
+    table = rows(first.files[1]["all"])
+    assert sum(int(r["is_template"]) for r in table) == parents
+    assert sum(int(r["is_final"]) for r in table) == 2
+    assert [r["pose_id"] for r in rows(first.files[1]["fep"])] == ["A", "B"]
+
+    # A later inconsistent cycle invalidates both seed contrasts. Preserve the
+    # historical template choice and recompute the prior generation's CSVs.
+    second = finish_generation(
+        tmp_path,
+        2,
+        [],
+        previous={1: first.records},
+        fit=network(*edges, ("A", "B", -4, 0.1)),
+        config=cfg,
+    )
+    assert not second.finals
+    assert not rows(second.files[2]["all"])
+    previous = rows(second.files[1]["selected"])
+    assert len(previous) == parents
+    assert all(r["is_template"] == "1" and r["is_final"] == "0" for r in previous)
+
+
+def test_rejected_record_does_not_replace_previous_exports(tmp_path):
+    good = record("A", score=0.0)
+    files = export(tmp_path, [good], network())
+    original = {k: path.read_bytes() for k, path in files.items()}
+    assert float(rows(files["all"])[0]["docking_score"]) == 0
+    with pytest.raises(ValueError, match="Duplicate"):
+        export(tmp_path, [good, good], network())
+    assert original == {k: path.read_bytes() for k, path in files.items()}

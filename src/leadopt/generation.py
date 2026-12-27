@@ -1,0 +1,58 @@
+"""Apply the configured template count and regenerate comparable CSV views."""
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from leadopt.config import Config
+from leadopt.generation_csv import GenerationRecord, write_generation_csv
+from leadopt.network import NetworkFit
+from leadopt.selection import Decision, final_candidates, next_templates
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+    records: tuple[GenerationRecord, ...]
+    templates: tuple[Decision, ...]
+    finals: tuple[Decision, ...]
+    files: dict[int, dict[str, Path]]
+
+
+def finish_generation(
+    out: Path,
+    generation: int,
+    records: Iterable[GenerationRecord],
+    *,
+    previous: Mapping[int, Sequence[GenerationRecord]],
+    fit: NetworkFit,
+    config: Config,
+) -> GenerationResult:
+    """Run at a generation barrier, after any resampling and all result QC.
+
+    Previous records carry immutable historical template flags. Only the
+    current batch competes for the next generation. Final selection and
+    contrasts reflect the latest fit across the whole history.
+    """
+    if not 1 <= generation <= config.search.max_generations or set(previous) != set(
+        range(1, generation)
+    ):
+        raise ValueError("Expected contiguous generations within the search limit")
+    current = tuple(records)
+    if any(r.candidate.generation != generation for r in current):
+        raise ValueError("Unexpected generation in current batch")
+
+    def endpoints(rows):
+        return (r.candidate for r in rows if r.fep_attempt_ids or r.fep_reused)
+
+    templates = tuple(next_templates(endpoints(current), fit, config))
+    chosen = {row.candidate.pose_id for row in templates}
+    marked = tuple(replace(r, is_template=r.candidate.pose_id in chosen) for r in current)
+    history = {**previous, generation: marked}
+    eligible = (c for rows in history.values() for c in endpoints(rows))
+    finals = tuple(final_candidates(eligible, fit, config))
+    final_ids = {row.candidate.pose_id for row in finals}
+    files = {
+        n: write_generation_csv(out, n, rows, fit=fit, config=config, final_pose_ids=final_ids)
+        for n, rows in sorted(history.items())
+    }
+    return GenerationResult(marked, templates, finals, files)
