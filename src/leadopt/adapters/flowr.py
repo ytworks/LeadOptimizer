@@ -91,7 +91,7 @@ def _match(parent, child, retained, fixed, threshold, fixed_threshold):
     return (None, reason) if best is None else (best[1], None)
 
 
-def accept(parent, child, fixed, job, config, attempt, on_outside=None):
+def accept(parent, child, fixed, job, config, attempt, on_outside=None, template=None):
     """Reject invalid samples before reserving their ID as a new compound."""
     g = config.generation
     if child is None or child.GetNumConformers() != 1 or not child.GetConformer().Is3D():
@@ -119,8 +119,9 @@ def accept(parent, child, fixed, job, config, attempt, on_outside=None):
     text = canonical(child)
     if text == canonical(parent):
         return None
+    reference = parent if template is None else Chem.RemoveHs(template)
     similarity = DataStructs.TanimotoSimilarity(
-        _FP.GetFingerprint(child), _FP.GetFingerprint(parent)
+        _FP.GetFingerprint(child), _FP.GetFingerprint(reference)
     )
     site = "flowr:" + job["mode"] + ":" + ",".join(map(str, job["change_atoms"]))
 
@@ -128,7 +129,7 @@ def accept(parent, child, fixed, job, config, attempt, on_outside=None):
         if on_outside:
             on_outside(attempt, site, text, reason, similarity)
 
-    if abs(child.GetNumAtoms() - parent.GetNumAtoms()) > g.max_heavy_atom_delta_from_parent:
+    if abs(child.GetNumAtoms() - reference.GetNumAtoms()) > g.max_heavy_atom_delta_from_parent:
         return outside("heavy_atom_delta")
     if similarity < g.min_parent_tanimoto:
         return outside("parent_similarity")
@@ -228,6 +229,7 @@ def generate(
     progress=None,
     on_duplicate=None,
     on_outside=None,
+    template=None,
 ):
     """Each model draw consumes one attempt. Reuse verified SDFs on restart."""
     g = config.generation
@@ -253,7 +255,7 @@ def generate(
             progress(used + n)
         for (i, k), mol in sorted(samples.items()):
             position = used + sum(item["count"] for item in batch[:i]) + k + 1
-            item = accept(parent, mol, fixed, batch[i], config, position, on_outside)
+            item = accept(parent, mol, fixed, batch[i], config, position, on_outside, template)
             if item and item.smiles in seen and on_duplicate:
                 on_duplicate(item.smiles, item.site)
             if item and item.smiles not in seen and item.smiles not in emitted:
@@ -269,6 +271,7 @@ def generate(
             config=cfg,
             fixed=fixed,
             seed=seed,
+            template=template,
             seen=seen,
             # Overlap with existing model proposals consumes attempts, not output slots.
             limit=limit,

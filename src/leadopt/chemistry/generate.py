@@ -184,15 +184,16 @@ def _sites(parent, fixed):
             )
 
 
-def _branches(parent, fixed, rng, delta, rules):
+def _branches(parent, fixed, rng, delta, rules, reference_size=None):
     sites = list(_sites(parent, fixed))
     rng.shuffle(sites)
-    n = parent.GetNumAtoms()
+    n = parent.GetNumAtoms() if reference_size is None else reference_size
     if not sites:
         return
     max_size = n + delta - min(site.base.GetNumAtoms() for site in sites)
     for site in sites:
-        if 0 < n - site.base.GetNumAtoms() <= delta:
+        size = site.base.GetNumAtoms()
+        if size < parent.GetNumAtoms() and abs(n - size) <= delta:
             yield site, Chem.Mol(site.base)
 
     def edits(texts):
@@ -305,6 +306,7 @@ def generate(
     progress: Callable[[int], None] | None = None,
     on_duplicate: Callable[[str, str], None] | None = None,
     on_outside: Callable[[int, str, str, str, float], None] | None = None,
+    template: Chem.Mol | None = None,
 ) -> Iterator[Proposal]:
     """Yield distinct neighbors, consulting but never changing the caller's live seen set."""
     g = config.generation
@@ -324,11 +326,21 @@ def generate(
         raise ValueError("Invalid fixed indices")
     core = core_signature(parent, fixed)
     blocked = [Chem.MolFromSmarts(s) for s in config.structural_filters.forbidden_smarts]
-    reference = _FP.GetFingerprint(parent)
+    # A BioHop seed determines where to edit. The comparison template
+    # determines how far the resulting candidate is allowed to move.
+    reference_mol = parent if template is None else _heavy(template)
+    reference = _FP.GetFingerprint(reference_mol)
     emitted = {Chem.MolToSmiles(parent)}
     rng = Random(seed)
     branches = _stereo(
-        _branches(parent, fixed, rng, g.max_heavy_atom_delta_from_parent, config.predock_filter)
+        _branches(
+            parent,
+            fixed,
+            rng,
+            g.max_heavy_atom_delta_from_parent,
+            config.predock_filter,
+            reference_mol.GetNumAtoms(),
+        )
     )
     hops = _stereo(_hops(parent, fixed, rng))
     fraction = g.local_scaffold_hop_fraction
@@ -355,6 +367,13 @@ def generate(
             continue
         text = Chem.MolToSmiles(mol, isomericSmiles=True)
         similarity = DataStructs.TanimotoSimilarity(reference, _FP.GetFingerprint(mol))
+        if (
+            abs(mol.GetNumAtoms() - reference_mol.GetNumAtoms())
+            > g.max_heavy_atom_delta_from_parent
+        ):
+            if on_outside:
+                on_outside(attempt, site.label, text, "heavy_atom_delta", similarity)
+            continue
         if similarity < g.min_parent_tanimoto:
             if hop and on_outside:
                 on_outside(attempt, site.label, text, "parent_similarity", similarity)

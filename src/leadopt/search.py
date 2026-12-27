@@ -26,6 +26,7 @@ from leadopt.chemistry.stereo import bridge_core
 from leadopt.docking_budget import DockingBudget
 from leadopt.generation import GenerationResult, finish_generation
 from leadopt.generation_csv import GenerationRecord, outside_neighborhood, write_generation_csv
+from leadopt.generation_seeds import SeedPool, write_seed_ledger
 from leadopt.network import fit_network
 from leadopt.runtime import BudgetStop, PendingExecution
 from leadopt.selection import Candidate, final_candidates, next_templates
@@ -95,6 +96,7 @@ class Search:
         self._verification_attempts = set()
         self.seen = {canonical(seed)}
         self.other_origins = set()
+        self.seed_pools = {}
         self.errors = []
         self.result = None
         self.files = {}
@@ -243,7 +245,9 @@ class Search:
         self.attempts[pid] = max(self.attempts[pid], self.offsets[pid] + used)
 
     def _generate(self, generation, parents, resample, records):
-        with outside_neighborhood(self.out, generation, resample) as outside:
+        with outside_neighborhood(
+            self.out, generation, resample, biohop=self.config.biohop.enabled
+        ) as outside:
             return self._draw(generation, parents, resample, records, outside)
 
     def _draw(self, generation, parents, resample, records, outside):
@@ -269,9 +273,68 @@ class Search:
                 )
                 for row in saved
             ]
+
+        def register(parent, batch, name, item):
+            pid = parent.name
+            structure = "S" + key(item.smiles)[:24]
+            candidate = Candidate(
+                structure, "", pid, generation, parent.lineage or structure, item.mol
+            )
+            reasons = screen(item.mol, cfg.predock_filter)
+            origin = {}
+            if cfg.biohop.enabled:
+                origin = self.seed_pools[generation, pid].seeds[item.seed_id].origin(item)
+            records[name] = GenerationRecord(
+                candidate,
+                name,
+                batch.batch_id,
+                None,
+                "predock_filtered" if reasons else "docking_incomplete",
+                filter_reasons=reasons,
+                fep_reason="predock_filtered" if reasons else "",
+                edit_site=item.site,
+                attempt=item.attempt + self.offsets[pid],
+                **origin,
+            )
+
         streams = {}
-        for pid, p in parents.items():
+        for pid in sorted(parents):
+            p = parents[pid]
             total = sum(len(b.proposal_ids) for b in batches if b.parent_pose_id == pid)
+            if cfg.biohop.enabled:
+                if not total:
+                    continue
+                if (generation, pid) not in self.seed_pools:
+                    self.seed_pools[generation, pid] = SeedPool(
+                        p,
+                        generation,
+                        cfg,
+                        self.db,
+                        self.runtime,
+                        self.receptor,
+                        self.box,
+                        self.seed,
+                    )
+                pool = self.seed_pools[generation, pid]
+                draws = pool.draw(
+                    count=total,
+                    resample=resample,
+                    offset=self.offsets[pid],
+                    seen=self.seen,
+                    outside=outside,
+                    origins=self.other_origins,
+                    progress=lambda used, pid=pid: self._attempted(pid, used),
+                    work=self.out / "generation" / f"g{generation:04d}-r{int(resample)}-{pid}",
+                )
+                # This whole wave is already generated. Include all reserved
+                # proposals in a snapshot even if the first docking batch fails.
+                pending = iter(draws)
+                for batch in batches:
+                    if batch.parent_pose_id == pid:
+                        for name, item in zip(batch.proposal_ids, pending, strict=False):
+                            register(p, batch, name, item)
+                streams[pid] = iter(draws)
+                continue
             provider = generate
             options = {}
             if cfg.generation.provider != "rdkit_local":
@@ -309,23 +372,10 @@ class Search:
             generated = set()
             # Keep every proposal even if the generator or its docking process is interrupted.
             for name, item in zip(batch.proposal_ids, streams[pid], strict=False):
-                structure = "S" + key(item.smiles)[:24]
-                candidate = Candidate(
-                    structure, "", pid, generation, parent.lineage or structure, item.mol
-                )
-                reasons = screen(item.mol, cfg.predock_filter)
+                if name not in records:
+                    register(parent, batch, name, item)
+                reasons = records[name].filter_reasons
                 generated.add(item.smiles)
-                records[name] = GenerationRecord(
-                    candidate,
-                    name,
-                    batch.batch_id,
-                    None,
-                    "predock_filtered" if reasons else "docking_incomplete",
-                    filter_reasons=reasons,
-                    fep_reason="predock_filtered" if reasons else "",
-                    edit_site=item.site,
-                    attempt=item.attempt + self.offsets[pid],
-                )
                 if reasons:
                     rejected.update(reasons)
                 else:
@@ -377,15 +427,12 @@ class Search:
                 if "score" in row:
                     candidate = replace(candidate, pose_id=name, mol=_pose(row))
                 sites[name] = item.site
-                records[name] = GenerationRecord(
-                    candidate,
-                    name,
-                    batch.batch_id,
-                    row.get("score"),
-                    row.get("reason", ""),
+                records[name] = replace(
+                    records[name],
+                    candidate=candidate,
+                    docking_score=row.get("score"),
+                    docking_reason=row.get("reason", ""),
                     raw_docking=tuple(DockingScore(**score) for score in row.get("raw", [])),
-                    edit_site=item.site,
-                    attempt=item.attempt + self.offsets[pid],
                     fep_reason="not_shortlisted" if "score" in control else "invalid_control",
                 )
             self.runtime.emit(
@@ -823,8 +870,14 @@ class Search:
             edges=list(self.edges.values()),
             poses=self.poses,
             other_origins=sorted(self.other_origins),
+            biohop=self.config.biohop.enabled,
         )
         self.files["generations"] = "generations"
+        if self.config.biohop.enabled:
+            n = max(self.result.files)
+            pools = [pool for (generation, _), pool in self.seed_pools.items() if generation == n]
+            if pools:
+                write_seed_ledger(self.out / "generations" / f"{n:04d}", pools, self.result.records)
 
     def _snapshot(self, n, records):
         """Publish the current evidence without choosing parents or completing the generation."""

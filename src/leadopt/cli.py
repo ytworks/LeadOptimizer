@@ -43,9 +43,58 @@ def _versions():
     }
 
 
-def _preview(out, cfg, seed, core):
+def _biohop_report(cfg):
+    from leadopt.chemistry.biohop import catalog_report
+
+    try:
+        return catalog_report(cfg)
+    except (ImportError, ValueError, OSError, RuntimeError) as exc:
+        raise DiagnosticError(f"BioIsosterHopping unavailable: {exc}") from exc
+
+
+def _preview(out, cfg, seed, core, runtime, box):
     path = out / "preview.csv"
     generated = 0
+    seen = {canonical(seed)}
+    limit = min(128, cfg.docking.max_candidates_per_parent)
+    attempts = min(cfg.generation.max_attempts_per_parent, 4096)
+    extra = []
+    if cfg.biohop.enabled:
+        from leadopt.generation_seeds import SeedPool
+        from leadopt.search import Parent
+
+        parent = Parent("seed", seed, core, "")
+        preview = cfg.model_copy(
+            update={
+                "generation": cfg.generation.model_copy(
+                    update={"max_attempts_per_parent": attempts}
+                )
+            }
+        )
+        pool = SeedPool(parent, 1, preview, None, runtime, None, box, parent)
+        proposals = pool.draw(
+            count=min(
+                limit, cfg.generation.proposals_per_parent, cfg.generation.proposals_per_generation
+            ),
+            resample=False,
+            offset=0,
+            seen=seen,
+            outside=lambda *args: None,
+            origins=set(),
+            progress=lambda n: None,
+            work=out,
+        )
+        extra = ["generation_seed_id", "generation_seed_smiles", "generator"]
+    else:
+        proposals = generate(
+            seed,
+            config=cfg,
+            seed=cfg.seed,
+            fixed=core,
+            seen=seen,
+            limit=limit,
+            max_attempts=attempts,
+        )
     with path.open("w", newline="") as f:
         writer = csv.DictWriter(
             f,
@@ -54,24 +103,19 @@ def _preview(out, cfg, seed, core):
                 "site",
                 "predock_filtered",
                 "filter_reasons",
+                *extra,
                 *calculate_properties(seed),
             ],
         )
         writer.writeheader()
-        for proposal in generate(
-            seed,
-            config=cfg,
-            seed=cfg.seed,
-            fixed=core,
-            seen={canonical(seed)},
-            limit=min(128, cfg.docking.max_candidates_per_parent),
-            max_attempts=min(cfg.generation.max_attempts_per_parent, 4096),
-        ):
+        for proposal in proposals:
             reasons = screen(proposal.mol, cfg.predock_filter)
+            origin = pool.seeds[proposal.seed_id].origin(proposal) if extra else {}
             writer.writerow(
                 {
                     "smiles": proposal.smiles,
                     "site": proposal.site,
+                    **{k: origin[k] for k in extra},
                     "predock_filtered": int(bool(reasons)),
                     "filter_reasons": json.dumps(reasons, separators=(",", ":")) if reasons else "",
                     **calculate_properties(proposal.mol),
@@ -86,6 +130,8 @@ def _prepare_inputs(args, cfg, out, summary):
 
     files = {"target.pdb": args.protein, "seed.sdf": args.ligand, "constraints.yaml": args.config}
     versions = _versions()
+    if cfg.biohop.enabled:
+        versions["biohop"] = _biohop_report(cfg)
     request = {
         "inputs": {k: digest(path) for k, path in files.items()},
         "settings": key(cfg.model_dump()),
@@ -237,7 +283,7 @@ def _run(args, summary):
         try:
             if args.dry_run:
                 if cfg.generation.provider == "rdkit_local":
-                    count = _preview(out, cfg, seed, core)
+                    count = _preview(out, cfg, seed, core, runtime, box)
                     summary["artifacts"]["preview.csv"] = "preview.csv"
                 elif not shutil.which("leadopt-flowr"):
                     raise DiagnosticError("This image does not include FLOWR.ROOT weights")
@@ -254,6 +300,8 @@ def _run(args, summary):
                     runtime.check()
                 if not runtime.analysis_only:
                     env = runtime.diagnose()
+                    if cfg.biohop.enabled:
+                        env["biohop"] = versions["biohop"]
                     write_json(out / "environment.json", env)
                 summary["artifacts"]["environment.json"] = "environment.json"
                 receptor = out / "receptor.pdb"
@@ -356,8 +404,9 @@ def _main(args):
         }
     if args.command == "doctor":
         cfg = load_config(args.config) if args.config else Config()
+        catalog = _biohop_report(cfg)
         with TemporaryDirectory() as tmp, Runtime(Path(tmp), cfg) as runtime:
-            return 0, {"status": "ok", "environment": runtime.diagnose()}
+            return 0, {"status": "ok", "environment": {**runtime.diagnose(), "biohop": catalog}}
     return _run(
         args,
         {

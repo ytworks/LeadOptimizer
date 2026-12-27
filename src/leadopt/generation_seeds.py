@@ -1,0 +1,440 @@
+"""Expand a template into independently editable seeds without adding FEP parents."""
+
+import base64
+import csv
+import json
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from math import ceil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from rdkit import Chem, DataStructs
+
+from leadopt.chemistry import biohop
+from leadopt.chemistry.generate import _FP, Proposal, canonical, core_signature, generate
+from leadopt.chemistry.properties import calculate_properties
+from leadopt.state import key
+
+
+def _number(*parts):
+    return int(key(parts)[:8], 16) % (2**31 - 1) or 1
+
+
+def _encode(mol):
+    return base64.b64encode(mol.ToBinary(Chem.PropertyPickleOptions.CoordsAsDouble)).decode()
+
+
+def _decode(text):
+    return Chem.Mol(base64.b64decode(text, validate=True))
+
+
+@dataclass(frozen=True)
+class Draw(Proposal):
+    seed_id: str
+    generator: str
+    similarity: float
+
+
+@dataclass
+class Seed:
+    id: str
+    variant: biohop.Variant
+    similarity: float
+    outside: str
+    status: str
+    pose_status: str = ""
+    allocated: int = 0
+    attempts: int = 0
+
+    def origin(self, draw):
+        v = self.variant
+        return {
+            "generation_seed_id": self.id,
+            "generation_seed_smiles": v.smiles,
+            "generation_seed_type": "biohop" if v.routes else "template",
+            "is_biohop_product": draw.generator == "biohop",
+            "biohop_rule_ids": tuple(r["rule_id"] for r in v.routes),
+            "biohop_atom_indices": tuple(tuple(r["atom_indices"]) for r in v.routes),
+            "biohop_reference_ids": tuple(tuple(r["reference_ids"]) for r in v.routes),
+            "generator": draw.generator,
+            "parent_tanimoto": draw.similarity,
+        }
+
+
+def _diverse(seeds, limit):
+    """Prefer unused replacement sites, then maximize minimum fingerprint distance."""
+    if len(seeds) <= limit:
+        return sorted(seeds, key=lambda s: s.id)
+    remaining = {s.id: s for s in seeds}
+    fps = {s.id: _FP.GetFingerprint(s.variant.mol) for s in seeds}
+    nearest = dict.fromkeys(remaining, 0.0)
+    sites = Counter()
+    result = []
+    while remaining and len(result) < limit:
+
+        def rank(s):
+            site = tuple(s.variant.routes[0]["atom_indices"])
+            return sites[site], nearest[s.id], -s.similarity, s.id
+
+        winner = min(remaining.values(), key=rank)
+        result.append(remaining.pop(winner.id))
+        sites[tuple(winner.variant.routes[0]["atom_indices"])] += 1
+        for k in remaining:
+            nearest[k] = max(nearest[k], DataStructs.TanimotoSimilarity(fps[k], fps[winner.id]))
+    return result
+
+
+def _split(n, seeds):
+    if not seeds:
+        return {}
+    base, extra = divmod(n, len(seeds))
+    return {s.id: base + (i < extra) for i, s in enumerate(seeds) if base or i < extra}
+
+
+class SeedPool:
+    """One catalog enumeration per parent per generation, shared by both waves."""
+
+    def __init__(self, parent, generation, config, db, run, receptor, box, initial):
+        self.parent, self.generation, self.config = parent, generation, config
+        self.db, self.run, self.receptor, self.box, self.initial = db, run, receptor, box, initial
+        self.name = f"biohop-g{generation:04d}-{parent.name}"
+        self.request = [
+            generation,
+            parent.name,
+            _encode(parent.mol),
+            parent.core,
+            config.model_dump(mode="json"),
+        ]
+        self.heavy = Chem.RemoveHs(parent.mol)
+        self.fp = _FP.GetFingerprint(self.heavy)
+        self.core = core_signature(self.heavy, parent.core)
+        original = biohop.Variant(parent.mol, canonical(parent.mol), parent.core, (), "", ())
+        self.original = self._seed(original)
+        variants = self._inventory()
+        self.seeds = {s.id: s for s in [self.original, *map(self._seed, variants)]}
+        if len(self.seeds) != len(variants) + 1:
+            raise ValueError("Conflicting generation seed identity")
+        self.eligible = [
+            s for s in self.seeds.values() if s.variant.routes and not s.variant.reason
+        ]
+        run.emit(
+            "biohop_seeds",
+            generation=generation,
+            parent=parent.name,
+            enumerated=len(variants),
+            eligible=len(self.eligible),
+            rejected=dict(Counter(v.reason for v in variants if v.reason)),
+        )
+
+    def _cached(self, name, request, compute):
+        if self.db is None:
+            return compute()
+        record = self.db.get(name, request)
+        if record is None:
+            if getattr(self.run, "analysis_only", None):
+                raise ValueError(f"Missing seed checkpoint during analysis: {name}")
+            record = compute()
+            self.db.put(name, request, record)
+        return record
+
+    def _inventory(self):
+        def compute():
+            variants, errors = biohop.enumerate_variants(
+                self.parent.mol, self.parent.core, self.config
+            )
+            return {
+                "variants": [dict(vars(v), mol=_encode(v.mol)) for v in variants],
+                "errors": errors,
+            }
+
+        saved = self._cached(self.name, self.request, compute)
+        if saved["errors"]:
+            self.run.emit(
+                "biohop_rejected_edits",
+                parent=self.parent.name,
+                generation=self.generation,
+                errors=saved["errors"],
+            )
+        return [
+            biohop.Variant(
+                _decode(v["mol"]),
+                v["smiles"],
+                tuple(v["fixed"]),
+                tuple(v["routes"]),
+                v["reason"],
+                tuple(v["filter_reasons"]),
+            )
+            for v in saved["variants"]
+        ]
+
+    def _neighborhood(self, mol):
+        g = self.config.generation
+        similarity = DataStructs.TanimotoSimilarity(self.fp, _FP.GetFingerprint(mol))
+        if (
+            abs(mol.GetNumHeavyAtoms() - self.heavy.GetNumAtoms())
+            > g.max_heavy_atom_delta_from_parent
+        ):
+            return similarity, "heavy_atom_delta"
+        return similarity, "parent_similarity" if similarity < g.min_parent_tanimoto else ""
+
+    def _seed(self, variant):
+        sid = "B" + key([self.name, variant.smiles])[:24]
+        sim, outside = self._neighborhood(variant.mol) if variant.routes else (1.0, "")
+        return Seed(sid, variant, sim, outside, variant.reason or "unallocated")
+
+    def _source(self, s):
+        if not s.variant.routes or self.config.generation.provider == "rdkit_local":
+            return s.variant.mol
+
+        def compute():
+            self.run.check()
+            try:
+                pose = biohop.pose_for_variant(
+                    s.variant,
+                    self.parent.mol,
+                    self.receptor,
+                    self.box,
+                    self.initial.mol,
+                    self.initial.core,
+                    self.config,
+                    _number(self.config.seed, s.id, "pose"),
+                )
+            except ValueError as exc:
+                return {"error": str(exc)}
+            return {"pose": _encode(pose)}
+
+        saved = self._cached(self.name + "-pose-" + s.id, [self.request, s.id], compute)
+        s.pose_status = saved.get("error", "verified")
+        return _decode(saved["pose"]) if "pose" in saved else None
+
+    def _quotas(self, count):
+        opts = self.config.biohop
+        original = ceil(count * opts.template_fraction) if self.eligible else count
+        transformed = count - original
+        # Leave room for a direct product and at least one descendant when possible.
+        limit = min(opts.max_seeds_per_parent or len(self.eligible), max(1, transformed // 2))
+        choices = _diverse(self.eligible, limit) if transformed else []
+        quotas = _split(transformed, choices)
+        if original:
+            quotas[self.original.id] = original
+        return quotas
+
+    def draw(self, *, count, resample, offset, seen, outside, origins, progress, work):
+        """Freeze one parent wave before docking. Replay must not launch any provider."""
+        cap = self.config.generation.max_attempts_per_parent - offset
+        if count == 0 or cap <= 0:
+            return []
+        name = self.name + f"-wave-{int(resample)}"
+        request = [self.request, resample, offset, count, key(sorted(seen))]
+
+        def compute():
+            return self._produce(min(count, cap), cap, resample, offset, set(seen), progress, work)
+
+        saved = self._cached(name, request, compute)
+        for sid, (allocated, attempts, status, pose) in saved["stats"].items():
+            s = self.seeds[sid]
+            s.allocated += allocated
+            s.attempts += attempts
+            s.status = status
+            s.pose_status = pose
+        progress(saved["used"])
+        for text, site, sid in saved["duplicates"]:
+            origins.add(("S" + key(text)[:24], self.generation, self.parent.name, site, sid))
+        for row in saved["outside"]:
+            outside(self.parent.name, *row)
+        draws = []
+        for binary, text, fixed, site, attempt, sid, provider, sim in saved["draws"]:
+            if text in seen:
+                raise ValueError("Previously evaluated generation seed proposal")
+            seen.add(text)
+            draws.append(
+                Draw(_decode(binary), text, tuple(fixed), site, attempt, sid, provider, sim)
+            )
+        self.run.emit(
+            "biohop_wave",
+            generation=self.generation,
+            parent=self.parent.name,
+            resample=resample,
+            generated=len(draws),
+            attempts=saved["used"],
+            by_generator=dict(Counter(d.generator for d in draws)),
+        )
+        return draws
+
+    def _produce(self, count, cap, resample, offset, seen, progress, work):
+        cfg = self.config
+        quotas = self._quotas(count)
+        original = self.original.id
+        stats = defaultdict(lambda: [0, 0])
+        draws, outside, duplicates = [], [], set()
+        used = 0
+
+        def accept(s, item, generator, attempt):
+            sim, reason = self._neighborhood(item.mol)
+            if self.parent.core and self.core != core_signature(item.mol, item.fixed):
+                reason = "fixed_core_mismatch"
+            if reason:
+                outside.append([offset + attempt, item.site, item.smiles, reason, sim, s.id])
+            elif item.smiles in seen:
+                duplicates.add((item.smiles, item.site, s.id))
+            else:
+                seen.add(item.smiles)
+                draws.append(
+                    [
+                        _encode(item.mol),
+                        item.smiles,
+                        item.fixed,
+                        item.site,
+                        attempt,
+                        s.id,
+                        generator,
+                        sim,
+                    ]
+                )
+                return True
+            return False
+
+        # Give the direct transformations priority over later duplicate edits.
+        # An out-of-neighborhood product can still serve as a generation seed.
+        if not resample:
+            for sid in quotas:
+                if sid == original:
+                    continue
+                s = self.seeds[sid]
+                v = s.variant
+                site = "biohop:" + ",".join(map(str, v.routes[0]["atom_indices"]))
+                used += 1
+                stats[sid][1] += 1
+                if accept(s, Proposal(v.mol, v.smiles, v.fixed, site, used), "biohop", used):
+                    stats[sid][0] += 1
+                    quotas[sid] -= 1
+                s.status = "selected"
+
+        # Allocate spare output and attempt slots only within this template.
+        # Refill with active seeds, never with an unrequested provider.
+        sources = {}
+        round_no = 0
+        while quotas and used < cap and len(draws) < count:
+            active = []
+            remaining = sum(quotas.values())
+            for sid, size in quotas.items():
+                if not size or used >= cap:
+                    continue
+                s = self.seeds[sid]
+                if sid not in sources:
+                    sources[sid] = self._source(s)
+                molecule = sources[sid]
+                if molecule is None:
+                    s.status = "pose_failed"
+                    remaining -= size
+                    continue
+                s.status = "selected"
+                allowance = min(cap - used, ceil((cap - used) * size / remaining))
+                remaining -= size
+                stats[sid][0] += size
+                start = used
+                before = len(draws)
+                provider = generate
+                options = {}
+                if cfg.generation.provider != "rdkit_local":
+                    from leadopt.adapters import flowr
+
+                    provider = flowr.generate
+                    options = {
+                        "run": self.run,
+                        "receptor": self.receptor,
+                        "work": work / sid / f"round-{round_no:04d}",
+                    }
+
+                def advance(n, start=start, allowance=allowance):
+                    nonlocal used
+                    if not 0 <= n <= allowance:
+                        raise ValueError("Seed exceeded attempt allowance")
+                    used = max(used, start + n)
+                    progress(used)
+
+                def rejected(n, *row, start=start, sid=sid):
+                    outside.append([offset + start + n, *row, sid])
+
+                for item in provider(
+                    molecule,
+                    config=cfg,
+                    fixed=s.variant.fixed,
+                    template=self.heavy,
+                    seed=_number(
+                        cfg.seed, self.generation, self.parent.name, sid, resample, round_no
+                    ),
+                    limit=size,
+                    max_attempts=allowance,
+                    seen=seen,
+                    progress=advance,
+                    on_duplicate=lambda text, site, sid=sid: duplicates.add((text, site, sid)),
+                    on_outside=rejected,
+                    **options,
+                ):
+                    advance(item.attempt)
+                    kind = "flowr_root" if item.site.startswith("flowr:") else "rdkit_local"
+                    accept(s, item, kind, start + item.attempt)
+                stats[sid][1] += used - start
+                if len(draws) - before == size:
+                    active.append(s)
+            if not active and original not in sources and cfg.biohop.template_fraction > 0:
+                active = [self.original]
+            # A reallocated slot belongs only to its last recipient.
+            quotas = _split(count - len(draws), active)
+            if quotas:
+                committed = Counter(row[5] for row in draws)
+                for sid in stats:
+                    stats[sid][0] = committed[sid]
+            round_no += 1
+        return {
+            "used": used,
+            "draws": draws,
+            "outside": outside,
+            "duplicates": sorted(duplicates),
+            "stats": {sid: [*stats[sid], s.status, s.pose_status] for sid, s in self.seeds.items()},
+        }
+
+
+def write_seed_ledger(directory: Path, pools, records):
+    """One row per template and unique transformed structure, even if excluded."""
+    by_seed = defaultdict(list)
+    for record in records:
+        by_seed[record.generation_seed_id].append(record)
+    directory.mkdir(exist_ok=True, parents=True)
+    filename = "generation_seeds.csv"
+    with TemporaryDirectory(dir=directory) as tmp:
+        path = Path(tmp) / filename
+        with path.open("w", encoding="utf-8", newline="") as f:
+            writer = None
+            for pool in pools:
+                for s in pool.seeds.values():
+                    v = s.variant
+                    rows = by_seed[s.id]
+                    row = {
+                        "generation": pool.generation,
+                        "parent_pose_id": pool.parent.name,
+                        "generation_seed_id": s.id,
+                        "generation_seed_type": "biohop" if v.routes else "template",
+                        "smiles": v.smiles,
+                        "parent_tanimoto": s.similarity,
+                        "reason": s.status,
+                        "evaluation_exclusion": s.outside,
+                        "filter_reasons": json.dumps(v.filter_reasons),
+                        "routes": json.dumps(v.routes, sort_keys=True, separators=(",", ":")),
+                        "fixed_indices": json.dumps(v.fixed),
+                        "pose_status": s.pose_status,
+                        "allocated": s.allocated,
+                        "attempts": s.attempts,
+                        "generated": len(rows),
+                        "docking_accepted": sum(r.docking_score is not None for r in rows),
+                        "fep_endpoints": sum(bool(r.fep_attempt_ids) for r in rows),
+                        "templates": sum(r.is_template for r in rows),
+                        **calculate_properties(v.mol),
+                    }
+                    if writer is None:
+                        writer = csv.DictWriter(f, fieldnames=list(row), lineterminator="\n")
+                        writer.writeheader()
+                    writer.writerow(row)
+        path.replace(directory / filename)
