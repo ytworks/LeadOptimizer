@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 from rdkit import Chem
+from rdkit.Chem.rdEnumerateStereoisomers import StereoisomerEnumerator
 
 from leadopt.chemistry.generate import _ELEMENTS, _heavy, core_signature
 from leadopt.chemistry.poses import Box, core_rmsd
@@ -26,6 +27,11 @@ class Variant:
     routes: tuple[dict, ...]
     reason: str
     filter_reasons: tuple[str, ...]
+
+    @property
+    def valid_routes(self) -> tuple[dict, ...]:
+        """Origins compatible with this seed's actual fixed atom correspondence."""
+        return tuple(r for r in self.routes if not r["reason"] and tuple(r["fixed"]) == self.fixed)
 
 
 @cache
@@ -76,7 +82,7 @@ def catalog_report(config: Config) -> dict:
     }
 
 
-def _products(parent, rule, errors):
+def _products(parent, rule, errors, protected):
     # The upstream string-only enumerator drops react_atom_idx. Use the same
     # reaction and product checks before projecting that map into SMILES order.
     from biohop.chemistry import checked_product, compile_reaction
@@ -93,20 +99,50 @@ def _products(parent, rule, errors):
         if result is None:
             continue
         text, site = result
-        # checked_product writes canonical isomeric SMILES. The same molecule
-        # can arise from distinct sites, each with its own reaction atom order.
-        order = json.loads(product.GetProp("_smilesAtomOutputOrder"))
-        child = Chem.MolFromSmiles(text)
-        if child is None or core_signature(product, order) != core_signature(
-            child, range(child.GetNumAtoms())
+        for isomer, smiles in _stereoisomers(product, text, protected):
+            # Stereochemistry can change canonical SMILES order. Derive the
+            # retained atom correspondence separately for every isomer.
+            order = json.loads(isomer.GetProp("_smilesAtomOutputOrder"))
+            child = Chem.MolFromSmiles(smiles)
+            if child is None or core_signature(isomer, order) != core_signature(
+                child, range(child.GetNumAtoms())
+            ):
+                raise ValueError("BioIsosterHopping product atom order mismatch")
+            mapping = [
+                [idx, atom.GetIntProp("react_atom_idx")]
+                for idx, old in enumerate(order)
+                if (atom := isomer.GetAtomWithIdx(old)).HasProp("react_atom_idx")
+            ]
+            yield child, smiles, site, mapping
+
+
+def _stereoisomers(product, text, protected):
+    """Keep disallowed, unresolved products in the seed ledger for diagnosis."""
+    if protected is None:
+        yield product, text
+        return
+
+    def new_center(info):
+        if (
+            info.type != Chem.StereoType.Atom_Tetrahedral
+            or info.specified != Chem.StereoSpecified.Unspecified
         ):
-            raise ValueError("BioIsosterHopping product atom order mismatch")
-        mapping = [
-            [idx, atom.GetIntProp("react_atom_idx")]
-            for idx, old in enumerate(order)
-            if (atom := product.GetAtomWithIdx(old)).HasProp("react_atom_idx")
-        ]
-        yield child, text, site, mapping
+            return False
+        atom = product.GetAtomWithIdx(info.centeredOn)
+        return (
+            not atom.HasProp("react_atom_idx") or atom.GetIntProp("react_atom_idx") not in protected
+        )
+
+    unknown = [
+        s
+        for s in Chem.FindPotentialStereo(product)
+        if s.specified != Chem.StereoSpecified.Specified
+    ]
+    if not 1 <= len(unknown) <= 2 or not all(map(new_center, unknown)):
+        yield product, text
+        return
+    for isomer in StereoisomerEnumerator(product, verbose=False):
+        yield isomer, Chem.MolToSmiles(isomer)
 
 
 def _eligibility(mol, blocked):
@@ -134,12 +170,19 @@ def enumerate_variants(
     parent.RemoveAllConformers()
     original = core_signature(parent, fixed)
     source = Chem.MolToSmiles(parent)
+    protected = None
+    if config.biohop.enumerate_new_stereocenters:
+        protected = set(fixed) | {
+            s.centeredOn
+            for s in Chem.FindPotentialStereo(parent)
+            if s.type == Chem.StereoType.Atom_Tetrahedral
+        }
     errors = set()
     products = {}
     blocked = [Chem.MolFromSmarts(s) for s in config.structural_filters.forbidden_smarts]
     for rule in _rules(db, config.biohop):
         rid = rule["rule_id"]
-        for child, text, site, mapping in _products(parent, rule, errors):
+        for child, text, site, mapping in _products(parent, rule, errors, protected):
             if text == source:
                 continue
             _, routes = products.setdefault(text, (child, {}))
@@ -155,11 +198,14 @@ def enumerate_variants(
                 "fixed": mapped if valid else [],
                 "reason": "" if valid else "fixed_core_mismatch",
             }
-            routes.setdefault((rid, site), route)
+            routes.setdefault((rid, site, tuple(map(tuple, mapping))), route)
     variants = []
     for text, (child, routes) in sorted(products.items()):
         paths = tuple(
-            sorted(routes.values(), key=lambda r: (r["reason"], r["rule_id"], r["atom_indices"]))
+            sorted(
+                routes.values(),
+                key=lambda r: (r["reason"], r["rule_id"], r["atom_indices"], r["mapping"]),
+            )
         )
         best = paths[0]
         reason = best["reason"] or _eligibility(child, blocked)
@@ -190,10 +236,8 @@ def pose_for_variant(
     pocket = read_pocket(receptor, template)
     mappings = [
         [tuple(pair) for pair in route["mapping"]]
-        for route in variant.routes
-        if not route["reason"]
-        and tuple(route["fixed"]) == variant.fixed
-        and len(route["mapping"]) >= 3
+        for route in variant.valid_routes
+        if len(route["mapping"]) >= 3
     ]
     if not mappings:
         raise ValueError("insufficient_retained_atoms")

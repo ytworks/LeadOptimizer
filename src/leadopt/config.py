@@ -131,6 +131,7 @@ class BioHop(_Section):
     enabled: bool = False
     extended: bool = False
     reverse: bool = False
+    enumerate_new_stereocenters: bool = False
     template_fraction: Fraction = 0.5
     max_seeds_per_parent: PositiveInt | None = None
     num_conformers: int = Field(4, ge=1, le=64)

@@ -60,6 +60,7 @@ biohop:
   enabled: false
   extended: false  # MMP 由来の規則を追加
   reverse: false   # 推定した逆方向も追加
+  enumerate_new_stereocenters: false  # 固定部外に新設した四面体中心を最大 2 個まで列挙
   template_fraction: 0.5  # 元の親から直接生成する割合
   max_seeds_per_parent: null  # 元の親を含まない変換体起点数の上限
   num_conformers: 4  # FLOWR.ROOT 用の 3D 配置で試す配座数
@@ -207,8 +208,8 @@ docking:
   # 全バッチを合わせた親あたりのマッピング候補数
   shortlist_per_parent: 12
 
-  # nullはankyraの既定値
-  # 自動緩和しない
+  # null の場合は明示固定部の重原子数、固定部がなければ ankyra の既定値
+  # 数値を指定すると固定部の有無にかかわらずその下限を使う
   min_core_atoms: null
 
   # ankyraとFastMapperの候補全重原子RMSD

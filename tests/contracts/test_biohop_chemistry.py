@@ -88,9 +88,73 @@ def test_fixed_site_preserves_other_symmetric_route(parent):
     assert valid["atom_indices"] == [20] and not v.reason
     assert [v.fixed[0], 10] in valid["mapping"]
     assert blocked["atom_indices"] == [10] and blocked["reason"] == "fixed_core_mismatch"
+    assert v.valid_routes == (valid,)
     fixed = tuple(range(parent.GetNumHeavyAtoms()))
     products, _ = biohop.enumerate_variants(parent, fixed, cfg)
     assert products and all(v.reason == "fixed_core_mismatch" for v in products)
+
+
+def test_preserve_alternate_symmetric_mappings_from_one_site():
+    parent = Chem.MolFromSmiles("Cc1ccc(C)cc1")
+    products, _ = biohop.enumerate_variants(parent, (0,), Config(biohop={"enabled": True}))
+    v = next(v for v in products if v.routes[0]["rule_id"] == "RG010-F")
+    assert len(v.routes) == 2 and v.routes[0]["atom_indices"] == v.routes[1]["atom_indices"]
+    assert {tuple(map(tuple, r["mapping"])) for r in v.routes} == {
+        ((0, 0), (4, 5)),
+        ((0, 5), (4, 0)),
+    }
+    assert len(v.valid_routes) == 1
+    assert [v.fixed[0], 0] in v.valid_routes[0]["mapping"]
+
+
+def test_optional_new_stereocenters_enumerated_with_canonical_atom_mapping(parent):
+    cfg = Config(biohop={"enabled": True, "enumerate_new_stereocenters": True})
+    products, errors = biohop.enumerate_variants(parent, (), cfg)
+    assert not errors
+    assert Counter(v.reason for v in products) == {"": 80, "predock_filtered": 18}
+    enumerated = [v for v in products if "@" in v.smiles]
+    assert len({v.smiles for v in enumerated}) == 48
+    heavy = Chem.RemoveHs(parent)
+    for v in enumerated:
+        assert v.smiles == canonical(v.mol)
+        assert all(
+            s.specified == Chem.StereoSpecified.Specified for s in Chem.FindPotentialStereo(v.mol)
+        )
+        for route in v.valid_routes:
+            left, right = zip(*route["mapping"], strict=True)
+            assert core_signature(v.mol, left) == core_signature(heavy, right)
+
+
+def _stereo_products(smiles, rule, fixed=()):
+    cfg = Config(biohop={"enabled": True, "enumerate_new_stereocenters": True})
+    parent = Chem.MolFromSmiles(smiles)
+    products, _ = biohop.enumerate_variants(parent, fixed, cfg)
+    return [v for v in products if v.routes[0]["rule_id"] == rule]
+
+
+def test_enumeration_preserves_existing_stereo_and_fixed_indices():
+    parent = "C[C@H](F)NC(=O)c1ccc(Cl)cc1"
+    fixed = (0, 1, 2)
+    expected = core_signature(Chem.MolFromSmiles(parent), fixed)
+    products = _stereo_products(parent, "LK025-F", fixed)
+    assert len(products) == 4
+    for variant in products:
+        assert len(variant.fixed) == 3
+        assert expected == core_signature(variant.mol, variant.fixed)
+
+
+@pytest.mark.parametrize(
+    "smiles,rule,fixed",
+    [
+        ("CC(F)NC(=O)c1ccc(Cl)cc1", "LK024-F", ()),  # inherited unresolved center
+        ("CCC=CC(=O)NC", "LK024-F", ()),  # double bond
+        ("CC(F)(NC(=O)c1ccccc1)NC(=O)c1ccccc1", "LK025-F", ()),  # three new centers
+        ("CC(F)(c1ccccc1Cl)c1ccccc1Cl", "FG010-F", (1,)),  # fixed prochiral atom
+    ],
+)
+def test_unresolved_stereo_outside_opt_in_stays_excluded(smiles, rule, fixed):
+    (v,) = _stereo_products(smiles, rule, fixed)
+    assert v.reason == "undefined_stereo"
 
 
 def test_catalog_failures_and_unsupported_products_are_recorded():

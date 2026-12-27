@@ -11,6 +11,7 @@ biohop:
   enabled: true
   extended: false
   reverse: false
+  enumerate_new_stereocenters: false
   template_fraction: 0.5
   max_seeds_per_parent: null
   num_conformers: 4

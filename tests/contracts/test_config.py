@@ -36,6 +36,7 @@ def test_biohop_is_opt_in_and_keeps_the_parent_and_generation_limits():
     assert not ordinary.biohop.enabled
     enabled = load_config(EXAMPLE.with_name("leadopt.biohop.yaml"))
     assert enabled == Config(biohop={"enabled": True})
+    assert not enabled.biohop.enumerate_new_stereocenters
     assert enabled.biohop.max_seeds_per_parent is None
     small = load_config(EXAMPLE.with_name("leadopt.biohop.smoke.yaml"))
     assert small.biohop.enabled and small.biohop.max_seeds_per_parent == 2
@@ -111,6 +112,7 @@ def test_off_is_a_string_and_scientific_notation_is_numeric(tmp_path):
         "biohop: {enabled: 1}",
         "biohop: {extended: 'true'}",
         "biohop: {reverse: yes}",
+        "biohop: {enumerate_new_stereocenters: 1}",
         "biohop: {template_fraction: -0.01}",
         "biohop: {template_fraction: 1.01}",
         "biohop: {max_seeds_per_parent: 0}",
