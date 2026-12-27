@@ -124,3 +124,21 @@ def test_optional_pains_and_unrounded_minima():
 def test_strict_config(data):
     with pytest.raises(ValueError):
         Config(predock_filter=data)
+
+
+def test_sulfur_balance_is_checked_at_every_site_independent_of_numbering():
+    mol = Chem.MolFromSmiles("C[S+](C)CC[S+]([O-])C")
+    for sample in (mol, Chem.RenumberAtoms(mol, list(reversed(range(mol.GetNumAtoms()))))):
+        assert screen(sample, PredockFilter()) == ("sulfur_cation",)
+        assert screen(sample, PredockFilter(sulfur_cation=False)) == ()
+    assert screen(Chem.MolFromSmiles("C[S+]([O-])CC[S+]([O-])C"), PredockFilter()) == ()
+
+
+@pytest.mark.parametrize("smiles", ["CNC(=O)NC", "COC(=O)NC", "c1cccnc1NC(=O)NC", "CS(=O)(=O)N"])
+def test_carbonyl_linkers_and_sulfonamides_are_not_saturated_alerts(smiles):
+    assert screen(Chem.MolFromSmiles(smiles), PredockFilter()) == ()
+
+
+@pytest.mark.parametrize("smiles", ["CNCNC", "COCNC"])
+def test_saturated_aminal_alerts_are_preserved(smiles):
+    assert "unstable_structure" in screen(Chem.MolFromSmiles(smiles), PredockFilter())

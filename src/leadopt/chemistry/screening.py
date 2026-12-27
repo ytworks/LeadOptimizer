@@ -46,7 +46,7 @@ def _alerts():
         "[F,Cl,Br,I,#7,#8]N",
         "n[N,O,S]",
         "[#8]~[#8]",
-        "[#7,#8,#32][#8,#32][#7,#8,#32]",
+        "[#7,#8][#8][#7,#8]",
         "[N;v2;D2;+]",
         "[N;v3;+]",
         "[N+]C=O",
@@ -64,8 +64,8 @@ def _alerts():
         "[c,n]C=C",
         "[CH2]=C*",
         "[CH2]=[#6]",
-        "[NH,NH2]C[#7]",
-        "[N&!H0&v3,N&!H0&+&v4,O&H1&+0,S&H1&+0,n&H1&+0]C[N,O]",
+        "[NH,NH2][CX4][#7]",
+        "[N&!H0&v3,N&!H0&+&v4,O&H1&+0,S&H1&+0,n&H1&+0][CX4][N,O]",
         "[N&!H0&v3,N&!H0&+&v4,O&+0,S&+0]C=C",
     )
     for chain in ("NNN", "NON", "ONN"):
@@ -219,11 +219,12 @@ def screen(mol: Chem.Mol, rules: PredockFilter) -> tuple[str, ...]:
         reasons.append("bredt_rule")
     if rules.sulfur_cation or rules.unstable_sulfur:
         sulfur = [a for a in m.GetAtoms() if a.GetAtomicNum() == 16]
-        charged = [a for a in sulfur if a.GetFormalCharge() == 1]
-        if rules.sulfur_cation and charged:
-            balance = 1 + sum(a.GetFormalCharge() for a in charged[-1].GetNeighbors())
-            if balance:
-                reasons.append("sulfur_cation")
+        if rules.sulfur_cation and any(
+            1 + sum(n.GetFormalCharge() for n in atom.GetNeighbors()) != 0
+            for atom in sulfur
+            if atom.GetFormalCharge() == 1
+        ):
+            reasons.append("sulfur_cation")
         if rules.unstable_sulfur and sulfur and _sulfur_alert(m):
             reasons.append("unstable_sulfur")
     if (
