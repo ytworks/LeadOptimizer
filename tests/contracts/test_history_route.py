@@ -161,3 +161,35 @@ def test_first_bundle_must_recheck_seed_endpoint_and_core_before_preflight(
     )
     with pytest.raises(ValueError, match="pose|fixed core"):
         search._check_anchors(job, records)
+
+
+@pytest.mark.parametrize(
+    "fixed,docked_shift,bundle_shift,reason",
+    [
+        (False, 0.0, 0.20, "pose"),
+        # The change fits SDF rounding tolerance but crosses the seed's 0.5 Å core limit.
+        (True, 0.49998, 0.50002, "fixed core"),
+    ],
+)
+def test_generated_bridge_must_match_its_docked_pose_and_seed_core(
+    tmp_path, fixed, docked_shift, bundle_shift, reason
+):
+    core = tuple(range(1, 7)) if fixed else ()
+    seed = pose("Fc1ccccc1", 0)
+    search = Search(tmp_path, Config(), None, seed, core, None, None, "v")
+    search.cores = {"C": core, "I": core}
+    child = pose("Clc1ccccc1", 0)
+    helper = pose("Cc1ccccc1", docked_shift)
+    records = {
+        name: GenerationRecord(Candidate(name, name, "seed", 1, "L", mol), name, "b", -8.0)
+        for name, mol in (("C", child), ("I", helper))
+    }
+    # The virtual intermediate has no generated proposal or entry in search.cores.
+    job = SimpleNamespace(
+        poses={"seed": seed, "C": child, "I": Chem.Mol(helper), "FM_INT_1": pose("Oc1ccccc1", 0)},
+        paths={"C": ("seed", "FM_INT_1", "I", "C")},
+    )
+    search._check_anchors(job, records)
+    job.poses["I"] = pose("Cc1ccccc1", bundle_shift)
+    with pytest.raises(ValueError, match=reason):
+        search._check_anchors(job, records)

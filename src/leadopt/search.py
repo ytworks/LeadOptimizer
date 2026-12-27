@@ -406,6 +406,7 @@ class Search:
             parent = parents[pid]
             proposed = {}
             rejected = Counter()
+            filtered_count = 0
             generated = set()
             # Keep every proposal even if the generator or its docking process is interrupted.
             for name, item in zip(batch.proposal_ids, streams[pid], strict=False):
@@ -414,6 +415,7 @@ class Search:
                 reasons = records[name].filter_reasons
                 generated.add(item.smiles)
                 if reasons:
+                    filtered_count += 1
                     rejected.update(reasons)
                 else:
                     proposed[name] = item
@@ -438,7 +440,7 @@ class Search:
                     "predock_filtered",
                     generation=generation,
                     batch=batch.batch_id,
-                    excluded=sum(rejected.values()),
+                    excluded=filtered_count,
                     admitted=len(proposed) + len(excluded),
                     filter_reasons=dict(rejected),
                 )
@@ -526,19 +528,25 @@ class Search:
         for name in job.poses.keys() & known.keys():
             if not same_pose(job.poses[name], known[name], max_rmsd=limit):
                 raise ValueError(f"Changed pose for an existing network node: {name}")
-        for target, route in job.paths.items():
-            proposal = records[target].candidate
-            pose = job.poses[target]
+        # A generated proposal retains its docking contract even if the
+        # planner uses it only to connect another endpoint.
+        helpers = {k for route in job.paths.values() for k in route[1:-1] if k in records}
+        for name in sorted(job.paths.keys() | helpers):
+            proposal = records[name].candidate
+            pose = job.poses[name]
             if not same_pose(pose, proposal.mol, max_rmsd=limit):
-                raise ValueError(f"Endpoint pose differs from the accepted docking pose: {target}")
+                raise ValueError(f"Transferred pose differs from the accepted docking pose: {name}")
             if self.seed.core:
-                pairs = list(zip(self.seed.core, self.cores[target], strict=True))
+                if name not in self.cores:
+                    raise ValueError(f"Missing fixed core mapping: {name}")
+                pairs = list(zip(self.seed.core, self.cores[name], strict=True))
                 if (
                     core_rmsd(self.seed.mol, pose, [pairs])
                     > self.config.generation.max_fixed_core_rmsd_A
                 ):
-                    raise ValueError(f"Transferred fixed core displaced from the seed: {target}")
-            parent = proposal.parent_pose_id
+                    raise ValueError(f"Transferred fixed core displaced from the seed: {name}")
+        for target, route in job.paths.items():
+            parent = records[target].candidate.parent_pose_id
             if parent != route[0] and not prefix(parent, route[0], self._fit(), self.observations):
                 raise ValueError("No validated prefix to the proposed extension")
 

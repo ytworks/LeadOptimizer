@@ -55,6 +55,40 @@ def test_disconnected_linker_keeps_its_id_without_spending_docking(
     assert summary["budget_used"]["docking_evaluations"] == 2
 
 
+def test_predock_event_counts_one_rejection_for_two_alerts_before_core_screening(
+    example, monkeypatch, capsys
+):
+    cfg = example.config.read_text().replace("max_generations: 2", "max_generations: 1")
+    cfg = cfg.replace("proposals_per_generation: 2", "proposals_per_generation: 3")
+    cfg = cfg.replace("proposals_per_parent: 2", "proposals_per_parent: 3")
+    example.config.write_text(cfg + "predock_filter: {minimums: {mw: 200}}\n")
+
+    def generate(*args, **kwargs):
+        mols = Chem.MolFromSmiles("Brc1ccccc1"), Chem.MolFromSmiles(LINKER), example.final
+        for i, mol in enumerate(mols, 1):
+            yield Proposal(mol, canonical(mol), (), f"grow:{i}", i)
+
+    monkeypatch.setattr(search, "generate", generate)
+    summary = _invoke(example.argv, capsys)
+    (stats,) = summary["generations"]
+    events = [json.loads(line) for line in (example.out / "events.jsonl").read_text().splitlines()]
+    (screened,) = (e for e in events if e["stage"] == "predock_filtered")
+    (core,) = (e for e in events if e["stage"] == "docking_core_rejected")
+    filtered, disconnected, kept = _rows(example.out / "generations/0001/all.csv")
+    assert filtered["predock_filtered"] == "1" and not filtered["docking_score"]
+    assert disconnected["docking_reason"] == "no_common_core" and kept["docking_score"]
+    assert (
+        screened["filter_reasons"]
+        == stats["filter_reasons"]
+        == {"unstable_structure": 1, "min_mw": 1}
+    )
+    assert screened["excluded"] == stats["predock_filtered"] == 1
+    assert screened["admitted"] == 2
+    assert screened["excluded"] + screened["admitted"] == stats["generated"] == 3
+    assert core["reasons"] == {"no_common_core": 1} and core["admitted"] == 1
+    assert summary["budget_used"]["docking_evaluations"] == 2
+
+
 def test_intermediate_with_insufficient_core_reserves_nothing(example, monkeypatch):
     events = []
     engine = search.Search(
