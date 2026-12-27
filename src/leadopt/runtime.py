@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from leadopt.config import Config
+from leadopt.sampling_progress import sample_progress
 
 # Pinned cuFEP scheduler.stop_jobs gives its job groups a shared 120 s.
 # MpsDaemon.stop can then take 60 s. Leave one heartbeat to persist state.
@@ -208,7 +209,7 @@ class Runtime:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
-    def _wait(self, process, stage):
+    def _wait(self, process, stage, cwd=None):
         remaining, reason = self._deadline(self._slots)
         grace = _RBFE_GRACE if stage == "rbfe" else min(5, remaining * 0.1)
         deadline = time.monotonic() + remaining
@@ -222,7 +223,8 @@ class Runtime:
                     process.wait(timeout=min(_HEARTBEAT, seconds))
                 except subprocess.TimeoutExpired:
                     self._save()
-                    self.emit(stage, status="running", usage=self.usage())
+                    detail = sample_progress(cwd) if stage == "rbfe" and cwd is not None else {}
+                    self.emit(stage, status="running", usage=self.usage(), **detail)
         except BaseException:
             if process.poll() is None:
                 self._stop(process, stage, min(deadline, time.monotonic() + grace))
@@ -286,7 +288,7 @@ class Runtime:
                     stdout=out,
                     stderr=err,
                 )
-                self._wait(process, stage)
+                self._wait(process, stage, cwd)
         except BaseException as exc:
             self.emit(stage, status="stopped", reason=str(exc))
             raise
