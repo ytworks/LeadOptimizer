@@ -65,5 +65,5 @@ RUN leadopt schema --config examples/leadopt.example.yaml --json >/dev/null \
  && env/bin/python -c 'from leadopt.adapters import native; import rdkit; assert rdkit.__version__ == "2026.09.3"' \
  && ankyra-python -I -c 'import ankyra'
 WORKDIR /work
-LABEL org.opencontainers.image.title="LeadOptimizer" org.opencontainers.image.source="https://github.com/ytworks/LeadOptimizer"
+LABEL org.opencontainers.image.title="LeadOptimizer" org.opencontainers.image.source="https://github.com/ytworks/LeadOptimizer" org.opencontainers.image.licenses="NOASSERTION"
 USER 1000:1000
