@@ -97,7 +97,9 @@ def _inspect(source, out):
         assert list(job.calculations) == _read(launch)["calculations"]
         assert _read(launch)["protocol"] == protocol
         assert job.endpoints[0] in queues[pid]
+        search._check_anchors(job, records)
         path, expected = native._guard(job)
+        native.audit_resolved(path, config.resources.rbfe_gpu_limit)
         assert digest(path) == _read(job.work / "launch.json")["config"]
         results = path.parent / "runs/0001/summary.json"
         assert (

@@ -33,7 +33,7 @@ def prefix(start, end, fit, observations):
     return None
 
 
-def same_pose(a, b):
+def same_pose(a, b, *, max_rmsd=float("inf")):
     """Require the ordered stereochemical graph and original SDF frame."""
     if canonical(a) != canonical(b):
         return False
@@ -41,8 +41,11 @@ def same_pose(a, b):
     if a.GetNumAtoms() != b.GetNumAtoms():
         return False
     order = tuple(range(a.GetNumAtoms()))
-    return order in a.GetSubstructMatches(b, useChirality=True, uniquify=False) and np.allclose(
-        a.GetConformer().GetPositions(), b.GetConformer().GetPositions(), atol=5.1e-5, rtol=0
+    if order not in a.GetSubstructMatches(b, useChirality=True, uniquify=False):
+        return False
+    delta = a.GetConformer().GetPositions() - b.GetConformer().GetPositions()
+    return bool(
+        np.all(np.abs(delta) <= 5.1e-5) and np.sqrt(np.mean(np.sum(delta**2, axis=1))) <= max_rmsd
     )
 
 

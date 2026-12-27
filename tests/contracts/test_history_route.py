@@ -90,3 +90,30 @@ def test_previously_checked_parent_can_supply_one_edge_even_when_one_slot_is_lef
     )
     with pytest.raises(ValueError, match="pose"):
         search._check_anchors(wrong, records)
+
+
+@pytest.mark.parametrize(
+    "seed_shift,docked_shift,bundle_shift,transfer_limit",
+    [
+        (0.20, 0.0, 0.0, 1.0),
+        (0.0, 0.0, 0.20, 1.0),
+        (0.0, 0.0, 0.00004, 0.00001),
+        (0.0, 0.49998, 0.50002, 1.0),
+    ],
+)
+def test_first_bundle_must_recheck_seed_endpoint_and_core_before_preflight(
+    tmp_path, seed_shift, docked_shift, bundle_shift, transfer_limit
+):
+    cfg = Config(docking={"max_pose_transfer_rmsd_A": transfer_limit})
+    core = tuple(range(1, 7))
+    seed = pose("Fc1ccccc1", 0)
+    search = Search(tmp_path, cfg, None, seed, core, None, None, "v")
+    search.cores = {"C": core}
+    candidate = Candidate("S", "C", "seed", 1, "L", pose("Clc1ccccc1", docked_shift))
+    records = {"C": GenerationRecord(candidate, "C", "batch", -8.0)}
+    job = SimpleNamespace(
+        poses={"seed": pose("Fc1ccccc1", seed_shift), "C": pose("Clc1ccccc1", bundle_shift)},
+        paths={"C": ("seed", "C")},
+    )
+    with pytest.raises(ValueError, match="pose|fixed core"):
+        search._check_anchors(job, records)

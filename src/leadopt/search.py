@@ -19,6 +19,7 @@ from leadopt.adapters.results import QCReport
 from leadopt.allocation import DockingBatch, fep_limits, reserve_generation
 from leadopt.artifacts import publish
 from leadopt.chemistry.generate import canonical, generate
+from leadopt.chemistry.poses import core_rmsd
 from leadopt.docking_budget import DockingBudget
 from leadopt.generation import GenerationResult, finish_generation
 from leadopt.generation_csv import GenerationRecord, outside_neighborhood, write_generation_csv
@@ -380,11 +381,24 @@ class Search:
             )
 
     def _check_anchors(self, job, records):
-        for name in job.poses.keys() & self.poses.keys():
-            if not same_pose(job.poses[name], self.poses[name]):
+        limit = self.config.docking.max_pose_transfer_rmsd_A
+        known = {**self.poses, "seed": self.seed.mol}
+        for name in job.poses.keys() & known.keys():
+            if not same_pose(job.poses[name], known[name], max_rmsd=limit):
                 raise ValueError(f"Changed pose for an existing network node: {name}")
         for target, route in job.paths.items():
-            parent = records[target].candidate.parent_pose_id
+            proposal = records[target].candidate
+            pose = job.poses[target]
+            if not same_pose(pose, proposal.mol, max_rmsd=limit):
+                raise ValueError(f"Endpoint pose differs from the accepted docking pose: {target}")
+            if self.seed.core:
+                pairs = list(zip(self.seed.core, self.cores[target], strict=True))
+                if (
+                    core_rmsd(self.seed.mol, pose, [pairs])
+                    > self.config.generation.max_fixed_core_rmsd_A
+                ):
+                    raise ValueError(f"Transferred fixed core displaced from the seed: {target}")
+            parent = proposal.parent_pose_id
             if parent != route[0] and not prefix(parent, route[0], self._fit(), self.observations):
                 raise ValueError("No validated prefix to the proposed extension")
 
