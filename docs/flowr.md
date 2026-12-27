@@ -59,6 +59,24 @@ RDKit で補う。構造検査や重複除外があるので、この値は出�
 通常の起動時は `leadopt-flowr --check` を内部から実行し、CUDA への配置と
 重みの読込を検査する。GPU 不足、モデル不在、ハッシュ不一致では混合モードも開始しない。
 
+## バイオアイソスター変換体を使う
+
+[小規模の BioHop 設定](../examples/leadopt.biohop.smoke.yaml) を使う場合は、
+既存の `generation` に上記の生成方法を追加する。BioIsosterHopping のコードと規則は
+GPU ベースに含まれ、モデル用イメージへ継承される。
+親ごとの生成枠を元の親と変換体が共有する。各生成シードに配分された枠の中で
+`flowr_root` または `hybrid` を使う。`biohop.template_fraction` は元の親への配分、
+`generation.hybrid_flowr_fraction` は混合生成でモデルを試す割合を指定する。
+
+元の親は採用済みの座標を使う。変換体は、反応で保持された 3 個以上の重原子と
+元の親の対応を元に [FastMapper の配座生成](https://github.com/ytworks/FastMapper/blob/8aa244f228a5b3fa1554ddca71122afa368fbba2/src/fastmapper/pose.py)
+で受容体座標系に配置する。`biohop.num_conformers` は 1 変換体の対応全体で
+試す配座数で、既定は 4。構造と原子順、有限な 3D 座標、箱、受容体との衝突、
+親との共通部分と初期シード固定部の RMSD を検査する。
+合格する配座がなければ、その変換体を使ったモデル推論は行わない。
+生成用の配置にはドッキング得点を付けず、RBFE にも渡さない。
+変換体自身と生成物は候補として元の親を参照するドッキングでポーズを決める。
+
 ## 受け渡しの検証
 
 [ワーカー](../src/leadopt/adapters/flowr_worker.py) は受容体と親の座標・重原子順を
@@ -90,7 +108,7 @@ docker run --rm --init --network=none --pull=never --gpus device=0 --shm-size=16
 
 ## 実機で確認した範囲
 
-固定した重みを使い、上記の 4 方式で GPU 推論の呼び出しを確認した。
+以下は BioHop 導入前の結果。固定した重みを使い、上記の 4 方式で GPU 推論の呼び出しを確認した。
 別に、3 入力の `hybrid` 実行で 12 回のモデル試行のうち 2 件が構造検査等を通過し、
 RDKit 由来の 22 件と合わせて 24 件をドッキングした。生の得点は 23 件、
 採用可能なポーズは 20 件だった。この実行では時間上限を小さく設定し、

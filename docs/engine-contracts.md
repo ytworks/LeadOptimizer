@@ -8,6 +8,7 @@ FastMapper、cuFEP の各 HEAD に差分はなかった。下記の組合せで�
 
 | 依存先 | 採用コミット | 再利用する実装 | leadopt が責任を持つ処理 |
 |---|---|---|---|
+| [BioIsosterHopping](https://github.com/ytworks/BioIsosterHopping/tree/090a0ba2aac4fd64eddb711875aa22141a00845c) | `090a0ba2aac4fd64eddb711875aa22141a00845c` | `catalog.Catalog.validate`、`generate.select`、`chemistry.compile_reaction` と `checked_product` | 反応前後の重原子対応、固定部、変換規則と出典、生成シードの適格性を確認 |
 | [ankyra](https://github.com/ytworks/ankyra/tree/e0348fca188e142d584fa483067e52cdf0c78f33) | `e0348fca188e142d584fa483067e52cdf0c78f33` | `prep.template.filter_by_common_core`、`prep.ligand.write_sdf_files`、`engines.unidock2.build_config` | 準備後の原子順、親対照、固定部、共有 SDF の各ポーズと得点を照合 |
 | [FastMapper](https://github.com/ytworks/FastMapper/tree/8aa244f228a5b3fa1554ddca71122afa368fbba2) | `8aa244f228a5b3fa1554ddca71122afa368fbba2` | `planner._assess`、`intermediates.suggest/choose`、`output.export`、`fep.load_bundle`、`fastmapper-fep prepare` | 位置決め済みの重原子ビューを与え、実行する経路と補修辺を限定。失敗した束の一部分をそのまま起動しない |
 | [cuFEP](https://github.com/ytworks/cuFEP/tree/d2fe912b2a01f69135640e07753b3e1c7ebd88b8) | `d2fe912b2a01f69135640e07753b3e1c7ebd88b8` | `prep.protein.prepare_protein`、`rbfe.prep.prepared_edge`、`cufep rbfe run`、生成された `analyze.sh` | 準備済みの両脚を照合し、暗黙の代替を禁止。各辺の品質を検査して世代をまたぐ推定を再計算 |
@@ -30,11 +31,24 @@ FastMapper、cuFEP の各 HEAD に差分はなかった。下記の組合せで�
 | `7bc98cb0d2c32c901f475ccc59d151504c6ad3d9` | `a61718791e82003aeae8696f4b8959d811fd76b06925ec66d2a46dfaa42ddee9` | レビュー修正後の 8 GPU 本計算・解析・再開 |
 | `a64978164fa26369d07d2fc72b89b502b6d5fe26` | `ecb875d88a5406bd6f7dff981c9267871a766e4252f50ad17eaeab01fa32889e` | 非 root 用キャッシュの修正後に再ビルド。保存結果の再開と再生を検証 |
 
-生成・物性評価は RDKit 2026.09.3、ankyra は RDKit 2026.09.2、
+BioIsosterHopping を含む生成・物性評価は RDKit 2026.09.3、ankyra は RDKit 2026.09.2、
 FastMapper のネイティブ準備と cuFEP は RDKit 2026.03.1、OpenMM 8.6.1。
 別々の Python で実行する。版をまたいで SDF の出力順や化学構造の一致を仮定しない。
 ダウンロードした依存の利用条件は配布前に個別に確認する。[cuFEP の案内](https://github.com/ytworks/cuFEP/blob/d2fe912b2a01f69135640e07753b3e1c7ebd88b8/docs/LICENSING.md)
 とイメージ内の `/licenses` を参照。レジストリ公開は行っていない。
+
+## バイオアイソスター変換の確認
+
+BioHop を有効にすると、[変換処理](../src/leadopt/chemistry/biohop.py) が
+`biohop` パッケージの Python ソースと同梱のデータ CSV を照合する。
+ファイルごとの相対パスと SHA-256 から求めたハッシュは、ロックの `sha256.biohop` と
+一致する必要がある。複数の反応経路から同じ構造が得られても、規則 ID、出典 ID、
+親の置換部位、残った原子の対応を経路ごとに残す。番号は通常の水素を除いた後の
+0 始まりで、対応の順序は変換体、元の親とする。
+
+RDKit での生成は分子グラフを使う。[FLOWR.ROOT](flowr.md) に渡す変換体は
+`fastmapper.pose.generate_poses` で生成用の座標を作る。ドッキングと FEP では
+元の親を比較基準とし、生成に使った配座から結合改善を判定しない。
 
 ## 監査の順序
 

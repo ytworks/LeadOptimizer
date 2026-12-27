@@ -52,6 +52,28 @@ docker run --rm --init --stop-timeout 210 --network=none --gpus all --shm-size=1
 通常版で指定すると開始前の診断で停止します。
 配置や結合の良否は予測であり、実測活性を示すものではありません。
 
+## バイオアイソスターからも生成する
+
+各世代の親を BioIsosterHopping で変換し、元の親と各変換体から同じ生成器で
+候補を作れます。上の起動例で、YAML を次のファイルに置き換えます。
+
+```bash
+cp examples/leadopt.biohop.smoke.yaml input/constraints.yaml
+```
+
+この試験例は 1 世代、24 件、RBFE 最大 1 辺です。適格な変換体が 2 件以上あり、
+全枠を使える場合、元の親から 12 件、変換体ごとに自身 1 件と追加生成 5 件を
+評価します。変換体を増やしてもドッキングや計算の上限は変わりません。
+[通常探索用の例](examples/leadopt.biohop.yaml) は全親で世代あたり最大 3 万件です。
+既存の YAML では無効です。[設定項目](docs/settings.md#バイオアイソスターを起点とする生成)
+で標準 239 方向への MMP 追加、逆変換、生成配分、起点数を変更できます。
+
+固定骨格を指定すると変換時と追加生成時の両方で保持します。指定がなければ導入した
+部分を再編集できます。元の親から大きく離れた変換体も生成起点に使えます。
+変換体自身と追加生成物を評価するときは、元の親に対して類似度・重原子数差を検査し、
+事前フィルターを通過した分子だけをドッキングします。ドッキングの参照ポーズと
+昇格判定の RBFE 比較親は、すべての枝で世代開始時の親です。
+
 ## シードの骨格を全世代で固定する
 
 YAML の既存の `generation` に固定部分を指定します。次の例は TYK2 の
@@ -189,6 +211,11 @@ JSON 配列で残し、ドッキング得点と FEP の計算値は空欄とし�
 `promotion_ddg_vs_parent` と `promotion_se_vs_parent` に残します。
 重複のため新しい枠を使わなかった構造の由来は `lineage.json` の `other_origins` で追えます。
 
+BioHop 有効時は同じ世代の `generation_seeds.csv` に元の親と変換体の一覧を残します。
+未使用・除外の理由、変換規則と部位、物性、配分数、生成数、ドッキング・FEP・昇格の
+件数を確認できます。`generation_seed_id` で世代別の 3 表と照合でき、
+`is_biohop_product` で変換体そのものと追加生成物を区別できます。
+
 RDKit の環・リンカー置換で親との類似度が不足した試行や、FLOWR.ROOT の
 重原子数差・類似度・保持部分の検査で外れた試行は、該当時だけ
 `outside_neighborhood.csv`（再生成時は `outside_neighborhood_resample.csv`）
@@ -213,19 +240,29 @@ QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_al
 [中間体の受け渡し試験](docs/engine-contracts.md#受け渡しの再現試験) は
 通常運用の外で明示的に実行します。
 
-固定した [依存先](docker/dependencies.lock.json) のうち、CPU 試験には FastMapper と ankyra の
-ソースを使います。新しい作業用チェックアウトで次を実行します。
+CPU 試験には [固定した依存先](docker/dependencies.lock.json) のうち、ankyra、
+FastMapper、BioIsosterHopping のソースを使います。新しいチェックアウトで
+Python 3.12 と uv を用意し、リポジトリ直下で次を実行します。
 
 ```bash
+uv sync --locked
 git clone https://github.com/ytworks/ankyra.git .engines/ankyra
 git -C .engines/ankyra checkout --detach e0348fca188e142d584fa483067e52cdf0c78f33
 git clone https://github.com/ytworks/FastMapper.git .engines/FastMapper
 git -C .engines/FastMapper checkout --detach 8aa244f228a5b3fa1554ddca71122afa368fbba2
-PYTHONPATH=.engines/FastMapper/src .venv/bin/python -m pytest -q
+git clone https://github.com/ytworks/BioIsosterHopping.git .engines/BioIsosterHopping
+git -C .engines/BioIsosterHopping checkout --detach 090a0ba2aac4fd64eddb711875aa22141a00845c
+(
+  export PYTHONPATH=.engines/FastMapper/src:.engines/BioIsosterHopping/src
+  RDK_USE_LEGACY_STEREO_PERCEPTION=0 .venv/bin/python -m pytest -q &&
+  RDK_USE_LEGACY_STEREO_PERCEPTION=1 .venv/bin/python -m pytest -q
+)
 ```
 
 CPU 試験には模擬した Uni-Dock2 の出力と cuFEP の準備データを含みます。
-FastMapper 自体のマッピングと出力の再読込には実コードを使います。
+BioIsosterHopping の変換、FastMapper のマッピングと出力の再読込には実コードを使います。
+公式 Docker では [ビルドスクリプト](scripts/build-docker.sh) が固定版を取得します。
+実行時に追加のリポジトリや規則ファイルを渡す必要はありません。
 
 実機用の試験は CUDA・cuPotential が使える環境で、固定した cuFEP と FastMapper、
 `fastmapper-fep`、pytest を導入してから明示的に実行します。

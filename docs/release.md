@@ -14,6 +14,10 @@
    利用可能な GPU 8 枚、Git、curl、jq、tar と sha256sum を用意する。
    Python と uv は CI が検証用に準備する。利用者の `leadopt run` には不要。
 2. CPU 試験後に一度だけビルドし、`docker image inspect` のローカル ID を固定する。
+   ビルド時には FastMapper と BioIsosterHopping を完全な Git SHA で取得し、
+   `mapper_src` と `biohop_src` の名前で BuildKit に渡す。規則と出典の CSV は
+   イメージに含め、`Catalog.validate()` と標準 239 方向・全 528 方向の件数を検査する。
+   取得にはネットワークが必要。実行時の規則取得や外部 API 呼び出しは不要。
    [Syft](https://oss.anchore.com/docs/guides/sbom/scan-targets/) の Linux x64 配布物の
    SHA-256 を照合し、その ID を指定して SPDX JSON を生成する。
    [release.py](../scripts/release.py) で配布条件の文書、依存ロック、cuPotential、
@@ -24,14 +28,15 @@
 4. 合格時の Actions 成果物 `qualification-<完全なコミットSHA>` に
    `leadopt.spdx.json` と `qualification.json` が入る。後者の `image_id`、
    `revision`、`sbom_sha256`、`dependency_lock_sha256`、通知文ごとのハッシュを
-   確認する。SBOM の自動検出には漏れがあり得る。ソースだけで同梱する FastMapper
-   やバイナリは [固定値](../docker/dependencies.lock.json) も併せて調べる。
+   確認する。SBOM の自動検出には漏れがあり得る。ソースだけで同梱する FastMapper、
+   BioIsosterHopping と各バイナリは [固定値](../docker/dependencies.lock.json) も併せて調べる。
 
 ## 配布前の確認事項
 
 | 対象 | 確認先と扱い |
 |---|---|
 | leadopt、ankyra、FastMapper、cuFEP | 各プロジェクトは Apache-2.0。イメージの `/licenses` に各 LICENSE を保持する。ベースのライセンス表示は派生イメージ全体の許諾に流用しない。 |
+| BioIsosterHopping | [固定版の LICENSE](https://github.com/ytworks/BioIsosterHopping/blob/090a0ba2aac4fd64eddb711875aa22141a00845c/LICENSE) は Apache-2.0。`/licenses/BioIsosterHopping-LICENSE` の SHA-256 を配布検証で照合する。規則、出典、比較データの再配布条件も個別に確認する。 |
 | CUDA、互換ライブラリ、Conda の CUDA 依存 | [NVIDIA SDK 契約 §1.1 と CUDA 補足](https://docs.nvidia.com/cuda/eula/index.html) の対象版、再配布可能なファイル一覧、アクセス条件、通知義務を実ファイルと照合する。ベースイメージの配布条件も確認する。 |
 | cuPotential | [ソースの区分](https://github.com/ytworks/cuPotential/blob/92c0a4f298c44a612e984cd0143cce025c6406dc/LICENSE) と [ランタイム契約](https://github.com/ytworks/cuPotential/blob/92c0a4f298c44a612e984cd0143cce025c6406dc/LICENSE-cupo.txt) を分けて確認する。プラグインのソースは Apache-2.0。独自契約の libcupo は §1.1(d) の追加機能、アプリ経由のアクセス、利用者向け契約等の条件と §2 の制限を確認する。§2.12 に関わる性能情報は書面による許可なしに外部提供しない。 |
 | Uni-Dock2 | [上流 LICENSE](https://github.com/dptech-corp/Uni-Dock2/blob/76478be3a6d3b5d9f87b4ad57f4ae400df846bd1/LICENSE) は Apache-2.0。固定した conda パッケージの license 欄は空だった。実際に含まれる unidock_engine と unidock_processing 0.6.3 の METADATA にある Apache-2.0 表示、NOTICE と LICENSE、配布パッケージの SHA-256 を照合する。リンク済みライブラリや同梱依存も審査する。 |
