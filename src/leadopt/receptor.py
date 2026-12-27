@@ -77,7 +77,7 @@ def _scan(path: Path) -> dict[str, set[str]]:
                 raise ValueError("Receptor atom after end of model")
             if line[16:17] != " ":
                 raise ValueError("Unresolved receptor alternate location")
-            key = segment, line[12:16], line[21:27]
+            key = segment, line[12:16].strip(), line[21:27]
             serial = line[6:11].strip()
             if not serial or key in seen or serial in serials:
                 raise ValueError("Duplicate or missing receptor atom identifier")

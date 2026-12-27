@@ -41,7 +41,12 @@ def test_multi_record_file_is_not_a_seed():
 
 @pytest.mark.parametrize(
     ("smiles", "reason"),
-    [("CC[NH3+]", "neutral"), ("CCO.C", "single ligand"), ("CCI", "element")],
+    [
+        ("CC[NH3+]", "neutral"),
+        ("CCO.C", "single ligand"),
+        ("CCI", "element"),
+        ("[2H]CCO", "hydrogen"),
+    ],
 )
 def test_unsupported_seeds_fail_before_docking(tmp_path, smiles, reason):
     mol = Chem.AddHs(Chem.MolFromSmiles(smiles))

@@ -257,26 +257,48 @@ def _stereo(edits):
             yield site, None
 
 
-def _core(mol, fixed):
-    """Compare the induced graph in seed order. No edit reorders retained neighbors."""
+def core_signature(mol, fixed):
+    """Induced heavy graph in seed order, independent of external ordinary H.
+
+    An RDKit tetrahedral tag is relative to bond order. Compare parity in
+    fixed-neighbor order, then order any remaining neighbors canonically.
+    Fragment SMILES alone loses chirality at a partially retained center.
+    """
     positions = {index: pos for pos, index in enumerate(fixed)}
     atoms, bonds = [], []
+    ranks = None
     for pos, index in enumerate(fixed):
         atom = mol.GetAtomWithIdx(index)
+        tag = atom.GetChiralTag()
+        if tag in (Chem.ChiralType.CHI_TETRAHEDRAL_CW, Chem.ChiralType.CHI_TETRAHEDRAL_CCW):
+            neighbors = [a.GetIdx() for a in atom.GetNeighbors()]
+            if ranks is None and sum(i not in positions for i in neighbors) > 1:
+                ranks = Chem.CanonicalRankAtoms(mol, includeAtomMaps=False)
+            order = [
+                positions[i] if i in positions else len(fixed) + (ranks[i] if ranks else 0)
+                for i in neighbors
+            ]
+            swaps = sum(x > y for i, x in enumerate(order) for y in order[i + 1 :])
+            if swaps % 2:
+                tag = (
+                    Chem.ChiralType.CHI_TETRAHEDRAL_CCW
+                    if tag == Chem.ChiralType.CHI_TETRAHEDRAL_CW
+                    else Chem.ChiralType.CHI_TETRAHEDRAL_CW
+                )
         atoms.append(
             (
                 atom.GetAtomicNum(),
                 atom.GetIsotope(),
                 atom.GetFormalCharge(),
                 atom.GetIsAromatic(),
-                atom.GetChiralTag(),
+                tag,
             )
         )
         for bond in atom.GetBonds():
             other = positions.get(bond.GetOtherAtomIdx(index), -1)
             if other > pos:
                 bonds.append((pos, other, bond.GetBondType(), bond.GetStereo()))
-    return atoms, bonds
+    return atoms, sorted(bonds)
 
 
 def generate(
@@ -307,7 +329,7 @@ def generate(
         raise ValueError("Undefined parent stereochemistry")
     if len(set(fixed)) != len(fixed) or any(not 0 <= i < parent.GetNumAtoms() for i in fixed):
         raise ValueError("Invalid fixed indices")
-    core = _core(parent, fixed)
+    core = core_signature(parent, fixed)
     blocked = [Chem.MolFromSmarts(s) for s in config.structural_filters.forbidden_smarts]
     reference = _FP.GetFingerprint(parent)
     emitted = {Chem.MolToSmiles(parent)}
@@ -334,7 +356,7 @@ def generate(
             progress(attempt)
         if mol is None or any(mol.HasSubstructMatch(q, useChirality=True) for q in blocked):
             continue
-        if fixed and core != _core(mol, site.fixed):
+        if fixed and core != core_signature(mol, site.fixed):
             continue
         text = Chem.MolToSmiles(mol, isomericSmiles=True)
         if (

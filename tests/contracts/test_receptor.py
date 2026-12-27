@@ -33,6 +33,7 @@ def atom(serial=1, name="CA", residue="ALA", xyz=(0, 0, 5), *, element="C", numb
     [
         (atom(alt="B"), "alternate"),
         (atom() * 2, "Duplicate"),
+        (atom() + atom(2).replace("  CA ", " CA  "), "Duplicate"),
         ("MODEL 1\n" + atom() + "ENDMDL\nMODEL 2\n" + atom(), "Multiple"),
         (atom(xyz=(0, 0, 50)), "coordinate frames"),
         (atom(xyz=(1, 0, 0)), "clashes"),

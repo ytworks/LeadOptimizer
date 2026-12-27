@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from rdkit import Chem, DataStructs, rdBase
 
-from leadopt.chemistry.generate import _ELEMENTS, _FP, Proposal, canonical
+from leadopt.chemistry.generate import _ELEMENTS, _FP, Proposal, canonical, core_signature
 from leadopt.chemistry.generate import generate as local
 from leadopt.chemistry.poses import core_rmsd
 from leadopt.runtime import DiagnosticError
@@ -138,6 +138,8 @@ def accept(parent, child, fixed, job, config, attempt):
         if not mapping:
             return None
         mapped = tuple(mapping[i] for i in fixed)
+        if fixed and core_signature(parent, fixed) != core_signature(child, mapped):
+            return None
         if (
             fixed
             and core_rmsd(parent, child, [list(zip(fixed, mapped, strict=True))])
@@ -265,10 +267,14 @@ def generate(
             fixed=fixed,
             seed=seed,
             seen=seen,
-            limit=limit - len(emitted),
+            # Overlap with existing model proposals consumes attempts, not output slots.
+            limit=limit,
             max_attempts=max_attempts - used,
             progress=(lambda count: progress(count + used)) if progress else None,
             on_duplicate=on_duplicate,
         ):
             if item.smiles not in emitted:
+                emitted.add(item.smiles)
                 yield replace(item, attempt=item.attempt + used)
+                if len(emitted) >= limit:
+                    return

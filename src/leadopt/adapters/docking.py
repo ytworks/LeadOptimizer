@@ -216,15 +216,13 @@ def _ordered_pose(original: Chem.Mol, observed: Chem.Mol) -> Chem.Mol:
     return pose
 
 
-def _signature(mol: Chem.Mol, core: tuple[int, ...]) -> str:
+def _signature(mol: Chem.Mol, core: tuple[int, ...]):
     """Label the fixed subgraph in seed order, independent of the input atom order."""
+    from leadopt.chemistry.generate import core_signature
     from leadopt.chemistry.poses import fixed_core
 
     fixed_core(mol, smarts=None, indices=list(core))
-    copy = Chem.RemoveAllHs(mol)
-    for i, index in enumerate(core, 1):
-        copy.GetAtomWithIdx(index).SetAtomMapNum(i)
-    return Chem.MolFragmentToSmiles(copy, atomsToUse=list(core), isomericSmiles=True)
+    return core_signature(Chem.RemoveAllHs(mol), core)
 
 
 def _common(parent: Chem.Mol, child: Chem.Mol, threshold: int) -> tuple[np.ndarray, np.ndarray]:

@@ -21,6 +21,9 @@ def read_seed(path: Path) -> Chem.Mol:
         raise ValueError("cuFEP requires a neutral seed")
     if len(Chem.GetMolFrags(mol)) != 1 or mol.GetNumHeavyAtoms() < 3:
         raise ValueError("Expected a single ligand with at least three heavy atoms")
+    # Generation indexes RemoveHs atoms. Docking indexes heavy atoms only.
+    if Chem.RemoveHs(mol).GetNumAtoms() != mol.GetNumHeavyAtoms():
+        raise ValueError("Unsupported isotopic or nonremovable seed hydrogen")
     for atom in mol.GetAtoms():
         if atom.GetSymbol() not in {"C", "H", "O", "N", "F", "P", "S", "Cl", "Br"}:
             raise ValueError(f"Unsupported ligand element {atom.GetSymbol()}")

@@ -220,3 +220,32 @@ def test_unreserved_batch_split_is_rejected(inputs):
     inputs["candidates"]["D"] = Chem.MolFromSmiles("CCN")
     with pytest.raises(ValueError, match="batch"):
         docking.dock_batch(**inputs, run=pytest.fail)
+
+
+def test_fixed_ring_allows_replacing_an_external_hydrogen(inputs):
+    # The fixed heavy graph (including the pyridyl nitrogen) stays unchanged.
+    core = tuple(range(2, 8))
+    inputs["cores"] = {"P": core, "C": core}
+    child = Chem.Mol(inputs["parent"])
+    hydrogen = next(
+        a for a in Chem.RemoveHs(child).GetAtoms() if a.GetIsAromatic() and a.GetTotalNumHs()
+    )
+    heavy = [a for a in child.GetAtoms() if a.GetAtomicNum() > 1][hydrogen.GetIdx()]
+    cap = next(a for a in heavy.GetNeighbors() if a.GetAtomicNum() == 1)
+    cap.SetAtomicNum(9)
+    Chem.SanitizeMol(child)
+    inputs["candidates"]["C"] = child
+    jobs = []
+    results = docking.dock_batch(**inputs, run=replay(inputs, jobs))
+    assert "C" in jobs[0]["mapping"]
+    assert results["C"].pose is not None
+
+
+def test_partial_fixed_stereo_survives_renumbering_but_not_inversion():
+    parent = Chem.MolFromSmiles("CC[C@H](O)CCF")
+    child = Chem.MolFromSmiles("O[C@@H](CC)CCF")
+    expected = docking._signature(parent, (0, 1, 2))
+    assert Chem.MolToSmiles(child) == Chem.MolToSmiles(parent)
+    assert docking._signature(child, (3, 2, 1)) == expected
+    child.GetAtomWithIdx(1).InvertChirality()
+    assert docking._signature(child, (3, 2, 1)) != expected

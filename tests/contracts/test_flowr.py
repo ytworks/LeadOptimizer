@@ -127,3 +127,41 @@ def test_hybrid_does_not_repeat_completed_gpu_samples(tmp_path):
     next((tmp_path / "model").rglob("samples.sdf")).write_text("damaged")
     with pytest.raises(ValueError, match="checkpoint"):
         sample()
+
+
+def test_partial_core_inversion_rejected_even_if_fixed_positions_are_unchanged():
+    from rdkit.Chem import AllChem
+
+    parent = Chem.AddHs(Chem.MolFromSmiles("CC[C@H](O)CCF"))
+    assert AllChem.EmbedMolecule(parent, randomSeed=3) == 0
+    parent = Chem.RemoveHs(parent)
+    child = Chem.Mol(parent)
+    child.GetAtomWithIdx(6).SetAtomicNum(17)
+    job = {"mode": "scaffold_hopping", "change_atoms": []}
+    cfg = config(min_parent_tanimoto=0.0)
+    fixed = (0, 1, 2)
+    assert flowr.accept(parent, child, fixed, job, cfg, 1) is not None
+    child.GetAtomWithIdx(2).InvertChirality()
+    assert flowr.accept(parent, child, fixed, job, cfg, 1) is None
+
+
+def test_hybrid_top_up_deduplicates_local_model_overlap_before_counting(tmp_path, monkeypatch):
+    parent = ligand()
+    cfg = Config(generation={"provider": "hybrid", "hybrid_flowr_fraction": 0.25})
+    kwargs = {"fixed": (), "seed": 7, "seen": set(), "limit": 4, "max_attempts": 48}
+    initial = next(flowr.local(parent, config=Config(), **kwargs))
+    monkeypatch.setattr(flowr, "_samples", lambda *a: {(0, 0): initial.mol})
+    monkeypatch.setattr(flowr, "accept", lambda *a: initial)
+    proposals = list(
+        flowr.generate(
+            parent,
+            config=cfg,
+            run=pytest.fail,
+            work=tmp_path,
+            receptor=tmp_path / "target.pdb",
+            **kwargs,
+        )
+    )
+    assert len({item.smiles for item in proposals}) == 4
+    assert proposals[0].smiles == initial.smiles
+    assert proposals[-1].attempt <= 48
