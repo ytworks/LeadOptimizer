@@ -1,0 +1,197 @@
+"""Read cuFEP RBFE edges in kcal/mol. Never import the run-local ligand fit."""
+
+import json
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, ValidationError
+
+from leadopt.network import Observation
+
+
+@dataclass(frozen=True)
+class ExpectedEdge:
+    """Identity reserved before launch. a and b are pose-state IDs, in engine order."""
+
+    calculation_id: str
+    a: str
+    b: str
+
+
+@dataclass(frozen=True)
+class QCReport:
+    observations: tuple[Observation, ...]
+    rejected: dict[str, tuple[str, ...]]
+
+
+# cuFEP rbfe.run.edge_result reports one scalar per leg in a repeat but
+# lists of distinct backends and window counts in the enclosing edge.
+class _Record(BaseModel):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+
+
+Leg = Literal["complex", "solvent"]
+Overlap = Annotated[float, Field(ge=0, le=1)]
+
+
+class _Legs[T](_Record):
+    complex: T
+    solvent: T
+
+
+class _Result(_Record):
+    ddg: float
+    se: PositiveFloat
+    complex_dg: float
+    solvent_dg: float
+    not_reliable: list[Leg]
+    few_samples: list[Leg]
+    lowest_overlap: _Legs[Overlap]
+    lowest_overlap_used: _Legs[Overlap]
+    fewest_independent_samples: _Legs[PositiveFloat]
+
+
+class _Repeat(_Result):
+    repeat: Annotated[int, Field(ge=0, le=0)]
+    complex_se: PositiveFloat
+    solvent_se: PositiveFloat
+    windows: _Legs[Annotated[int, Field(ge=2)]]
+    backend: _Legs[Literal["cupotential"]]
+
+
+class _Edge(_Result):
+    # The pinned protocol runs one repeat. A new independent calculation
+    # receives its own ID and reservation, not a second repeat of this edge.
+    repeats: list[_Repeat] = Field(min_length=1, max_length=1)
+    windows: _Legs[list[int]]
+    backend: _Legs[list[str]]
+
+
+def _issues(edge: _Edge, require_samples: bool) -> list[str]:
+    repeat = edge.repeats[0]
+    issues = []
+    if not math.isclose(repeat.ddg, repeat.complex_dg - repeat.solvent_dg, abs_tol=1e-10):
+        issues.append("ddg_leg_mismatch")
+    if not math.isclose(repeat.se, math.hypot(repeat.complex_se, repeat.solvent_se), abs_tol=1e-10):
+        issues.append("se_leg_mismatch")
+    for name in _Result.model_fields:
+        if getattr(edge, name) != getattr(repeat, name):
+            issues.append(f"repeat_mismatch:{name}")
+    for leg in ("complex", "solvent"):
+        for name in ("windows", "backend"):
+            if getattr(getattr(edge, name), leg) != [getattr(getattr(repeat, name), leg)]:
+                issues.append(f"repeat_mismatch:{name}.{leg}")
+        # Cross-check both overlap matrices and the effective count against
+        # the pinned cuFEP AnalysisConfig defaults, even if flags are stale.
+        overlap = min(getattr(repeat.lowest_overlap, leg), getattr(repeat.lowest_overlap_used, leg))
+        if leg in edge.not_reliable or leg in repeat.not_reliable or overlap < 0.03:
+            issues.append(f"not_reliable:{leg}")
+        if require_samples and (
+            leg in edge.few_samples
+            or leg in repeat.few_samples
+            or getattr(repeat.fewest_independent_samples, leg) < 50
+        ):
+            issues.append(f"few_samples:{leg}")
+    return issues
+
+
+def _failure_reasons(row: dict) -> list[str]:
+    # Failed repeats have a different shape. Keep cuFEP's explanation and
+    # leg names instead of burying them under missing-field errors.
+    reasons = []
+    for key in ("not_combined", "not_run", "inconsistent_legs", "not_compared"):
+        if row.get(key):
+            reasons.append(f"{key}:{row[key]}")
+    if isinstance(row.get("repeats"), list):
+        for repeat in row["repeats"]:
+            if isinstance(repeat, dict):
+                for key in ("missing", "no_standard_error", "inconsistent_legs"):
+                    if repeat.get(key):
+                        reasons.append(f"{key}:{repeat[key]}")
+    return reasons
+
+
+def _unique_keys(items):
+    obj = {}
+    for key, value in items:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key {key}")
+        obj[key] = value
+    return obj
+
+
+def _check_expected(expected: Mapping[tuple[str, str], ExpectedEdge]) -> None:
+    ids = set()
+    poses = {}
+    for (left, right), edge in expected.items():
+        if not edge.calculation_id or edge.calculation_id in ids:
+            raise ValueError("Missing or duplicate calculation ID")
+        ids.add(edge.calculation_id)
+        if edge.a == edge.b or (right, left) in expected:
+            raise ValueError("Self edge or reverse duplicate in expected edges")
+        for label, pose in ((left, edge.a), (right, edge.b)):
+            if not label or not pose or "~" in label or poses.setdefault(label, pose) != pose:
+                raise ValueError(f"Invalid engine-to-pose mapping for {label!r}")
+    if not ids or len(poses) != len(set(poses.values())):
+        raise ValueError("Expected a nonempty, unambiguous engine-to-pose mapping")
+
+
+def read_summary(
+    path: Path,
+    *,
+    expected: Mapping[tuple[str, str], ExpectedEdge],
+    protocol: str,
+    require_sufficient_samples: bool = True,
+) -> QCReport:
+    """Read one isolated run using its ordered engine IDs and ledger protocol fingerprint.
+
+    An ambiguous or unexpected identity invalidates the file. Incomplete or
+    failed measurements are held individually, keyed by calculation ID.
+    """
+    _check_expected(expected)
+    if not protocol or type(require_sufficient_samples) is not bool:
+        raise ValueError("Expected a protocol fingerprint and boolean sample policy")
+    summary = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+    if not isinstance(summary, dict) or not isinstance(summary.get("edges"), list):
+        raise TypeError("Expected cuFEP summary.json with an edges array")
+    rows = {}
+    for row in summary["edges"]:
+        if not isinstance(row, dict):
+            raise TypeError("Invalid cuFEP edge record")
+        a, b = row.get("ligand_a"), row.get("ligand_b")
+        if not isinstance(a, str) or not isinstance(b, str) or (a, b) not in expected:
+            raise ValueError(f"Unplanned cuFEP edge {a}~{b}")
+        if (a, b) in rows or row.get("edge") != f"{a}~{b}":
+            raise ValueError(f"Duplicate or inconsistent cuFEP edge {a}~{b}")
+        rows[a, b] = row
+
+    observations = []
+    rejected = {}
+    for pair, planned in sorted(expected.items()):
+        key = planned.calculation_id
+        if pair not in rows:
+            rejected[key] = ("missing_edge",)
+            continue
+        row = rows[pair]
+        reasons = _failure_reasons(row)
+        if summary.get("inconsistent_edges"):
+            reasons.append(f"inconsistent_edges:{summary['inconsistent_edges']}")
+        if reasons:
+            rejected[key] = tuple(reasons)
+            continue
+        try:
+            edge = _Edge.model_validate(row)
+        except ValidationError as exc:
+            rejected[key] = tuple(
+                f"{e['type']}:{'.'.join(map(str, e['loc']))}" for e in exc.errors()
+            )
+            continue
+        reasons = _issues(edge, require_sufficient_samples)
+        if reasons:
+            rejected[key] = tuple(reasons)
+            continue
+        observations.append(Observation(key, planned.a, planned.b, edge.ddg, edge.se, protocol))
+    return QCReport(tuple(observations), rejected)
