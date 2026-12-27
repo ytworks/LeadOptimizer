@@ -322,31 +322,20 @@ def plan(
 
 
 def _verify_native(path: Path, expected: dict[tuple[str, str], ExpectedEdge]) -> None:
-    """Use the cuFEP loader and the same preparation fingerprint used by run_rbfe."""
-    if (
-        os.environ.get("RDK_USE_LEGACY_STEREO_PERCEPTION") != "1"
-        or not Chem.GetUseLegacyStereoPerception()
-    ):
-        raise ValueError("Start the RBFE environment with RDK_USE_LEGACY_STEREO_PERCEPTION=1")
-    from cufep.rbfe.config import load_rbfe_config
-    from cufep.rbfe.prep import prepared_edge
-    from cufep.rbfe.run import edges_of, experiment_of, ligands_of
-
-    cfg = load_rbfe_config(path)
-    if (cfg.backend.name, cfg.backend.platform, cfg.backend.fallback) != (
-        "cupotential",
-        "CUDA",
-        "none",
-    ):
-        raise ValueError("cuPotential/CUDA without fallback is required")
-    ligands = ligands_of(cfg)
-    if experiment_of(cfg, ligands) or edges_of(cfg, ligands)[0] != list(expected):
-        raise ValueError("Native loader changed the requested network or found experimental data")
-    by_name = {lig.name: lig for lig in ligands}
-    for a, b in expected:
-        directory = path.parent / cfg.output.dir / "edges" / f"{a}~{b}"
-        if prepared_edge(cfg, by_name[a], by_name[b], directory, cfg.solvation.box_shape) is None:
-            raise ValueError(f"cuFEP would rebuild the validated edge {a}~{b}")
+    """Check fingerprints with the same native loader as run_rbfe, outside the controller."""
+    worker = Path(__file__).with_name("_native_check.py")
+    result = subprocess.run(
+        ["cufep-python", "-I", str(worker), str(path)],
+        cwd=path.parent,
+        env={**os.environ, "RDK_USE_LEGACY_STEREO_PERCEPTION": "1", "CUDA_VISIBLE_DEVICES": ""},
+        input=json.dumps(list(expected)),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise ValueError(f"cuFEP native readback failed ({result.returncode}): {detail}")
 
 
 def _guard(job: NativePlan):

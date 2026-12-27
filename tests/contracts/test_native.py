@@ -228,3 +228,31 @@ def test_changed_validated_input_is_rejected_before_reservation(inputs):
             run=lambda *args, **kwargs: pytest.fail("unverified launch"),
             reserve=lambda *_: pytest.fail("unverified reservation"),
         )
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_readback_runs_in_isolated_cufep_environment(tmp_path, monkeypatch, status):
+    config = tmp_path / "leadopt-strict.yaml"
+    expected = {
+        ("L00001", "L00003"): native.ExpectedEdge("first", "parent", "helper"),
+        ("L00002", "L00003"): native.ExpectedEdge("second", "child", "helper"),
+    }
+
+    def verify_invocation(argv, *, cwd, env, input, text, capture_output, check):
+        assert argv[:2] == ["cufep-python", "-I"]
+        assert argv[2].endswith("/_native_check.py")
+        assert argv[3] == str(config)
+        assert cwd == tmp_path
+        assert env["RDK_USE_LEGACY_STEREO_PERCEPTION"] == "1"
+        assert env["CUDA_VISIBLE_DEVICES"] == ""
+        assert json.loads(input) == [["L00001", "L00003"], ["L00002", "L00003"]]
+        assert text and capture_output and not check
+        return subprocess.CompletedProcess(argv, status, "", "native fingerprint mismatch")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-1234")
+    monkeypatch.setattr(subprocess, "run", verify_invocation)
+    if status:
+        with pytest.raises(ValueError, match="native fingerprint mismatch"):
+            native._verify_native(config, expected)
+    else:
+        native._verify_native(config, expected)
