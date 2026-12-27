@@ -23,12 +23,18 @@ The SQLite docking ledger and YAML quotas passed a 30,000-slot allocation
 test. The network fit, promotion rules and three CSV views per generation
 passed synthetic replay. All 225 local tests passed with one native GPU test
 skipped. The 39 FastMapper-related tests also passed with legacy stereo.
-Next integrate real generation, docking, intermediate routing, MD admission,
-GPU execution and resume in leadopt run. No image has been released.
+Integrating generation, docking, native routing, MD admission and resume.
+Docker Desktop is available on Apple Silicon without NVIDIA devices.
+GPU verification needs a CUDA host. No image has been released.
 The SessionStart command was tested in a shell, outside Claude Code.
 The [CI workflow](.github/workflows/ci.yml) runs both checks on pull requests and pushes to main.
 
 ## Change Log
+
+### 2026-12-27 — Connect the runtime and Docker entrypoint
+
+Expanded the [plan](docs/plans/2026-12-27-lead-optimization.md) to distinguish
+Docker input checks and offline replay from native CUDA execution.
 
 ### 2026-12-27 — Verify selection and CSV output
 
