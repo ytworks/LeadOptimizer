@@ -125,6 +125,11 @@ def _prepare_inputs(args, cfg, out, summary):
     )
     info = inspect_receptor(inputs / "target.pdb", seed)
     summary["warnings"].extend(info["warnings"])
+    if alerts := screen(seed, cfg.predock_filter):
+        summary["warnings"].append(
+            f"Seed matches pre-docking rules ({', '.join(alerts)}). "
+            "The seed is retained, but proposals with these matches will be excluded."
+        )
     summary["input_check"] = {
         "box_A": asdict(box),
         "fixed_core": core,

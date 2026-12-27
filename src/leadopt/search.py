@@ -870,14 +870,16 @@ class Search:
                 stale += 1
                 if stale >= cfg.stop_after_stale_generations:
                     return "stale_generations"
-            if len(self.edges) >= self.config.budget.max_rbfe_edges_total:
-                return "max_rbfe_edges_total"
-            if self._docking_exhausted(n + 1):
-                return "max_docking_evaluations"
             if not self.result.records:
                 return "candidates_exhausted"
             if all(r.filter_reasons for r in self.result.records):
                 return "all_filtered"
+            if n == cfg.max_generations:
+                return "max_generations"
+            if len(self.edges) >= self.config.budget.max_rbfe_edges_total:
+                return "max_rbfe_edges_total"
+            if self._docking_exhausted(n + 1):
+                return "max_docking_evaluations"
             if not parents:
                 return "no_promotion"
         return "max_generations"
