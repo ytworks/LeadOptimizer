@@ -27,6 +27,12 @@ _COLUMNS = (
     "parent_pose_id",
     "lineage",
     "smiles",
+    "generator",
+    "edit_site",
+    "generation_attempt",
+    "fep_path",
+    "promotion_ddg_vs_parent",
+    "promotion_se_vs_parent",
     *_PROPERTIES,
     "docking_score",
     "docking_reason",
@@ -72,6 +78,11 @@ class GenerationRecord:
     fep_reason: str = ""
     is_template: bool = False
     raw_docking: tuple[DockingScore, ...] = ()
+    edit_site: str = ""
+    attempt: int | None = None
+    fep_path: tuple[str, ...] = ()
+    promotion_ddg: float | None = None
+    promotion_se: float | None = None
 
 
 def _array(items: tuple[str, ...]) -> str:
@@ -118,6 +129,14 @@ def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_i
         "parent_pose_id": c.parent_pose_id,
         "lineage": c.lineage,
         "smiles": Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True),
+        "generator": ("flowr_root" if record.edit_site.startswith("flowr:") else "rdkit_local")
+        if record.edit_site
+        else "",
+        "edit_site": record.edit_site,
+        "generation_attempt": record.attempt,
+        "fep_path": _array(record.fep_path),
+        "promotion_ddg_vs_parent": record.promotion_ddg,
+        "promotion_se_vs_parent": record.promotion_se,
         **decision.values,
         "docking_score": record.docking_score,
         "docking_reason": record.docking_reason,

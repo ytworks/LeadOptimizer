@@ -45,8 +45,18 @@ def finish_generation(
         return (r.candidate for r in rows if r.fep_attempt_ids or r.fep_reused)
 
     templates = tuple(next_templates(endpoints(current), fit, config))
-    chosen = {row.candidate.pose_id for row in templates}
-    marked = tuple(replace(r, is_template=r.candidate.pose_id in chosen) for r in current)
+    chosen = {row.candidate.pose_id: row.parent for row in templates}
+
+    def mark(record):
+        evidence = chosen.get(record.candidate.pose_id)
+        return replace(
+            record,
+            is_template=evidence is not None,
+            promotion_ddg=evidence.ddg if evidence else None,
+            promotion_se=evidence.se if evidence else None,
+        )
+
+    marked = tuple(mark(r) for r in current)
     history = {**previous, generation: marked}
     eligible = (c for rows in history.values() for c in endpoints(rows))
     finals = tuple(final_candidates(eligible, fit, config))

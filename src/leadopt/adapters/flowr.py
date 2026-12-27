@@ -210,7 +210,19 @@ def _samples(folder, run, parent, receptor, batch, seed):
 
 
 def generate(
-    parent, *, config, run, work, receptor, fixed, seed, seen, limit, max_attempts, progress=None
+    parent,
+    *,
+    config,
+    run,
+    work,
+    receptor,
+    fixed,
+    seed,
+    seen,
+    limit,
+    max_attempts,
+    progress=None,
+    on_duplicate=None,
 ):
     """Each model draw consumes one attempt. Reuse verified SDFs on restart."""
     g = config.generation
@@ -237,6 +249,8 @@ def generate(
         for (i, k), mol in sorted(samples.items()):
             position = used + sum(item["count"] for item in batch[:i]) + k + 1
             item = accept(parent, mol, fixed, batch[i], config, position)
+            if item and item.smiles in seen and on_duplicate:
+                on_duplicate(item.smiles, item.site)
             if item and item.smiles not in seen and item.smiles not in emitted:
                 emitted.add(item.smiles)
                 yield item
@@ -253,6 +267,8 @@ def generate(
             seen=seen,
             limit=limit - len(emitted),
             max_attempts=max_attempts - used,
+            progress=(lambda count: progress(count + used)) if progress else None,
+            on_duplicate=on_duplicate,
         ):
             if item.smiles not in emitted:
                 yield replace(item, attempt=item.attempt + used)

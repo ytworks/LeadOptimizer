@@ -1,6 +1,6 @@
 """Deterministic, one-site RDKit edits. Atom indices refer to RemoveHs order."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from random import Random
 
@@ -288,6 +288,8 @@ def generate(
     seen: set[str],
     limit: int,
     max_attempts: int,
+    progress: Callable[[int], None] | None = None,
+    on_duplicate: Callable[[str, str], None] | None = None,
 ) -> Iterator[Proposal]:
     """Yield distinct neighbors, consulting but never changing the caller's live seen set."""
     g = config.generation
@@ -328,17 +330,21 @@ def generate(
             if item is None:
                 return
         site, mol = item
+        if progress:
+            progress(attempt)
         if mol is None or any(mol.HasSubstructMatch(q, useChirality=True) for q in blocked):
             continue
         if fixed and core != _core(mol, site.fixed):
             continue
         text = Chem.MolToSmiles(mol, isomericSmiles=True)
-        if text in seen or text in emitted:
-            continue
         if (
             DataStructs.TanimotoSimilarity(reference, _FP.GetFingerprint(mol))
             < g.min_parent_tanimoto
         ):
+            continue
+        if text in seen or text in emitted:
+            if on_duplicate and text in seen:
+                on_duplicate(text, site.label)
             continue
         count += 1
         hop_count += hop

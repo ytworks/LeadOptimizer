@@ -406,3 +406,15 @@ def test_generation_counts_separate_generated_proposals_from_executed_edges(exam
     assert (
         sum(g["new_edges"] for g in summary["generations"]) == summary["budget_used"]["rbfe_edges"]
     )
+
+
+def test_generation_records_explain_the_route_and_historical_promotion(example, capsys):
+    _invoke(example.argv, capsys)
+    parent, rejected, child = _rows(example.out / "compounds.csv")
+    assert parent["generator"] == "rdkit_local" and parent["edit_site"] == "replace:1"
+    assert json.loads(child["fep_path"]) == [parent["pose_id"], child["pose_id"]]
+    assert float(parent["promotion_ddg_vs_parent"]) == pytest.approx(-0.8)
+    assert float(parent["promotion_se_vs_parent"]) == pytest.approx(0.2)
+    assert rejected["promotion_ddg_vs_parent"] == rejected["fep_path"] == ""
+    graph = json.loads((example.out / "lineage.json").read_text())
+    assert graph["proposals"][-1]["fep_path"] == json.loads(child["fep_path"])

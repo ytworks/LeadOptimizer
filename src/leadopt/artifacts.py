@@ -29,6 +29,11 @@ _LINEAGE = (
     "is_template",
     "is_final",
     "fep_attempt_ids",
+    "fep_path",
+    "generator",
+    "edit_site",
+    "promotion_ddg_vs_parent",
+    "promotion_se_vs_parent",
 )
 _FINAL = ("rank", "seed_bound_kcal_mol", *_COLUMNS)
 
@@ -94,6 +99,7 @@ def publish(
     fit: NetworkFit,
     edges: list[dict],
     poses: dict[str, Chem.Mol],
+    other_origins=(),
 ) -> dict[str, str]:
     """Stage all views before replacement. Stream nonfinal rows to bound memory."""
     out.mkdir(parents=True, exist_ok=True)
@@ -128,6 +134,15 @@ def publish(
                 "seed_pose_id": fit.nodes[0],
                 "energy_unit": "kcal/mol",
                 "cycles": [asdict(c) for c in fit.cycles],
+                "other_origins": [
+                    {
+                        "structure_id": structure,
+                        "generation": generation,
+                        "parent_pose_id": pid,
+                        "edit_site": site,
+                    }
+                    for structure, generation, pid, site in other_origins
+                ],
                 "excluded": fit.excluded,
                 "edges": graph,
                 "final_pose_ids": [d.candidate.pose_id for d in finals],
@@ -167,6 +182,9 @@ def publish(
                         proposal = {k: row[k] for k in _LINEAGE}
                         proposal["generation"] = generation
                         proposal["fep_attempt_ids"] = json.loads(row["fep_attempt_ids"] or "[]")
+                        proposal["fep_path"] = json.loads(row["fep_path"] or "[]")
+                        for field in ("promotion_ddg_vs_parent", "promotion_se_vs_parent"):
+                            proposal[field] = float(row[field]) if row[field] else None
                         for flag in ("is_template", "is_final"):
                             proposal[flag] = row[flag] == "1"
                         lineage.write(separator + json.dumps(proposal, ensure_ascii=False))

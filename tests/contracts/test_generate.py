@@ -132,3 +132,26 @@ def test_structure_id_preserves_stereo_and_ignores_maps():
 def test_unsupported_parents_are_never_silently_edited(smiles):
     with pytest.raises(ValueError):
         list(proposals(Chem.MolFromSmiles(smiles)))
+
+
+def test_duplicate_origins_and_attempts_are_observable_when_nothing_is_emitted():
+    seed = Chem.SDMolSupplier(str(SDF))[0]
+    initial = list(proposals(seed, limit=8))
+    seen = {item.smiles for item in initial}
+    duplicate, attempts = [], []
+    rows = list(
+        generate(
+            seed,
+            config=Config(),
+            fixed=(),
+            seed=42,
+            seen=seen,
+            limit=10,
+            max_attempts=initial[-1].attempt,
+            progress=attempts.append,
+            on_duplicate=lambda smiles, site: duplicate.append((smiles, site)),
+        )
+    )
+    assert rows == []
+    assert attempts[-1] == initial[-1].attempt
+    assert {smiles for smiles, _ in duplicate} == seen

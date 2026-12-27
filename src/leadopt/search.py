@@ -69,6 +69,7 @@ class Search:
         self.budget = DockingBudget(out / "state.sqlite", config.budget.max_docking_evaluations)
         self.history, self.poses, self.edges, self.observations = {}, {}, {}, []
         self.seen = {canonical(seed)}
+        self.other_origins = set()
         self.errors = []
         self.result = None
         self.files = {}
@@ -206,7 +207,6 @@ class Search:
                     "run": self.runtime,
                     "receptor": self.receptor,
                     "work": self.out / "generation" / f"g{generation:04d}-r{int(resample)}-{pid}",
-                    "progress": lambda used, pid=pid: self._attempted(pid, used),
                 }
             streams[pid] = provider(
                 p.mol,
@@ -216,6 +216,10 @@ class Search:
                 seen=self.seen,
                 limit=total,
                 max_attempts=cfg.generation.max_attempts_per_parent - self.attempts[pid],
+                progress=lambda used, pid=pid: self._attempted(pid, used),
+                on_duplicate=lambda smiles, site, pid=pid: self.other_origins.add(
+                    ("S" + key(smiles)[:24], generation, pid, site)
+                ),
                 **options,
             )
         sites, controls = {}, {}
@@ -230,7 +234,13 @@ class Search:
                     structure, "", pid, generation, parent.lineage or structure, item.mol
                 )
                 records[name] = GenerationRecord(
-                    candidate, name, batch.batch_id, None, "docking_incomplete"
+                    candidate,
+                    name,
+                    batch.batch_id,
+                    None,
+                    "docking_incomplete",
+                    edit_site=item.site,
+                    attempt=item.attempt + self.offsets[pid],
                 )
                 proposed[name] = item
                 self._attempted(pid, item.attempt)
@@ -268,6 +278,8 @@ class Search:
                     row.get("score"),
                     row.get("reason", ""),
                     raw_docking=tuple(DockingScore(**score) for score in row.get("raw", [])),
+                    edit_site=item.site,
+                    attempt=item.attempt + self.offsets[pid],
                     fep_reason="not_shortlisted" if "score" in control else "invalid_control",
                 )
             self.runtime.emit(
@@ -363,6 +375,7 @@ class Search:
                 record,
                 candidate=replace(record.candidate, mol=job.poses[target]),
                 fep_attempt_ids=ids,
+                fep_path=tuple(path),
                 fep_reason=",".join(reasons),
             )
 
@@ -465,6 +478,7 @@ class Search:
             fit=fit,
             edges=list(self.edges.values()),
             poses=self.poses,
+            other_origins=sorted(self.other_origins),
         )
         self.files["generations"] = "generations"
 
