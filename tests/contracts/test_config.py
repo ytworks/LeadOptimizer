@@ -1,0 +1,129 @@
+"""The example, generated schema, and strict YAML parser describe the same settings."""
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+from rdkit import Chem
+
+from leadopt.chemistry.properties import calculate_properties
+from leadopt.config import Config, load_config
+
+EXAMPLE = Path(__file__).parents[2] / "examples" / "leadopt.example.yaml"
+
+
+def test_example_explicitly_lists_every_default_and_matches_the_schema():
+    config = load_config(EXAMPLE)
+    assert config == Config()
+    assert yaml.safe_load(EXAMPLE.read_text(encoding="utf-8")) == config.model_dump()
+    schema = json.loads(json.dumps(Config.model_json_schema(), allow_nan=False))
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]) == set(config.model_dump())
+    assert set(schema["properties"]["properties"]["propertyNames"]["enum"]) == set(
+        calculate_properties(Chem.MolFromSmiles("CC"))
+    )
+
+
+def parse(tmp_path, text):
+    path = tmp_path / "constraints.yaml"
+    path.write_text(text, encoding="utf-8")
+    return load_config(path)
+
+
+def test_explicit_property_mapping_does_not_restore_omitted_rows(tmp_path):
+    config = parse(
+        tmp_path,
+        "properties:\n  mw: {final: [null, 450], target: [250, 400], scale: 50, weight: 1}",
+    )
+    assert list(config.properties) == ["mw"]
+    assert config.properties["mw"].final == [None, 450]
+    assert parse(tmp_path, "properties: {}").properties == {}
+
+
+def test_off_is_a_string_and_scientific_notation_is_numeric(tmp_path):
+    config = parse(
+        tmp_path,
+        "mapping: {intermediates: off}\nstructural_filters: {pains: off}\nbudget: {max_wall_hours: 1e-1}",
+    )
+    assert config.mapping.intermediates == config.structural_filters.pains == "off"
+    assert config.budget.max_wall_hours == 0.1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "seed: 0\nseed: 1",
+        "generation: {provider: hybrid, provider: rdkit_local}",
+        "seed: 1\n---\nseed: 2",
+        "unsupported: 2",
+        "search: {generations: 2}",
+        "schema_version: 2",
+        "schema_version: true",
+        "seed: 0.0",
+        "seed: '42'",
+        "seed: !!int 012",
+        "rbfe: {require_sufficient_samples: !!bool yes}",
+        "seed: -1",
+        "seed: 2147483648",
+        "search: {parents_per_generation: 4}",
+        "search: {max_resamples_without_promotion: 2}",
+        "search: {target_vs_seed_kcal_mol: 0.1}",
+        "generation: {provider: rdkit}",
+        "generation: {max_attempts_per_parent: 511}",
+        "generation: {edit_sites_per_proposal: 2}",
+        "generation: {local_scaffold_hop_fraction: 1.1}",
+        "generation: {fixed_core_smarts: CC, fixed_seed_heavy_atom_indices: [1, 2]}",
+        "generation: {fixed_seed_heavy_atom_indices: [0, 0]}",
+        "generation: {fixed_seed_heavy_atom_indices: [-1]}",
+        "generation: {fixed_core_smarts: C.C}",
+        "structural_filters: {forbidden_smarts: ['C[']}",
+        "structural_filters: {required_final_smarts: ['']}",
+        "docking: {engine: vina}",
+        "docking: {shortlist_per_parent: 129}",
+        "docking: {max_candidates_per_parent: 513}",
+        "mapping: {max_intermediates_per_path: 3}",
+        "mapping: {min_improvement: 0}",
+        "mapping: {hard_quality: .nan}",
+        "rbfe: {require_reliable: false}",
+        "rbfe: {require_reliable: 1}",
+        "rbfe: {require_sufficient_samples: on}",
+        "rbfe: {uncertainty_multiplier: -0.1}",
+        "rbfe: {reserved_repair_edges_per_generation: 9}",
+        "budget: {max_gpu_hours: .inf}",
+        "budget: {max_wall_hours: 1e999}",
+        "resources: {gpu_count: 4}",
+        "resources: {cpu_workers: 1025}",
+        "resources: {generation_gpu_limit: 0}\ngeneration: {provider: hybrid}",
+    ],
+)
+def test_invalid_yaml_and_settings_are_rejected(tmp_path, text):
+    with pytest.raises(ValueError):
+        parse(tmp_path, text)
+
+
+@pytest.mark.parametrize(
+    "name, overrides",
+    [
+        ("unknown", {}),
+        ("clogp", {"final": [0]}),
+        ("clogp", {"final": [3, 0]}),
+        ("clogp", {"target": [3, 1]}),
+        ("mw", {"final": [-1, 4]}),
+        ("mw", {"target": [None, 1]}),
+        ("mw", {"target": [0, 3]}),
+        ("mw", {"scale": 0}),
+        ("mw", {"weight": -1}),
+        ("mw", {"weight": float("inf")}),
+        ("mw", {"target": [float("nan"), 1]}),
+        ("mw", {"enabled": True}),
+        ("qed", {"final": [0, 1.1]}),
+        ("fraction_csp3", {"target": [-0.1, 1]}),
+        ("formal_charge", {"final": [0.0, 1]}),
+        ("hbd", {"target": [0, 0.5]}),
+    ],
+)
+def test_invalid_property_rules_are_rejected(name, overrides):
+    rule = {"final": [0, 2], "target": [0, 1], "scale": 1, "weight": 1}
+    with pytest.raises(ValueError):
+        Config.model_validate({"properties": {name: rule | overrides}})

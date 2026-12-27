@@ -6,28 +6,12 @@ import pytest
 from rdkit import Chem
 
 from leadopt.chemistry.properties import calculate_properties, evaluate_properties
+from leadopt.config import load_config
 
 SDF = Path(__file__).parents[1] / "fixtures" / "tyk2" / "ligands.sdf"
 
-# Reference settings for this fixture. These bounds never enter the calculator.
-RULES = {
-    name: {"final": final, "target": target, "scale": scale, "weight": weight}
-    for name, final, target, scale, weight in (
-        ("mw", (180, 450), (250, 400), 50, 1),
-        ("clogp", (0, 4.5), (1, 3.5), 1, 1.5),
-        ("tpsa", (30, 120), (45, 95), 20, 1),
-        ("hbd", (0, 3), (0, 2), 1, 0.5),
-        ("hba", (0, 9), (0, 7), 2, 0.5),
-        ("rotatable_bonds", (0, 8), (0, 6), 2, 1),
-        ("rings", (1, 5), (2, 4), 1, 0.5),
-        ("aromatic_rings", (0, 3), (0, 2), 1, 0.5),
-        ("fraction_csp3", (0.15, 1), (0.25, 1), 0.15, 0.5),
-        ("qed", (0.45, 1), (0.65, 1), 0.15, 0.5),
-        ("formal_charge", (0, 0), (0, 0), 1, 1),
-        ("heavy_atoms", (12, 34), (17, 30), 5, 0.5),
-        ("stereocenters", (0, 4), (0, 2), 1, 0.5),
-    )
-}
+EXAMPLE = Path(__file__).parents[2] / "examples" / "leadopt.example.yaml"
+RULES = {name: rule.model_dump() for name, rule in load_config(EXAMPLE).properties.items()}
 
 
 def _records():

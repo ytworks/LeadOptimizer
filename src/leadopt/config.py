@@ -1,0 +1,298 @@
+"""Strict, offline validation for the leadopt v1 YAML contract."""
+
+import re
+from pathlib import Path
+from typing import Annotated, ClassVar, Literal, Self
+
+import yaml
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeFloat,
+    NonNegativeInt,
+    PositiveFloat,
+    PositiveInt,
+    field_validator,
+    model_validator,
+)
+from rdkit import Chem, rdBase
+
+
+class _Loader(yaml.SafeLoader):
+    """Use decimal numbers and true/false, leaving strings such as off intact."""
+
+    yaml_implicit_resolvers: ClassVar[dict] = {}
+
+    def compose_node(self, parent, index):
+        # Explicit YAML tags bypass the scalar resolvers, e.g. !!bool yes.
+        event = self.peek_event()
+        if getattr(event, "tag", None) is not None:
+            raise ValueError(f"Explicit YAML tag on line {event.start_mark.line + 1}")
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node, deep=False):
+        result = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node)
+            if not isinstance(key, str) or key in result:
+                raise ValueError(
+                    f"Invalid or duplicate key {key!r} on line {key_node.start_mark.line + 1}"
+                )
+            result[key] = self.construct_object(value_node, deep=deep)
+        return result
+
+
+for _tag, _pattern in {
+    "null": r"(?:null|~|)",
+    "bool": r"(?:true|false)",
+    "int": r"[-+]?(?:0|[1-9][0-9]*)",
+    "float": r"[-+]?(?:(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:e[-+]?[0-9]+)?|[0-9]+e[-+]?[0-9]+)",
+}.items():
+    _Loader.add_implicit_resolver(
+        f"tag:yaml.org,2002:{_tag}", re.compile(f"^{_pattern}$", re.IGNORECASE), None
+    )
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", strict=True, allow_inf_nan=False, validate_default=True
+    )
+
+
+def _smarts(text: str) -> str:
+    params = Chem.SmartsParserParams()
+    params.parseName = False
+    with rdBase.BlockLogs():
+        query = Chem.MolFromSmarts(text, params)
+    if query is None or not query.GetNumAtoms():
+        raise ValueError(f"Invalid SMARTS {text!r}")
+    return text
+
+
+Smarts = Annotated[str, AfterValidator(_smarts)]
+Fraction = Annotated[float, Field(ge=0, le=1)]
+Interval = Annotated[list[int | float | None], Field(min_length=2, max_length=2)]
+
+
+class Search(_Section):
+    max_generations: PositiveInt = 6
+    parents_per_generation: int = Field(3, ge=1, le=3)
+    max_children_per_lineage: int = Field(2, ge=1, le=3)
+    max_resamples_without_promotion: int = Field(1, ge=0, le=1)
+    stop_after_stale_generations: PositiveInt = 2
+    min_best_gain_kcal_mol: NonNegativeFloat = 0.20
+    target_vs_seed_kcal_mol: float | None = Field(None, le=0)
+
+
+class Generation(_Section):
+    provider: Literal["rdkit_local", "flowr_root", "hybrid"] = "rdkit_local"
+    proposals_per_parent: PositiveInt = 512
+    max_attempts_per_parent: PositiveInt = 4096
+    edit_sites_per_proposal: int = Field(1, ge=1, le=1)
+    local_scaffold_hop_fraction: Fraction = 0.10
+    fixed_core_smarts: Smarts | None = None
+    fixed_seed_heavy_atom_indices: list[NonNegativeInt] = []
+    max_fixed_core_rmsd_A: NonNegativeFloat = 0.50
+    max_heavy_atom_delta_from_parent: NonNegativeInt = 5
+    min_parent_tanimoto: Fraction = 0.45
+    max_tanimoto_between_templates: Fraction = 0.85
+
+    @model_validator(mode="after")
+    def validate_generation(self) -> Self:
+        if self.proposals_per_parent > self.max_attempts_per_parent:
+            raise ValueError("max_attempts_per_parent must cover proposals_per_parent")
+        indices = self.fixed_seed_heavy_atom_indices
+        if len(indices) != len(set(indices)):
+            raise ValueError("Duplicate fixed_seed_heavy_atom_indices")
+        if self.fixed_core_smarts is not None:
+            if indices:
+                raise ValueError("Specify fixed_core_smarts or fixed_seed_heavy_atom_indices")
+            if len(Chem.GetMolFrags(Chem.MolFromSmarts(self.fixed_core_smarts))) != 1:
+                raise ValueError("fixed_core_smarts must be connected")
+        return self
+
+
+class Property(_Section):
+    final: Interval
+    target: Interval
+    scale: PositiveFloat
+    weight: PositiveFloat
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> Self:
+        for low, high in (self.final, self.target):
+            if low is not None and high is not None and low > high:
+                raise ValueError("Lower bound exceeds upper bound")
+        low, high = self.final
+        start, end = self.target
+        if (low is not None and (start is None or start < low)) or (
+            high is not None and (end is None or end > high)
+        ):
+            raise ValueError("target must be contained in final")
+        return self
+
+
+PropertyName = Literal[
+    "mw",
+    "clogp",
+    "tpsa",
+    "hbd",
+    "hba",
+    "rotatable_bonds",
+    "rings",
+    "aromatic_rings",
+    "fraction_csp3",
+    "qed",
+    "formal_charge",
+    "heavy_atoms",
+    "stereocenters",
+]
+
+
+_DEFAULT_PROPERTIES = {
+    name: Property(final=final, target=target, scale=scale, weight=weight)
+    for name, final, target, scale, weight in (
+        ("mw", [180, 450], [250, 400], 50, 1),
+        ("clogp", [0.0, 4.5], [1.0, 3.5], 1, 1.5),
+        ("tpsa", [30, 120], [45, 95], 20, 1),
+        ("hbd", [0, 3], [0, 2], 1, 0.5),
+        ("hba", [0, 9], [2, 7], 2, 0.5),
+        ("rotatable_bonds", [0, 8], [0, 6], 2, 1),
+        ("rings", [1, 5], [2, 4], 1, 0.5),
+        ("aromatic_rings", [0, 3], [0, 2], 1, 0.5),
+        ("fraction_csp3", [0.15, 1.0], [0.25, 1.0], 0.15, 0.5),
+        ("qed", [0.45, 1.0], [0.65, 1.0], 0.15, 0.5),
+        ("formal_charge", [0, 0], [0, 0], 1, 1),
+        ("heavy_atoms", [12, 34], [17, 30], 5, 0.5),
+        ("stereocenters", [0, 4], [0, 2], 1, 0.5),
+    )
+}
+
+
+class StructuralFilters(_Section):
+    forbidden_smarts: list[Smarts] = []
+    required_final_smarts: list[Smarts] = []
+    pains: Literal["report", "exclude_final", "off"] = "report"
+
+
+class Docking(_Section):
+    engine: Literal["unidock2"] = "unidock2"
+    box_padding_per_side_A: NonNegativeFloat = 5.0
+    min_box_edge_A: PositiveFloat = 20.0
+    max_candidates_per_parent: PositiveInt = 128
+    shortlist_per_parent: PositiveInt = 12
+    min_core_atoms: PositiveInt | None = None
+    max_pose_transfer_rmsd_A: NonNegativeFloat = 1.0
+    max_parent_core_rmsd_A: NonNegativeFloat = 1.0
+
+
+class Mapping(_Section):
+    backend: Literal["cpu"] = "cpu"
+    intermediates: Literal["off", "bridge", "auto"] = "auto"
+    max_intermediates_per_path: int = Field(2, ge=1, le=2)
+    hard_quality: Fraction = 0.45
+    min_improvement: float = Field(0.10, gt=0, le=1)
+
+
+class RBFE(_Section):
+    protocol: Literal["cufep_rbfe_defaults"] = "cufep_rbfe_defaults"
+    require_reliable: Literal[True] = True
+    require_sufficient_samples: bool = True
+    cycle_z_max: PositiveFloat = 3.0
+    uncertainty_multiplier: NonNegativeFloat = 1.0
+    min_gain_vs_parent_kcal_mol: NonNegativeFloat = 0.0
+    min_gain_vs_seed_kcal_mol: NonNegativeFloat = 0.0
+    max_new_endpoints_per_generation: PositiveInt = 6
+    reserved_repair_edges_per_generation: NonNegativeInt = 2
+
+    @field_validator("require_reliable", mode="before")
+    @classmethod
+    def require_true(cls, value):
+        # Literal[True] alone also accepts the integer 1.
+        if value is not True:
+            raise ValueError("require_reliable must be true")
+        return value
+
+
+class Budget(_Section):
+    max_docking_evaluations: PositiveInt = 3000
+    max_rbfe_edges_per_generation: PositiveInt = 8
+    max_rbfe_edges_total: PositiveInt = 48
+    max_gpu_hours: PositiveFloat | None = None
+    max_wall_hours: PositiveFloat | None = None
+    max_transient_retries: NonNegativeInt = 1
+
+
+class Resources(_Section):
+    gpu_count: PositiveInt = 8
+    scheduling: Literal["stage_exclusive"] = "stage_exclusive"
+    generation_gpu_limit: NonNegativeInt = 1
+    docking_gpu_limit: PositiveInt = 2
+    rbfe_gpu_limit: PositiveInt = 8
+    cpu_workers: Literal["auto"] | Annotated[int, Field(ge=1, le=1024)] = "auto"
+
+
+class Config(_Section):
+    schema_version: int = Field(1, ge=1, le=1)
+    seed: int = Field(42, ge=0, le=2**31 - 1)
+    search: Search = Search()
+    generation: Generation = Generation()
+    properties: dict[PropertyName, Property] = _DEFAULT_PROPERTIES
+    structural_filters: StructuralFilters = StructuralFilters()
+    docking: Docking = Docking()
+    mapping: Mapping = Mapping()
+    rbfe: RBFE = RBFE()
+    budget: Budget = Budget()
+    resources: Resources = Resources()
+
+    @field_validator("properties")
+    @classmethod
+    def validate_properties(cls, rules):
+        for name, rule in rules.items():
+            for bound in rule.final + rule.target:
+                if bound is None:
+                    continue
+                if name in {"fraction_csp3", "qed"} and not 0 <= bound <= 1:
+                    raise ValueError(f"{name} bounds must be in [0, 1]")
+                if name not in {"mw", "tpsa", "clogp", "fraction_csp3", "qed"} and not isinstance(
+                    bound, int
+                ):
+                    raise ValueError(f"{name} bounds must be integers")
+                if name not in {"clogp", "formal_charge"} and bound < 0:
+                    raise ValueError(f"{name} bounds must be nonnegative")
+        return rules
+
+    @model_validator(mode="after")
+    def validate_limits(self) -> Self:
+        if (
+            not self.docking.shortlist_per_parent
+            <= self.docking.max_candidates_per_parent
+            <= self.generation.proposals_per_parent
+        ):
+            raise ValueError(
+                "Require shortlist_per_parent <= max_candidates_per_parent <= proposals_per_parent"
+            )
+        if (
+            self.rbfe.reserved_repair_edges_per_generation
+            > self.budget.max_rbfe_edges_per_generation
+        ):
+            raise ValueError(
+                "reserved_repair_edges_per_generation exceeds max_rbfe_edges_per_generation"
+            )
+        r = self.resources
+        if max(r.generation_gpu_limit, r.docking_gpu_limit, r.rbfe_gpu_limit) > r.gpu_count:
+            raise ValueError("GPU limits cannot exceed gpu_count")
+        if self.generation.provider != "rdkit_local" and not r.generation_gpu_limit:
+            raise ValueError("FLOWR.ROOT requires a positive generation_gpu_limit")
+        return self
+
+
+def load_config(path: Path) -> Config:
+    """Parse one YAML document, rejecting duplicate keys before model validation."""
+    try:
+        data = yaml.load(path.read_text(encoding="utf-8-sig"), Loader=_Loader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML in {path}: {exc}") from exc
+    return Config.model_validate(data)
