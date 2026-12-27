@@ -237,6 +237,7 @@ class Search:
     def _compute(self, job, generation, records):
         # Replaying an existing production marker never incurs a second charge.
         def reserve(active):
+            self.runtime.check_rbfe(self.config.resources.rbfe_gpu_limit)
             self.db.reserve(generation, active, self.protocol)
             self.runtime.emit(
                 "admitted",

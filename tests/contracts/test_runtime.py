@@ -144,6 +144,7 @@ time.sleep(10)
 def test_rbfe_stops_before_cutoff_and_saves_gpu_hours(tmp_path, monkeypatch):
     class Process:
         terminated = False
+        cleanup = 185  # Job shutdown, MPS command and bookkeeping.
 
         def poll(self):
             return None
@@ -152,18 +153,48 @@ def test_rbfe_stops_before_cutoff_and_saves_gpu_hours(tmp_path, monkeypatch):
             if not self.terminated:
                 clock[0] += timeout
                 raise subprocess.TimeoutExpired("fake", timeout)
-            clock[0] += timeout
+            if self.cleanup == 185:
+                # Repeated signals must not release the lock before cuFEP has stopped.
+                signal.raise_signal(signal.SIGTERM)
+            elapsed = min(timeout, self.cleanup)
+            self.cleanup -= elapsed
+            clock[0] += elapsed
+            if self.cleanup:
+                raise subprocess.TimeoutExpired("fake", timeout)
 
         def terminate(self):
             self.terminated = True
+            self.terminated_at = clock[0]
 
     clock = [0.0]
     monkeypatch.setattr("leadopt.runtime.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(
+        "leadopt.runtime.os.killpg", lambda *a: pytest.fail("interrupted cuFEP cleanup")
+    )
     child = Process()
-    cfg = config(max_gpu_hours=0.02)
+    cfg = config(max_gpu_hours=0.20)
     with Runtime(tmp_path, cfg) as rt:
         rt._slots = 2
         with pytest.raises(BudgetStop, match="max_gpu_hours"):
             rt._wait(child, "rbfe")
     assert child.terminated
-    assert rt.usage() == pytest.approx({"gpu_hours": 0.02, "wall_hours": 0.01})
+    assert child.terminated_at == pytest.approx(165)
+    assert child.cleanup == 0
+    assert rt.usage() == pytest.approx({"gpu_hours": 700 / 3600, "wall_hours": 350 / 3600})
+
+
+@pytest.mark.parametrize("key", ["gpu_hours", "wall_hours"])
+def test_rbfe_refuses_reservation_and_launch_without_shutdown_time(tmp_path, monkeypatch, key):
+    # After resume exactly 195 seconds remain. Work cannot start in the cleanup reserve.
+    monkeypatch.setattr("leadopt.runtime.time", SimpleNamespace(monotonic=lambda: 0.0))
+    (tmp_path / "runtime.json").write_text('{"wall_hours":1,"gpu_hours":2}')
+    rate = 2 if key == "gpu_hours" else 1
+    budget = config(**{"max_" + key: rate * (1 + 195 / 3600)})
+    with Runtime(tmp_path, budget) as rt:
+        rt._uuids = ["GPU-A", "GPU-B"]
+        rt.check(gpus=2)
+        with pytest.raises(BudgetStop, match="max_" + key):
+            rt.check_rbfe(gpus=2)
+        with pytest.raises(BudgetStop, match="max_" + key):
+            rt(["never-start-this"], cwd=tmp_path, stage="rbfe", gpus=2)
+    assert not list((tmp_path / "logs").iterdir())

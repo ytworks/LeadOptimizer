@@ -235,3 +235,13 @@ def test_failed_md_stays_charged_and_cannot_promote(example, monkeypatch, capsys
     (edge,) = _rows(example.out / "edges.csv")
     assert edge["reason"] == "execution_failed"
     assert _rows(example.out / "templates.csv") == []
+
+
+def test_deadline_before_admission_does_not_charge_md(example, capsys):
+    example.config.write_text(
+        example.config.read_text().replace("budget:", "budget:\n  max_gpu_hours: 0.01")
+    )
+    result = _invoke(example.argv, capsys)
+    assert result["stop_reason"] == "max_gpu_hours"
+    assert result["budget_used"]["rbfe_edges"] == 0
+    assert not example.calls["execute"]

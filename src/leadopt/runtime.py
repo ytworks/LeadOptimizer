@@ -19,6 +19,11 @@ from uuid import uuid4
 
 from leadopt.config import Config
 
+# Pinned cuFEP scheduler.stop_jobs gives its job groups a shared 120 s.
+# MpsDaemon.stop can then take 60 s. Leave one heartbeat to persist state.
+_HEARTBEAT = 15.0
+_RBFE_GRACE = 120.0 + 60.0 + _HEARTBEAT
+
 
 class DiagnosticError(EnvironmentError):
     """No certified GPU execution path is available."""
@@ -166,34 +171,61 @@ class Runtime:
         if seconds <= 0:
             raise BudgetStop(reason)
 
+    def check_rbfe(self, gpus: int):
+        """Call before reserving an MD path. Recheck before launching cuFEP."""
+        seconds, reason = self._deadline(gpus)
+        if seconds <= _RBFE_GRACE or math.isclose(seconds, _RBFE_GRACE, rel_tol=1e-12):
+            raise BudgetStop(reason)
+
+    def _stop(self, process, stage, deadline):
+        previous = {}
+        try:
+            # Do not release the output lock on a second interrupt mid-shutdown.
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    previous[sig] = signal.signal(sig, signal.SIG_IGN)
+            with suppress(ProcessLookupError):
+                if stage == "rbfe":
+                    # cuFEP creates separate process groups and owns their shutdown.
+                    process.terminate()
+                else:
+                    os.killpg(process.pid, signal.SIGTERM)
+            while process.poll() is None:
+                seconds = deadline - time.monotonic()
+                if seconds <= 0:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    return
+                try:
+                    process.wait(timeout=min(_HEARTBEAT, seconds))
+                    return
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        self._save()
+                        self.emit(stage, status="stopping", usage=self.usage())
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
     def _wait(self, process, stage):
         remaining, reason = self._deadline(self._slots)
-        # Allow the RBFE supervisor to drain its workers before the hard deadline.
-        grace = min(60 if stage == "rbfe" else 5, remaining * 0.1)
-        stop = time.monotonic() + remaining - grace
+        grace = _RBFE_GRACE if stage == "rbfe" else min(5, remaining * 0.1)
+        deadline = time.monotonic() + remaining
+        stop = deadline - grace
         try:
             while process.poll() is None:
                 seconds = stop - time.monotonic()
                 if seconds <= 0:
                     raise BudgetStop(reason)
                 try:
-                    process.wait(timeout=min(15, seconds))
+                    process.wait(timeout=min(_HEARTBEAT, seconds))
                 except subprocess.TimeoutExpired:
                     self._save()
                     self.emit(stage, status="running", usage=self.usage())
         except BaseException:
             if process.poll() is None:
-                with suppress(ProcessLookupError):
-                    if stage == "rbfe":
-                        process.terminate()
-                    else:
-                        os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=grace)
-                except subprocess.TimeoutExpired:
-                    with suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+                self._stop(process, stage, min(deadline, time.monotonic() + grace))
             raise
 
     def __call__(
@@ -201,7 +233,8 @@ class Runtime:
     ) -> subprocess.CompletedProcess[str]:
         if not 0 <= gpus <= len(self._uuids):
             raise DiagnosticError("Requested GPUs exceed the diagnosed inventory")
-        self.check(gpus)
+        check = self.check_rbfe if stage == "rbfe" else self.check
+        check(gpus)
         devices = self._uuids[:gpus]
         workers = self.config.resources.cpu_workers
         if workers == "auto":
@@ -232,6 +265,7 @@ class Runtime:
             stderr=str(stderr.relative_to(self.out)),
         )
         self._save()
+        check(gpus)
         started = self._start
         self._slots = gpus
         try:
