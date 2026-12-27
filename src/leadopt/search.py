@@ -355,6 +355,10 @@ class Search:
             )
 
         try:
+            # Reading a finished job does not require a fresh production window.
+            # A new one must fit the shutdown margin even before GPU preflight.
+            if not (job.work / "production.json").is_file():
+                self.runtime.check_rbfe(self.config.resources.rbfe_gpu_limit)
             report = native.execute(
                 job, config=self.config, protocol=self.protocol, run=self.runtime, reserve=reserve
             )

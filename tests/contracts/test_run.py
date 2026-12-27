@@ -449,3 +449,19 @@ def test_failed_docking_keeps_every_proposal_and_never_retries_permanent_failure
     assert not _rows(example.out / "generations/0001/fep.csv")
     _invoke([*example.argv, "--resume"], capsys, expected=1)
     assert len(attempts) == (2 if transient else 1)
+
+
+def test_no_native_preflight_when_even_the_shutdown_margin_exceeds_budget(
+    example, monkeypatch, capsys
+):
+    example.config.write_text(
+        example.config.read_text().replace("budget:", "budget:\n  max_gpu_hours: 0.01")
+    )
+
+    def waste(*a, **kwargs):
+        pytest.fail("Native preparation started without enough time for production")
+
+    monkeypatch.setattr(search.native, "execute", waste)
+    result = _invoke(example.argv, capsys)
+    assert result["stop_reason"] == "max_gpu_hours"
+    assert result["budget_used"]["rbfe_edges"] == 0
