@@ -2,9 +2,15 @@
 
 import csv
 import json
+import multiprocessing as mp
+import os
+import sys
 from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from functools import partial
+from itertools import batched
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -170,6 +176,48 @@ def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_i
     }
 
 
+class _WorkerMol(Chem.Mol):
+    """Preserve all RDKit properties without changing global pickle settings."""
+
+    def __reduce__(self):
+        flags = Chem.PropertyPickleOptions.AllProps | Chem.PropertyPickleOptions.CoordsAsDouble
+        return Chem.Mol, (self.ToBinary(flags),)
+
+
+def _worker_count(count, limit):
+    # Avoid spawning from a child, a notebook or stdin without a replayable entry point.
+    entry = getattr(sys.modules.get("__main__"), "__file__", None)
+    if count < 512 or limit == 1 or mp.parent_process() or not entry or entry.startswith("<"):
+        return 1
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    # Limit resident copies of the Python, RDKit and filter catalog runtimes.
+    return max(1, min(8, cpus or 1, count // 256, 8 if limit == "auto" else limit))
+
+
+def _batch_rows(fit, config, final_pose_ids, batch):
+    return [_row(record, fit, config, final_pose_ids) for record in batch]
+
+
+def _rows(records, fit, config, final_pose_ids):
+    workers = _worker_count(len(records), config.resources.cpu_workers)
+    if workers == 1:
+        for record in records:
+            yield _row(record, fit, config, final_pose_ids)
+        return
+    render = partial(_batch_rows, fit, config, final_pose_ids)
+    batch_size = 64
+    with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as pool:
+        # Executor.map is eager in Python 3.12. Bound each wave to two batches
+        # per worker and keep the only CSV writers in the parent process.
+        for wave in batched(records, 2 * workers * batch_size):
+            copies = (
+                replace(r, candidate=replace(r.candidate, mol=_WorkerMol(r.candidate.mol)))
+                for r in wave
+            )
+            for rows in pool.map(render, batched(copies, batch_size)):
+                yield from rows
+
+
 def write_generation_csv(
     out: Path,
     generation: int,
@@ -203,7 +251,8 @@ def write_generation_csv(
                 )
                 writers[key] = csv.DictWriter(handle, fieldnames=_COLUMNS, lineterminator="\n")
                 writers[key].writeheader()
-            for record in sorted(records, key=identity):
+            ordered = sorted(records, key=identity)
+            for record in ordered:
                 c = record.candidate
                 if c.generation != generation or c.role != "candidate":
                     raise ValueError("Only generated candidates from this generation are allowed")
@@ -212,7 +261,7 @@ def write_generation_csv(
                 seen.add(identity(record))
                 if c.pose_id:
                     posed.add(c.pose_id)
-                row = _row(record, fit, config, final_pose_ids)
+            for row in _rows(ordered, fit, config, final_pose_ids):
                 writers["all"].writerow(row)
                 if row["selected"]:
                     writers["selected"].writerow(row)
