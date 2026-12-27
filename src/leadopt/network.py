@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from math import fsum, hypot, isfinite, sqrt
 from typing import Literal
 
+import networkx as nx
 import numpy as np
 
 
@@ -67,6 +68,14 @@ class NetworkFit:
         return Contrast(ddg, sqrt(variance), status)
 
 
+def _cycle(steps, threshold):
+    terms = tuple((edge.calculation_id, sign) for edge, sign in steps)
+    residual = fsum(sign * edge.ddg for edge, sign in steps)
+    se = hypot(*(edge.se for edge, _ in steps))
+    z = abs(residual) / se
+    return Cycle(terms, residual, se, z, z > threshold)
+
+
 def _basis(seed: str, edges: list[Observation], threshold: float):
     """Build a spanning tree and close each non-tree edge, including parallel edges."""
     graph = defaultdict(list)
@@ -94,12 +103,48 @@ def _basis(seed: str, edges: list[Observation], threshold: float):
         while common < min(len(a), len(b)) and a[common] == b[common]:
             common += 1
         steps = [(e, 1), *((edge, -s) for edge, s in reversed(b[common:])), *a[common:]]
-        terms = tuple((edge.calculation_id, sign) for edge, sign in steps)
-        residual = fsum(sign * edge.ddg for edge, sign in steps)
-        se = hypot(*(edge.se for edge, _ in steps))
-        z = abs(residual) / se
-        cycles.append(Cycle(terms, residual, se, z, z > threshold))
+        cycles.append(_cycle(steps, threshold))
     return paths, cycles
+
+
+def _additional_failures(edges, basis, threshold):
+    """Test simple cycles with multiple chords, keeping only failed audit records."""
+    if len(basis) < 2:
+        return []
+    by_id = {e.calculation_id: e for e in edges}
+    chords = {c.terms[0][0]: c.residual for c in basis}
+    # A cycle sum is a signed sum of its chords' fundamental residuals.
+    # Cauchy-Schwarz bounds its z using only the chord SEs. Avoid enumerating
+    # a potentially dense consistent graph, leaving margin for roundoff.
+    bound = hypot(*(r / by_id[k].se for k, r in chords.items()))
+    if bound < threshold * (1 - 1e-12):
+        return []
+
+    # Subdivide every edge with its observation. Even two parallel calculations
+    # now form a simple cycle, and each choice of replicate is checked once.
+    graph = nx.Graph()
+    for key in {k for c in basis for k, _ in c.terms}:
+        e = by_id[key]
+        graph.add_edges_from(((e.a, e), (e, e.b)))
+    failed = []
+    for ring in nx.simple_cycles(graph):
+        steps = [
+            (e, 1 if e.a == ring[i - 1] else -1)
+            for i, e in enumerate(ring)
+            if isinstance(e, Observation)
+        ]
+        if sum(e.calculation_id in chords for e, _ in steps) < 2:
+            continue
+        # NetworkX can choose either direction and any starting node.
+        # Start with the largest calculation ID in its reported direction.
+        start = max(range(len(steps)), key=lambda i: steps[i][0].calculation_id)
+        steps = steps[start:] + steps[:start]
+        if steps[0][1] < 0:
+            steps = [(steps[0][0], 1), *((e, -s) for e, s in reversed(steps[1:]))]
+        cycle = _cycle(steps, threshold)
+        if cycle.inconsistent:
+            failed.append(cycle)
+    return sorted(failed, key=lambda c: c.terms)
 
 
 def _solve(nodes: tuple[str, ...], edges: list[Observation]):
@@ -160,8 +205,8 @@ def fit_network(
         if e.a not in connected:
             excluded[e.calculation_id] = "disconnected"
     edges = [e for e in edges if e.a in connected]
-    # Adding a noisy independent edge may change the spanning tree and hide
-    # previously detected conflicts. Exclude those before testing new cycles.
+    # A new independent edge must never be assessed through a previously
+    # quarantined path. Remove old conflicts before testing new cycles.
     audit = list(quarantined)
     if audit:
         for cycle in audit:
@@ -173,8 +218,11 @@ def fit_network(
                 excluded[k] = "cycle_inconsistent"
         edges = [e for e in edges if e.calculation_id not in excluded]
         paths, cycles = _basis(seed, edges, cycle_z_max)
-    while any(c.inconsistent for c in cycles):
-        failed = [c for c in cycles if c.inconsistent]
+    # Quarantine all failed cycles together, before removing any shared edges.
+    # Removing edges cannot introduce a new simple cycle.
+    failed = [c for c in cycles if c.inconsistent]
+    failed.extend(_additional_failures(edges, cycles, cycle_z_max))
+    if failed:
         audit.extend(failed)
         for cycle in failed:
             for key, _ in cycle.terms:

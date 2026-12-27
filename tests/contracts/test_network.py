@@ -1,6 +1,7 @@
 """Deterministic synthetic RBFE observations, including shared paths and cache reuse."""
 
 import math
+from itertools import permutations
 
 import numpy as np
 import pytest
@@ -108,6 +109,44 @@ def test_cycle_threshold_is_strict():
     edges = [edge("1", "P", "A", 0, 3), edge("2", "A", "P", 15, 4)]
     assert fit(*edges).contrast("P", "A").status == "checked"
     assert fit(*edges, cycle_z_max=2.99).contrast("P", "A").status == "pending"
+
+
+def test_outer_cycle_fails_even_when_each_triangle_passes():
+    edges = [
+        edge("1", "P", "A", 0, 0.1),
+        edge("2", "A", "B", 0, 0.1),
+        edge("3", "A", "C", 0.45, 0.1),
+        edge("4", "B", "C", 0, 0.1),
+        edge("5", "A", "D", -0.45, 0.1),
+        edge("6", "B", "D", 0, 0.1),
+    ]
+    for observations in permutations(edges):
+        result = fit(*observations)
+        assert result.excluded == dict.fromkeys("3456", "cycle_inconsistent")
+        (cycle,) = result.cycles
+        assert cycle.z == pytest.approx(4.5)
+        assert result.contrast("P", "C").status == "pending"
+        assert result.contrast("A", "B").status == "unchecked"
+
+
+def test_long_outer_cycle_is_not_hidden_by_noisy_shortcuts():
+    ring = "PABCDEFGHI"
+    edges = [edge(f"e{a}", a, b, 0.2, 0.1) for a, b in zip(ring, ring[1:] + ring[0], strict=True)]
+    shortcuts = [edge(f"p{b}", "P", b, 0, 5.0) for b in ring[2:-1]]
+    result = fit(*edges, *shortcuts)
+    assert result.excluded == {e.calculation_id: "cycle_inconsistent" for e in edges}
+    assert result.contrast("P", "A").status == "pending"
+    assert result.contrast("P", "D").se == pytest.approx(5)
+
+
+def test_parallel_repeats_are_compared_to_each_other_as_well_as_the_tree_edge():
+    result = fit(
+        edge("1", "P", "A", 0, 5),
+        edge("2", "P", "A", 0.4, 0.1),
+        edge("3", "A", "P", 0.4, 0.1),
+    )
+    assert result.excluded == dict.fromkeys("23", "cycle_inconsistent")
+    assert result.contrast("P", "A") == Contrast(0, 5, "unchecked")
 
 
 def test_other_components_pose_states_and_protocols_are_not_joined():

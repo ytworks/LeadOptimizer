@@ -65,14 +65,52 @@ def held(tmp_path):
     return s, records, events
 
 
-def test_quarantine_survives_a_changed_spanning_tree(held):
+@pytest.mark.parametrize("se", [0.1, 5.0])
+def test_quarantine_survives_a_changed_spanning_tree(held, se):
     search, _, _ = held
-    search.observations.append(Observation("z", "B", "C", -0.8, 5.0, "v"))
-    assert not fit_network("seed", search.observations, protocol="v").excluded
+    search.observations.append(Observation("z", "B", "C", -0.8, se, "v"))
+    fresh = fit_network("seed", search.observations, protocol="v")
+    assert set(fresh.excluded) == ({"p1", "p2", "a", "b", "c", "z"} if se == 0.1 else set("abc"))
     fit = search._fit()
     assert fit.excluded == dict.fromkeys("abc", "cycle_inconsistent")
-    assert fit.contrast("seed", "C").se == pytest.approx((25 + 0.01) ** 0.5)
+    assert fit.contrast("seed", "C").se == pytest.approx((se**2 + 0.01) ** 0.5)
     assert fit.contrast("seed", "A").status == "pending"
+
+
+@pytest.mark.parametrize("wave", ["next", "resample"])
+def test_last_repair_edge_can_reconnect_an_endpoint_after_the_second_wave(held, monkeypatch, wave):
+    search, pending, events = held
+    records = {}
+    search._generate = lambda *args: {}
+    search._admissible = lambda _: wave == "next"
+
+    def evaluate(n, parents, rows, queues, stage, endpoints, edges):
+        # The first pass has six charges including one repair. The seventh
+        # spends the held edge and leaves exactly one independent recheck.
+        if stage == "first":
+            assert edges == 7
+            search.repair_remaining -= 1
+        else:
+            assert stage == wave
+            rows.update(pending)
+        job = SimpleNamespace(
+            calculations={stage: ("seed", stage)}, endpoints=(stage,), manifest_sha256=stage
+        )
+        search.db.reserve(n, job, "v")
+        search.edges[stage] = {"generation": n, "a": "seed", "b": stage}
+
+    def execute(job, *, reserve, **kwargs):
+        reserve(job)
+        (calc,) = job.calculations
+        return QCReport((Observation(calc, "B", "C", -0.8, 0.1, "v"),), {})
+
+    search._evaluate = evaluate
+    monkeypatch.setattr(native, "execute", execute)
+    search._explore(1, {"seed": search.seed}, records)
+    assert search.db.count() == len(search.edges) == 8
+    assert search.repair_remaining == 0
+    assert records["C"].fep_path == ("seed", "B", "C")
+    assert [e["target"] for name, e in events if name == "cycle_verification"] == ["C"]
 
 
 def test_summary_excludes_all_three_quarantined_edges_from_accepted_count(held):

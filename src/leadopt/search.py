@@ -754,7 +754,7 @@ class Search:
                     cfg.rbfe.max_new_endpoints_per_generation - slots,
                     left,
                 )
-        self._verify_cycles(n, records, limits.initial_edges)
+        self._verify_cycles(n, records, limits.initial_edges + limits.held_edge)
 
     def _publish(self, fit):
         self.files = publish(
