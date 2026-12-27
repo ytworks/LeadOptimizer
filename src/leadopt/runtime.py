@@ -388,11 +388,11 @@ class Runtime:
         return result
 
     def diagnose(self) -> dict:
+        self._uuids = []
         provider = self.config.generation.provider
         weights = []
         if provider != "rdkit_local" and not shutil.which("leadopt-flowr"):
             raise DiagnosticError(f"{provider} requires the FLOWR.ROOT image with verified weights")
-        self._uuids = []
         try:
             disk = shutil.disk_usage(self.out).free
             shm = shutil.disk_usage("/dev/shm").free
@@ -430,6 +430,8 @@ class Runtime:
                 or report["capabilities"]["unidock2"] is not True
             ):
                 raise DiagnosticError("Uni-Dock2 unavailable")
+            if report.get("driver_version") not in (None, driver):
+                raise DiagnosticError("NVIDIA driver differs between ankyra and nvidia-smi")
             # Each probe owns just one card, visible to cuFEP as logical device 0.
             checked = self._uuids[: self.config.resources.rbfe_gpu_limit]
             for index, uuid in enumerate(checked):
@@ -450,6 +452,10 @@ class Runtime:
         except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
             self._uuids = []
             raise DiagnosticError(f"GPU diagnostic failed: {exc}") from exc
+        except BaseException:
+            # The inventory remains provisional until every device passes the probes.
+            self._uuids = []
+            raise
         return {
             "gpu_uuids": self._uuids.copy(),
             "driver_version": driver,

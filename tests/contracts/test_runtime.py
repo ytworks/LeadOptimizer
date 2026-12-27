@@ -80,6 +80,7 @@ def test_uuid_assignment_child_logs_and_resumed_accounting(tmp_path, environment
         ("nvidia-smi", "0, GPU-A, 595.112.07", "CUDA_VISIBLE_DEVICES"),
         ("nvidia-smi", "0, GPU-A, unknown", "Invalid NVIDIA"),
         ("ankyra", '{"capabilities":{"unidock2":false,"vina":true}}', "Uni-Dock2"),
+        ("ankyra", '{"capabilities":{"unidock2":true},"driver_version":"530.11"}', "driver"),
         ("cufep", "stock OpenMM on GPU 0: OK", "cuPotential"),
         ("cufep", "cuPotential on GPU 0: MISMATCH", "cuPotential"),
     ],
@@ -90,6 +91,31 @@ def test_diagnostic_refuses_fallback_and_clears_gpu_access(
     environment(binary, text)
     with Runtime(tmp_path, config()) as rt:
         with pytest.raises(DiagnosticError, match=reason):
+            rt.diagnose()
+        with pytest.raises(DiagnosticError, match="inventory"):
+            rt(["false"], cwd=tmp_path, stage="forbidden", gpus=1)
+
+
+def test_interrupted_diagnostic_does_not_leave_gpu_inventory_enabled(tmp_path, environment):
+    class Interrupted(Runtime):
+        def __call__(self, argv, **kwargs):
+            if kwargs["stage"] == "cufep_check":
+                raise KeyboardInterrupt
+            return super().__call__(argv, **kwargs)
+
+    with Interrupted(tmp_path, config()) as rt:
+        with pytest.raises(KeyboardInterrupt):
+            rt.diagnose()
+        with pytest.raises(DiagnosticError, match="inventory"):
+            rt(["false"], cwd=tmp_path, stage="forbidden", gpus=1)
+
+
+def test_missing_generator_invalidates_previous_gpu_diagnosis(tmp_path, environment, monkeypatch):
+    with Runtime(tmp_path, config()) as rt:
+        rt.diagnose()
+        rt.config.generation.provider = "hybrid"
+        monkeypatch.setattr("leadopt.runtime.shutil.which", lambda name: None)
+        with pytest.raises(DiagnosticError, match="FLOWR"):
             rt.diagnose()
         with pytest.raises(DiagnosticError, match="inventory"):
             rt(["false"], cwd=tmp_path, stage="forbidden", gpus=1)
