@@ -9,6 +9,7 @@ seed: 42
 
 search:
   max_generations: 6
+  # 次世代へ採用する親の上限（1〜3）。最終候補には件数制限を設けない。
   parents_per_generation: 3
   max_children_per_lineage: 2
   max_resamples_without_promotion: 1
@@ -20,9 +21,13 @@ generation:
   # rdkit_local | flowr_root | hybrid
   provider: rdkit_local
 
-  # 1バッチ・1親の有効な新規構造の上限
-  proposals_per_parent: 512
-  max_attempts_per_parent: 4096
+  # 全親・再生成を合わせた1世代の新規構造上限。3親なら各1万件が目安。
+  proposals_per_generation: 30000
+  # 1親の上限と生成試行の上限。近傍が枯渇したら件数未達でも終了する。
+  proposals_per_parent: 30000
+  max_attempts_per_parent: 240000
+  # 昇格ゼロ時に再生成するため、親ごとの配分内に確保する上限
+  resample_proposals_per_parent: 128
 
   # 1分子当たりの同時変更箇所
   edit_sites_per_proposal: 1
@@ -164,8 +169,9 @@ docking:
   box_padding_per_side_A: 5.0
   min_box_edge_A: 20.0
 
-  # 1バッチ当たりの上限
+  # 有効な生成物は全件ドッキングする。1親をこの件数ずつ分割する（対照は別枠）。
   max_candidates_per_parent: 128
+  # 全バッチを合わせた親あたりのマッピング候補数
   shortlist_per_parent: 12
 
   # nullはankyraの既定値
@@ -218,8 +224,8 @@ rbfe:
 budget:
 
   # 候補×テンプレート
-  # 対照・中間体・再試行を含む
-  max_docking_evaluations: 3000
+  # 対照・中間体・再試行を含む。残枠で次の対照と候補を予約できなければ新規生成を停止。
+  max_docking_evaluations: 200000
 
   # 仮想中間体・代替辺・独立再計算を含む
   max_rbfe_edges_per_generation: 8

@@ -6,6 +6,8 @@ Build a single-run GPU CLI for lead optimization from a receptor PDB, one posed
 ligand SDF and a constraints YAML. Use RDKit, ankyra, FastMapper and cuFEP.
 Require parent-relative RBFE improvement for promotion and seed-relative
 improvement plus all final constraints for the cross-generation shortlist.
+Dock every valid generated proposal, stopping generation at the global
+evaluation budget. Write all, selected and FEP-executed CSVs per generation.
 
 ## Current Status
 
@@ -22,6 +24,13 @@ The SessionStart command was tested in a shell, outside Claude Code.
 The [CI workflow](.github/workflows/ci.yml) runs both checks on pull requests and pushes to main.
 
 ## Change Log
+
+### 2026-12-27 — Dock all generated proposals and report each generation
+
+Updated the [plan](docs/plans/2026-12-27-lead-optimization.md) after user feedback.
+Target up to 30,000 new proposals per generation across all parents.
+The 128 limit now sizes a docking batch. Each control, intermediate and
+retry counts toward the 200,000 total, including the last partial batch.
 
 ### 2026-12-27 — Audit the prepared network before any production run
 

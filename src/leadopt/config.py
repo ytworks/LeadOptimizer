@@ -88,8 +88,10 @@ class Search(_Section):
 
 class Generation(_Section):
     provider: Literal["rdkit_local", "flowr_root", "hybrid"] = "rdkit_local"
-    proposals_per_parent: PositiveInt = 512
-    max_attempts_per_parent: PositiveInt = 4096
+    proposals_per_generation: PositiveInt = 30_000
+    proposals_per_parent: PositiveInt = 30_000
+    max_attempts_per_parent: PositiveInt = 240_000
+    resample_proposals_per_parent: PositiveInt = 128
     edit_sites_per_proposal: int = Field(1, ge=1, le=1)
     local_scaffold_hop_fraction: Fraction = 0.10
     fixed_core_smarts: Smarts | None = None
@@ -217,7 +219,7 @@ class RBFE(_Section):
 
 
 class Budget(_Section):
-    max_docking_evaluations: PositiveInt = 3000
+    max_docking_evaluations: PositiveInt = 200_000
     max_rbfe_edges_per_generation: PositiveInt = 8
     max_rbfe_edges_total: PositiveInt = 48
     max_gpu_hours: PositiveFloat | None = None
@@ -266,14 +268,6 @@ class Config(_Section):
 
     @model_validator(mode="after")
     def validate_limits(self) -> Self:
-        if (
-            not self.docking.shortlist_per_parent
-            <= self.docking.max_candidates_per_parent
-            <= self.generation.proposals_per_parent
-        ):
-            raise ValueError(
-                "Require shortlist_per_parent <= max_candidates_per_parent <= proposals_per_parent"
-            )
         if (
             self.rbfe.reserved_repair_edges_per_generation
             > self.budget.max_rbfe_edges_per_generation
