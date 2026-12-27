@@ -160,6 +160,35 @@ def test_changed_biohop_license_rejects_image(tmp_path):
         release.inventory(tmp_path)
 
 
+@pytest.mark.parametrize("changed", ["catalog.py", "data/rules.csv"])
+def test_changed_biohop_source_or_catalog_rejects_image(tmp_path, changed):
+    from leadopt.state import key
+
+    root = tmp_path / "opt/leadopt"
+    package = root / "biohop/src/biohop"
+    (package / "data").mkdir(parents=True)
+    (root / "docker").mkdir()
+    license_file = tmp_path / "licenses/BioIsosterHopping-LICENSE"
+    license_file.parent.mkdir()
+    license_file.write_text("license")
+    files = {}
+    for name in ("catalog.py", "data/rules.csv"):
+        (package / name).write_text(name)
+        files[name] = release.sha(package / name)
+    lock = {"sha256": {license_file.name: release.sha(license_file), "biohop": key(files)}}
+    (root / "docker/dependencies.lock.json").write_text(json.dumps(lock))
+    (package / changed).write_text("changed")
+    with pytest.raises(ValueError, match="BioIsosterHopping source or catalog"):
+        release.inventory(tmp_path)
+
+
+@pytest.mark.parametrize("stage", ["gpu", "tools"])
+def test_both_images_validate_locked_biohop_after_copying_the_runtime(stage):
+    docker = (ROOT / "docker/Dockerfile").read_text()
+    body = docker.split(f"FROM python_env AS {stage}\n")[1].split("\nFROM ")[0]
+    assert "catalog_report(Config(biohop=" in body.split("COPY src ./src")[1]
+
+
 def test_biohop_build_uses_the_same_locked_source_and_data_as_ci():
     lock = json.loads((ROOT / "docker/dependencies.lock.json").read_bytes())
     revision = lock["repositories"]["ytworks/BioIsosterHopping"]

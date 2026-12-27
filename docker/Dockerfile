@@ -35,6 +35,7 @@ FROM python_env AS tools
 COPY examples ./examples
 COPY src ./src
 RUN leadopt schema --config examples/leadopt.example.yaml --json >/dev/null \
+ && env/bin/python -I -c 'from leadopt.chemistry.biohop import catalog_report; from leadopt.config import Config; catalog_report(Config(biohop={"enabled": True}))' \
  && env/bin/python -c 'import fastmapper, rdkit; assert fastmapper.__version__ == "0.2.2" and rdkit.__version__ == "2026.09.3"' \
  && ankyra-python -I -c 'import ankyra'
 USER 1000:1000
@@ -68,6 +69,7 @@ RUN /opt/micromamba/envs/ud2/bin/python docker/patch_ud2_sdf.py \
 COPY examples ./examples
 COPY src ./src
 RUN leadopt schema --config examples/leadopt.example.yaml --json >/dev/null \
+ && env/bin/python -I -c 'from leadopt.chemistry.biohop import catalog_report; from leadopt.config import Config; catalog_report(Config(biohop={"enabled": True}))' \
  && env/bin/python -c 'from leadopt.adapters import native; import rdkit; assert rdkit.__version__ == "2026.09.3"' \
  && ankyra-python -I -c 'import ankyra'
 WORKDIR /work

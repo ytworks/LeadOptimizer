@@ -34,6 +34,18 @@ def inventory(root):
         sha(biohop_license) == lock["sha256"][biohop_license.name],
         "Unexpected BioIsosterHopping license",
     )
+    # This script is streamed into the image in isolation. Match the runtime
+    # catalog key without importing code from the package being verified.
+    package = root / "opt/leadopt/biohop/src/biohop"
+    sources = {
+        str(path.relative_to(package)): sha(path)
+        for path in [*package.glob("*.py"), *package.glob("data/*.csv")]
+    }
+    require(
+        hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()
+        == lock["sha256"]["biohop"],
+        "Unexpected BioIsosterHopping source or catalog",
+    )
     files = [
         licenses / f"{project}-LICENSE"
         for project in (
