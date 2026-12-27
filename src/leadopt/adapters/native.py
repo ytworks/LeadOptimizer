@@ -26,6 +26,7 @@ from leadopt.adapters.fastmapper import (
     export_routes,
 )
 from leadopt.adapters.history import anchor_quality_floor
+from leadopt.adapters.replan import recorded_rejection
 from leadopt.adapters.results import ExpectedEdge, QCReport, read_summary
 from leadopt.config import Config
 from leadopt.workers import cpu_workers
@@ -613,16 +614,26 @@ def execute(
         published = completed.exists() or analyzed.exists() or frozen.exists()
         if published and not (job.work / "launch.json").is_file():
             raise ValueError("Missing launch record for published cuFEP results")
-        if (
-            not (folder / "report.json").exists()
-            or not (root / "common/charges/cufep.json").exists()
-        ):
+        has_report = (folder / "report.json").exists()
+        if has_report and not published and recorded_rejection(job):
+            # A partial inventory is as final as a fully rejected one. A
+            # missing shared charge file cannot make this graph executable.
+            raise PreparationError(f"Native preparation already rejected this network: {folder}")
+        if not has_report or not (root / "common/charges/cufep.json").exists():
             if published:
                 raise ValueError("Missing preparation for published cuFEP results")
-            if (folder / "report.json").exists() and not _read(folder / "report.json").get(
-                "prepared"
-            ):
-                raise PreparationError(f"Native preparation already rejected all edges: {folder}")
+            if has_report:
+                existing = _read(folder / "report.json")
+                if (
+                    not isinstance(existing, dict)
+                    or existing.get("engine") != "cufep"
+                    or existing.get("manifest_sha256") != job.manifest_sha256
+                    or not isinstance(existing.get("prepared"), list)
+                    or not existing["prepared"]
+                    or existing.get("failed") != []
+                    or existing.get("pruned") != []
+                ):
+                    raise ValueError("Invalid or conflicting native rejection record")
             try:
                 run(
                     [

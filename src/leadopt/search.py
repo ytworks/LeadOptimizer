@@ -21,7 +21,7 @@ from leadopt.adapters.history import (
     same_pose,
     verification_anchor,
 )
-from leadopt.adapters.replan import failed_mappings, surviving_endpoints
+from leadopt.adapters.replan import failed_mappings, recorded_rejection, surviving_endpoints
 from leadopt.adapters.results import QCReport
 from leadopt.allocation import DockingBatch, fep_limits, reserve_generation
 from leadopt.artifacts import publish
@@ -584,6 +584,12 @@ class Search:
             # Reading a finished job does not require a fresh production window.
             # A new one must fit the shutdown margin even before GPU preflight.
             if not published:
+                # Reconstruct the rejected round without a GPU call so the
+                # pending replacement's CPU analysis remains reachable.
+                if recorded_rejection(job) and not self._admitted(job, generation):
+                    raise native.PreparationError(
+                        f"Native preparation already rejected this network: {job.work.name}"
+                    )
                 self.runtime.check_rbfe(self.config.resources.rbfe_gpu_limit, work=job.work)
             report = native.execute(
                 job, config=self.config, protocol=self.protocol, run=self.runtime, reserve=reserve
