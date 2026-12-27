@@ -198,3 +198,19 @@ def test_rbfe_refuses_reservation_and_launch_without_shutdown_time(tmp_path, mon
         with pytest.raises(BudgetStop, match="max_" + key):
             rt(["never-start-this"], cwd=tmp_path, stage="rbfe", gpus=2)
     assert not list((tmp_path / "logs").iterdir())
+
+
+def test_each_requested_device_passes_a_masked_cupotential_probe(tmp_path, environment):
+    binary = tmp_path / "cufep"
+    binary.write_text(
+        "#!/bin/sh\n"
+        'echo "$CUDA_VISIBLE_DEVICES" >> probed\n'
+        'test "$CUDA_VISIBLE_DEVICES" = GPU-B && echo "cuPotential on GPU 0: OK"\n'
+        "exit 0\n"
+    )
+    with Runtime(tmp_path, config()) as rt:
+        with pytest.raises(DiagnosticError, match="GPU-A"):
+            rt.diagnose()
+        with pytest.raises(DiagnosticError, match="inventory"):
+            rt(["false"], cwd=tmp_path, stage="production", gpus=1)
+    assert (tmp_path / "probed").read_text().splitlines() == ["GPU-B", "GPU-A"]

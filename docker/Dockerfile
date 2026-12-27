@@ -50,7 +50,8 @@ COPY --from=md /licenses /licenses
 ENV PATH=/opt/conda/envs/cufep/bin:${PATH} \
     CUFEP_DATA=/opt/cufep CONDA_PREFIX=/opt/conda/envs/cufep \
     AMBERHOME=/opt/conda/envs/cufep OPENMM_PLUGIN_DIR=/opt/conda/envs/cufep/lib/plugins \
-    MPLBACKEND=Agg NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    MPLBACKEND=Agg MPLCONFIGDIR=/tmp/leadopt-matplotlib XDG_CACHE_HOME=/tmp/leadopt-cache \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
 RUN printf '%s\n' /opt/leadopt/mapper > "$CONDA_PREFIX/lib/python3.12/site-packages/fastmapper.pth" \
  && printf '%s\n' '#!/bin/sh' 'exec /opt/conda/envs/cufep/bin/python -m fastmapper.fep "$@"' > /usr/local/bin/fastmapper-fep \
  && chmod 755 /usr/local/bin/fastmapper-fep \

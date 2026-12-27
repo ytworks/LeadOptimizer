@@ -229,13 +229,13 @@ class Runtime:
             raise
 
     def __call__(
-        self, argv: list[str], *, cwd: Path, stage: str, gpus: int
+        self, argv: list[str], *, cwd: Path, stage: str, gpus: int, first_gpu: int = 0
     ) -> subprocess.CompletedProcess[str]:
-        if not 0 <= gpus <= len(self._uuids):
+        if min(gpus, first_gpu) < 0 or first_gpu + gpus > len(self._uuids):
             raise DiagnosticError("Requested GPUs exceed the diagnosed inventory")
         check = self.check_rbfe if stage == "rbfe" else self.check
         check(gpus)
-        devices = self._uuids[:gpus]
+        devices = self._uuids[first_gpu : first_gpu + gpus]
         workers = self.config.resources.cpu_workers
         if workers == "auto":
             workers = (
@@ -337,17 +337,30 @@ class Runtime:
                 or report["capabilities"]["unidock2"] is not True
             ):
                 raise DiagnosticError("Uni-Dock2 unavailable")
-            probe = self(["cufep", "check-env"], cwd=self.out, stage="cufep_check", gpus=1)
-            if not re.search(
-                r"^cuPotential on GPU 0: OK(?:\s|$)", probe.stdout, flags=re.MULTILINE
-            ):
-                raise DiagnosticError("cuPotential on GPU 0 did not pass check-env")
+            # Each probe owns just one card, visible to cuFEP as logical device 0.
+            checked = self._uuids[: self.config.resources.rbfe_gpu_limit]
+            for index, uuid in enumerate(checked):
+                try:
+                    probe = self(
+                        ["cufep", "check-env"],
+                        cwd=self.out,
+                        stage="cufep_check",
+                        gpus=1,
+                        first_gpu=index,
+                    )
+                except subprocess.CalledProcessError as exc:
+                    raise DiagnosticError(f"cuFEP check-env failed for {uuid}") from exc
+                if not re.search(
+                    r"^cuPotential on GPU 0: OK(?:\s|$)", probe.stdout, flags=re.MULTILINE
+                ):
+                    raise DiagnosticError(f"cuPotential on {uuid} did not pass check-env")
         except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
             self._uuids = []
             raise DiagnosticError(f"GPU diagnostic failed: {exc}") from exc
         return {
             "gpu_uuids": self._uuids.copy(),
             "driver_version": driver,
+            "cupotential_verified": checked,
             "cuda_version": report.get("cuda_version"),
             "disk_free_bytes": disk,
             "shm_free_bytes": shm,
