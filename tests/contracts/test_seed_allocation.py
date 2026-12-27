@@ -23,7 +23,7 @@ def _pool(tmp_path, cfg, fixed=False):
     mol = Chem.SDMolSupplier(str(sdf), removeHs=False)[0]
     core = fixed_core(mol, smarts="c1cccnc1" if fixed else None, indices=[])
     p = Parent("seed", mol, core, "")
-    run = SimpleNamespace(emit=lambda *args, **kwargs: None)
+    run = SimpleNamespace(emit=lambda *args, **kwargs: None, check=lambda: None)
     return SeedPool(p, 1, cfg, State(tmp_path / "state.sqlite", cfg), run, None, None, p)
 
 
@@ -37,7 +37,7 @@ def _draw(pool, count, *, offset=0, seen=None, origins=None, outside=None):
         outside=(outside if outside is not None else lambda *args: None),
         origins=set() if origins is None else origins,
         progress=used.append,
-        work=None,
+        work=pool.db.path.parent / "generation",
     )
     assert used == sorted(used)
     return draws, used[-1] if used else 0
@@ -134,7 +134,8 @@ def test_equivalent_proposals_spend_one_slot_across_streams(tmp_path, monkeypatc
 def test_distant_seed_can_return_to_template_neighborhood(tmp_path, monkeypatch):
     cfg = Config(biohop={"enabled": True, "template_fraction": 0.0})
     product = Chem.MolFromSmiles("CCN")
-    v = biohop.Variant(product, "CCN", (), ({"atom_indices": [1]},), "", ())
+    site = {"atom_indices": [1], "reason": "", "fixed": []}
+    v = biohop.Variant(product, "CCN", (), (site,), "", ())
     monkeypatch.setattr(biohop, "enumerate_variants", lambda *a: ([v], []))
     pool = _pool(tmp_path, cfg)
 
@@ -151,3 +152,130 @@ def test_distant_seed_can_return_to_template_neighborhood(tmp_path, monkeypatch)
     assert rows[0].generator == "rdkit_local"
     assert rejected[0][3:5] == ("CCN", "heavy_atom_delta")
     assert rejected[0][-1] == rows[0].seed_id
+
+
+def test_limited_slots_prefer_compatible_cores_but_keep_all_seeds(tmp_path):
+    from rdkit.Chem import rdFMCS
+
+    cfg = Config(biohop={"enabled": True, "max_seeds_per_parent": 2})
+    pool = _pool(tmp_path, cfg)
+    sizes = {
+        s.id: rdFMCS.FindMCS([pool.heavy, s.variant.mol], ringMatchesRingOnly=True).numAtoms
+        for s in pool.eligible
+    }
+    assert sum(size < 11 for size in sizes.values()) == 14
+    selected = set(pool._quotas(24)) - {pool.original.id}
+    assert len(selected) == 2 and all(sizes[sid] >= 11 for sid in selected)
+
+
+def test_fixed_site_only_attributes_the_valid_symmetric_route(tmp_path):
+    pool = _pool(tmp_path, Config(biohop={"enabled": True}))
+    variants, _ = biohop.enumerate_variants(pool.parent.mol, (10,), pool.config)
+    product = next(v for v in variants if v.routes[0]["rule_id"] == "FG010-F")
+    seed = pool._seed(product)
+    metadata = seed.origin(SimpleNamespace(generator="biohop", similarity=0.9))
+    assert len(product.routes) == 2 and product.routes[1]["reason"] == "fixed_core_mismatch"
+    assert metadata["biohop_atom_indices"] == ((20,),)
+    assert metadata["biohop_rule_ids"] == ("FG010-F",)
+    assert metadata["biohop_reference_ids"] == (tuple(product.routes[0]["reference_ids"]),)
+
+
+def test_resample_can_be_first_wave_with_biohop_slots(tmp_path):
+    cfg = Config(biohop={"enabled": True, "max_seeds_per_parent": 2})
+    pool = _pool(tmp_path, cfg)
+    seen = {canonical(pool.parent.mol)}
+    first, used = _draw(pool, 1, seen=seen)
+    assert [d.seed_id for d in first] == [pool.original.id]
+    later, extra = _draw(pool, 10, seen=seen, offset=used)
+    assert sum(d.generator == "biohop" for d in later) == 2
+    assert sum(d.seed_id == pool.original.id for d in later) == 5
+    assert sum(s.attempts for s in pool.seeds.values()) == used + extra
+
+
+def test_reserve_an_attempt_for_the_original_after_rejected_products(tmp_path, monkeypatch):
+    cfg = Config(
+        biohop={"enabled": True, "template_fraction": 0.1, "max_seeds_per_parent": 2},
+        generation={
+            "proposals_per_parent": 6,
+            "max_attempts_per_parent": 6,
+            "min_parent_tanimoto": 1,
+        },
+    )
+    pool = _pool(tmp_path, cfg)
+
+    def empty(*args, max_attempts, progress, **kw):
+        assert max_attempts > 0
+        progress(max_attempts)
+        return []
+
+    monkeypatch.setattr(generation_seeds, "generate", empty)
+    draws, used = _draw(pool, 6)
+    assert not draws and used == 6
+    assert pool.original.attempts == 1
+    assert sum(s.attempts for s in pool.seeds.values()) == used
+    assert sum(s.allocated for s in pool.seeds.values()) == 6
+
+
+def test_last_attempt_does_not_reassign_unused_slots(tmp_path, monkeypatch):
+    cfg = Config(
+        biohop={"enabled": True, "max_seeds_per_parent": 1},
+        generation={
+            "proposals_per_parent": 10,
+            "max_attempts_per_parent": 10,
+            "min_parent_tanimoto": 0,
+            "max_heavy_atom_delta_from_parent": 50,
+        },
+    )
+    pool = _pool(tmp_path, cfg)
+
+    def partial(mol, *, max_attempts, limit, progress, **kw):
+        parent = canonical(mol) == pool.original.variant.smiles
+        for i in range(1, 1 + (2 if parent else limit)):
+            text = ("O" if parent else "N") + "C" * i
+            child = Chem.MolFromSmiles(text)
+            yield Proposal(child, canonical(child), (), "grow:1", i)
+        progress(max_attempts)
+
+    monkeypatch.setattr(generation_seeds, "generate", partial)
+    draws, used = _draw(pool, 10)
+    assert len(draws) == 7 and used == 10
+    assert pool.original.allocated == 5
+    assert sum(s.allocated for s in pool.seeds.values()) == 10
+
+
+def test_direct_product_can_receive_unused_generation_slots(tmp_path, monkeypatch):
+    cfg = Config(biohop={"enabled": True, "max_seeds_per_parent": 1})
+    pool = _pool(tmp_path, cfg)
+    real = generation_seeds.generate
+
+    def sparse(mol, **kwargs):
+        if canonical(mol) != pool.original.variant.smiles:
+            yield from real(mol, **kwargs)
+
+    monkeypatch.setattr(generation_seeds, "generate", sparse)
+    draws, _ = _draw(pool, 2)
+    assert [d.generator for d in draws] == ["biohop", "rdkit_local"]
+    assert draws[0].seed_id == draws[1].seed_id
+    assert pool.seeds[draws[0].seed_id].allocated == 2
+
+
+def test_duplicate_keeps_another_site_and_omits_identity_and_self(tmp_path, monkeypatch):
+    cfg = Config(
+        biohop={"enabled": True, "template_fraction": 1},
+        generation={"min_parent_tanimoto": 0, "max_heavy_atom_delta_from_parent": 50},
+    )
+    pool = _pool(tmp_path, cfg)
+
+    def repeat(mol, *, seen, on_duplicate, **kw):
+        on_duplicate(canonical(mol), "replace:1:0")
+        if "CCO" not in seen:
+            yield Proposal(Chem.MolFromSmiles("CCO"), "CCO", (), "grow:1", 1)
+        on_duplicate("CCO", "grow:1")
+        on_duplicate("CCO", "grow:2")
+
+    monkeypatch.setattr(generation_seeds, "generate", repeat)
+    seen, origins = {pool.original.variant.smiles}, set()
+    draws, used = _draw(pool, 3, origins=origins, seen=seen)
+    assert len(draws) == 1
+    _draw(pool, 2, origins=origins, seen=seen, offset=used)
+    assert origins == {("S" + key("CCO")[:24], 1, "seed", "grow:2", pool.original.id)}

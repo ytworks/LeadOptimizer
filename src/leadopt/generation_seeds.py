@@ -5,13 +5,14 @@ import csv
 import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from itertools import islice
 from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from rdkit import Chem, DataStructs
 
-from leadopt.chemistry import biohop
+from leadopt.chemistry import biohop, docking_core
 from leadopt.chemistry.generate import _FP, Proposal, canonical, core_signature, generate
 from leadopt.chemistry.properties import calculate_properties
 from leadopt.state import key
@@ -46,43 +47,48 @@ class Seed:
     pose_status: str = ""
     allocated: int = 0
     attempts: int = 0
+    common_core_atoms: int | None = None
+    core_issue: str = ""
 
     def origin(self, draw):
         v = self.variant
+        routes = v.valid_routes
         return {
             "generation_seed_id": self.id,
             "generation_seed_smiles": v.smiles,
             "generation_seed_type": "biohop" if v.routes else "template",
             "is_biohop_product": draw.generator == "biohop",
-            "biohop_rule_ids": tuple(r["rule_id"] for r in v.routes),
-            "biohop_atom_indices": tuple(tuple(r["atom_indices"]) for r in v.routes),
-            "biohop_reference_ids": tuple(tuple(r["reference_ids"]) for r in v.routes),
+            "biohop_rule_ids": tuple(r["rule_id"] for r in routes),
+            "biohop_atom_indices": tuple(tuple(r["atom_indices"]) for r in routes),
+            "biohop_reference_ids": tuple(tuple(r["reference_ids"]) for r in routes),
             "generator": draw.generator,
             "parent_tanimoto": draw.similarity,
         }
 
 
-def _diverse(seeds, limit):
-    """Prefer unused replacement sites, then maximize minimum fingerprint distance."""
-    if len(seeds) <= limit:
-        return sorted(seeds, key=lambda s: s.id)
+def _ranked(seeds):
+    """Prefer viable anchors, then unused sites and fingerprint diversity."""
     remaining = {s.id: s for s in seeds}
     fps = {s.id: _FP.GetFingerprint(s.variant.mol) for s in seeds}
     nearest = dict.fromkeys(remaining, 0.0)
     sites = Counter()
-    result = []
-    while remaining and len(result) < limit:
+    while remaining:
 
         def rank(s):
             site = tuple(s.variant.routes[0]["atom_indices"])
-            return sites[site], nearest[s.id], -s.similarity, s.id
+            return bool(s.core_issue), sites[site], nearest[s.id], -s.similarity, s.id
 
         winner = min(remaining.values(), key=rank)
-        result.append(remaining.pop(winner.id))
+        yield remaining.pop(winner.id)
         sites[tuple(winner.variant.routes[0]["atom_indices"])] += 1
         for k in remaining:
             nearest[k] = max(nearest[k], DataStructs.TanimotoSimilarity(fps[k], fps[winner.id]))
-    return result
+
+
+def _diverse(seeds, limit):
+    if len(seeds) <= limit:
+        return sorted(seeds, key=lambda s: (bool(s.core_issue), s.id))
+    return list(islice(_ranked(seeds), limit))
 
 
 def _split(n, seeds):
@@ -107,10 +113,13 @@ class SeedPool:
             config.model_dump(mode="json"),
         ]
         self.heavy = Chem.RemoveHs(parent.mol)
+        self.min_core_atoms = docking_core.threshold(parent.mol, parent.core, config)
+        self._primary = set()
         self.fp = _FP.GetFingerprint(self.heavy)
         self.core = core_signature(self.heavy, parent.core)
         original = biohop.Variant(parent.mol, canonical(parent.mol), parent.core, (), "", ())
         self.original = self._seed(original)
+        self.original.common_core_atoms = self.heavy.GetNumHeavyAtoms()
         variants = self._inventory()
         self.seeds = {s.id: s for s in [self.original, *map(self._seed, variants)]}
         if len(self.seeds) != len(variants) + 1:
@@ -118,12 +127,29 @@ class SeedPool:
         self.eligible = [
             s for s in self.seeds.values() if s.variant.routes and not s.variant.reason
         ]
+        # A weak anchor may still generate a useful descendant. Freeze the
+        # selection input so an MCS timeout cannot change a resumed wave.
+        sizes = self._cached(
+            self.name + "-cores",
+            self.request,
+            lambda: {
+                s.id: docking_core.core_size(self.heavy, s.variant.mol) for s in self.eligible
+            },
+        )
+        for s in self.eligible:
+            s.common_core_atoms = sizes[s.id]
+            if s.common_core_atoms is None:
+                s.core_issue = "common_core_timeout"
+            elif s.common_core_atoms < self.min_core_atoms:
+                s.core_issue = "no_common_core"
         run.emit(
             "biohop_seeds",
             generation=generation,
             parent=parent.name,
             enumerated=len(variants),
             eligible=len(self.eligible),
+            core_compatible=sum(not s.core_issue for s in self.eligible),
+            min_core_atoms=self.min_core_atoms,
             rejected=dict(Counter(v.reason for v in variants if v.reason)),
         )
 
@@ -210,20 +236,50 @@ class SeedPool:
 
     def _quotas(self, count, *, resample=False):
         opts = self.config.biohop
-        seeds = self.eligible
-        if resample:
-            # Direct products already used their slot in the first wave.
-            # Reuse its viable seeds, even when only one draw per seed fits.
-            seeds = [s for s in seeds if s.status == "selected"]
+        seeds = [s for s in self.eligible if s.status != "pose_failed"]
+        selected = [s for s in seeds if s.status == "selected"]
+        # A small first wave may have left every transformed seed unused.
+        reuse = resample and bool(selected)
+        if reuse:
+            seeds = selected
         original = ceil(count * opts.template_fraction) if seeds else count
         transformed = count - original
-        slots = transformed if resample else max(1, transformed // 2)
+        slots = transformed if reuse else max(1, transformed // 2)
         limit = min(opts.max_seeds_per_parent or len(seeds), slots)
         choices = _diverse(seeds, limit) if transformed else []
         quotas = _split(transformed, choices)
         if original:
             quotas[self.original.id] = original
         return quotas
+
+    def _prepare_sources(self, quotas, seen):
+        """Replace unusable generation poses before spending a direct-product slot."""
+        standby = (
+            s for s in _ranked(self.eligible) if s.id not in quotas and s.status == "unallocated"
+        )
+        assigned, sources = {}, {}
+        for sid, size in quotas.items():
+            seed = self.seeds[sid]
+            # Even a one-slot seed can inherit unused slots from other
+            # streams. Skip pose preparation only for a sole direct product.
+            direct_only = (
+                len(quotas) == size == 1
+                and seed.status == "unallocated"
+                and not seed.outside
+                and seed.variant.smiles not in seen
+            )
+            if not direct_only or sid == self.original.id:
+                while (pose := self._source(seed)) is None:
+                    seed.status = "pose_failed"
+                    seed = next(standby, None)
+                    if seed is None:
+                        # The direct product can still go through normal docking.
+                        seed = self.seeds[sid]
+                        break
+                else:
+                    sources[seed.id] = pose
+            assigned[seed.id] = size
+        return assigned, sources
 
     def draw(
         self, *, count, resample, offset, seen, outside, origins, progress, work, on_draw=None
@@ -241,6 +297,7 @@ class SeedPool:
             if item.smiles in seen:
                 raise ValueError("Previously evaluated generation seed proposal")
             seen.add(item.smiles)
+            self._primary.add((item.smiles, item.site, item.seed_id))
             draws.append(item)
             if on_draw:
                 on_draw(item)
@@ -264,6 +321,10 @@ class SeedPool:
                 )
         progress(saved["used"])
         for text, site, sid in saved["duplicates"]:
+            if (text, site, sid) in self._primary:
+                continue
+            if text == self.seeds[sid].variant.smiles and not site.startswith("biohop:"):
+                continue
             origins.add(("S" + key(text)[:24], self.generation, self.parent.name, site, sid))
         for row in saved["outside"]:
             outside(self.parent.name, *row)
@@ -280,7 +341,7 @@ class SeedPool:
 
     def _produce(self, count, cap, resample, offset, seen, progress, work, deliver):
         cfg = self.config
-        quotas = self._quotas(count, resample=resample)
+        quotas, sources = self._prepare_sources(self._quotas(count, resample=resample), seen)
         original = self.original.id
         prior = {k: s.allocated for k, s in self.seeds.items()}
         draws, outside, duplicates = [], [], set()
@@ -317,42 +378,44 @@ class SeedPool:
 
         # Give the direct transformations priority over later duplicate edits.
         # An out-of-neighborhood product can still serve as a generation seed.
-        if not resample:
-            for sid in quotas:
-                if sid == original:
-                    continue
-                s = self.seeds[sid]
-                v = s.variant
-                site = "biohop:" + ",".join(map(str, v.routes[0]["atom_indices"]))
-                used += 1
-                s.attempts += 1
-                if accept(s, Proposal(v.mol, v.smiles, v.fixed, site, used), "biohop", used):
-                    s.allocated += 1
-                    quotas[sid] -= 1
+        for sid, size in quotas.items():
+            s = self.seeds[sid]
+            s.allocated += size
+            if sid == original or s.status == "selected":
+                continue
+            v = s.variant
+            site = "biohop:" + ",".join(map(str, v.routes[0]["atom_indices"]))
+            used += 1
+            s.attempts += 1
+            if accept(s, Proposal(v.mol, v.smiles, v.fixed, site, used), "biohop", used):
+                quotas[sid] -= 1
+            if s.status != "pose_failed":
                 s.status = "selected"
 
         # Allocate spare output and attempt slots only within this template.
         # Refill with active seeds, never with an unrequested provider.
-        sources = {}
+        quotas = {sid: size for sid, size in quotas.items() if sid in sources}
         round_no = 0
         while quotas and used < cap and len(draws) < count:
             active = []
             remaining = sum(quotas.values())
+            pending = sum(size > 0 for size in quotas.values())
             for sid, size in quotas.items():
-                if not size or used >= cap:
-                    continue
                 s = self.seeds[sid]
-                if sid not in sources:
-                    sources[sid] = self._source(s)
-                molecule = sources[sid]
-                if molecule is None:
-                    s.status = "pose_failed"
-                    remaining -= size
+                if not size:
+                    # Its direct evaluation filled its quota, leaving the
+                    # provider untested and eligible to absorb spare slots.
+                    active.append(s)
+                    continue
+                pending -= 1
+                # Reserve an attempt for each following stream, including
+                # the original parent after out-of-neighborhood products.
+                left = cap - used
+                allowance = min(left - pending, ceil(left * size / remaining))
+                remaining -= size
+                if allowance <= 0:
                     continue
                 s.status = "selected"
-                allowance = min(cap - used, ceil((cap - used) * size / remaining))
-                remaining -= size
-                s.allocated += size
                 start = used
                 before = len(draws)
                 provider = generate
@@ -379,7 +442,7 @@ class SeedPool:
                     outside.append([offset + start + n, *row, sid])
 
                 for item in provider(
-                    molecule,
+                    sources[sid],
                     config=cfg,
                     fixed=s.variant.fixed,
                     template=self.heavy,
@@ -399,14 +462,14 @@ class SeedPool:
                     accept(s, item, kind, start + item.attempt)
                 if len(draws) - before == size:
                     active.append(s)
-            if not active and original not in sources and cfg.biohop.template_fraction > 0:
-                active = [self.original]
-            # A reallocated slot belongs only to its last recipient.
+            if used >= cap or len(draws) == count or not active:
+                break
+            # Transfer only if another round will actually start. Preserve
+            # fulfilled slots and the preceding wave's complete allocations.
             quotas = _split(count - len(draws), active)
-            if quotas:
-                committed = Counter(row[5] for row in draws)
-                for sid, seed in self.seeds.items():
-                    seed.allocated = prior[sid] + committed[sid]
+            committed = Counter(row[5] for row in draws)
+            for sid, seed in self.seeds.items():
+                seed.allocated = prior[sid] + committed[sid] + quotas.get(sid, 0)
             round_no += 1
         return {
             "used": used,
@@ -443,7 +506,9 @@ def write_seed_ledger(directory: Path, pools, records):
                         "smiles": v.smiles,
                         "parent_tanimoto": s.similarity,
                         "reason": s.status,
-                        "evaluation_exclusion": s.outside,
+                        "common_core_atoms": s.common_core_atoms,
+                        "min_core_atoms": pool.min_core_atoms,
+                        "evaluation_exclusion": s.outside or s.core_issue,
                         "filter_reasons": json.dumps(v.filter_reasons),
                         "routes": json.dumps(v.routes, sort_keys=True, separators=(",", ":")),
                         "fixed_indices": json.dumps(v.fixed),

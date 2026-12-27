@@ -92,7 +92,13 @@ def test_seed_poses_isolate_model_draws_and_replay(tmp_path, monkeypatch, provid
     pose_calls, model_calls = {}, Counter()
 
     def variants(*args):
-        route = {"rule_id": "R", "atom_indices": [2], "reference_ids": ["X"]}
+        route = {
+            "rule_id": "R",
+            "atom_indices": [2],
+            "reference_ids": ["X"],
+            "fixed": [],
+            "reason": "",
+        }
         return [
             biohop.Variant(Chem.MolFromSmiles(s), s, (), (route,), "", ()) for s in ("CCN", "CCS")
         ], []
@@ -178,3 +184,56 @@ def test_seed_poses_isolate_model_draws_and_replay(tmp_path, monkeypatch, provid
     parent.mol.GetConformer().SetAtomPosition(0, (10, 10, 10))
     with pytest.raises(ValueError, match="Stale or damaged checkpoint"):
         draw()
+
+
+@pytest.mark.parametrize("provider", ["flowr_root", "hybrid"])
+@pytest.mark.parametrize("count,fraction", [(6, 0), (2, 0.5)])
+def test_seed_with_failed_pose_is_replaced_before_model_inference(
+    tmp_path, monkeypatch, provider, count, fraction
+):
+    cfg = Config(
+        biohop={"enabled": True, "template_fraction": fraction, "max_seeds_per_parent": 1},
+        generation={"provider": provider, "min_parent_tanimoto": 0},
+    )
+    parent = Parent("P", _pose("CCO"), (), "A")
+    route = {"rule_id": "R", "atom_indices": [2], "reference_ids": [], "reason": "", "fixed": []}
+    variants = [
+        biohop.Variant(Chem.MolFromSmiles(s), s, (), (route,), "", ()) for s in ("CCN", "CCS")
+    ]
+    tried, sampled = [], []
+
+    def pose(v, *args):
+        tried.append(v.smiles)
+        if len(tried) == 1:
+            raise ValueError("receptor_clash")
+        return _pose(v.smiles)
+
+    def generate(mol, *, limit, **kwargs):
+        if canonical(mol) == "CCO":
+            return
+        sampled.append(canonical(mol))
+        for i in range(1, limit + 1):
+            child = _pose("C" * i + "F")
+            yield flowr.Proposal(child, canonical(child), (), "flowr:growing:", i)
+
+    monkeypatch.setattr(biohop, "enumerate_variants", lambda *args: (variants, []))
+    monkeypatch.setattr(biohop, "pose_for_variant", pose)
+    monkeypatch.setattr(flowr, "generate", generate)
+    run = SimpleNamespace(check=lambda: None, emit=lambda *args, **kw: None)
+    pool = SeedPool(parent, 1, cfg, None, run, None, None, parent)
+    draws = pool.draw(
+        count=count,
+        resample=False,
+        offset=0,
+        seen={"CCO"},
+        outside=pytest.fail,
+        origins=set(),
+        progress=lambda _: None,
+        work=tmp_path,
+    )
+    assert len(tried) == 2 and sampled == [tried[1]]
+    assert len(draws) == count and len({row.seed_id for row in draws}) == 1
+    assert draws[0].smiles == tried[1] and draws[0].generator == "biohop"
+    failed = next(s for s in pool.eligible if s.variant.smiles == tried[0])
+    assert failed.status == "pose_failed" and failed.pose_status == "receptor_clash"
+    assert failed.allocated == failed.attempts == 0
