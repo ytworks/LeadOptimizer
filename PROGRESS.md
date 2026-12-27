@@ -14,9 +14,12 @@ seeds. Keep the generation's original parent for docking and RBFE.
 
 ## Current Status
 
-[Rescue follow-up](docs/plans/2026-12-27-rescue-followup.md) is in progress.
-Four reported failures and a stale deferred route can affect replay and
-accounting. Verification will use existing TYK2 data without new MD.
+[Rescue follow-up](docs/plans/2026-12-27-rescue-followup.md) is complete.
+Replanning drops stale deferrals and provisional reasons. Uncharged rejected
+preflights no longer block CPU analysis. Screening counts molecules and
+generated bridge poses have the endpoint checks. Both stereo modes passed
+857 tests with six skips. Rebuilt image 9d85321 reproduced all seven saved
+edges without fresh MD. Docker passed 193 focused and 11 replay tests.
 
 [Mapping rescue and the BioHop review](docs/plans/2026-12-27-mapping-rescue.md)
 are complete. Image 4bee5cd rescued all four archived TYK2 poses through
@@ -89,6 +92,13 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Verify rescue retries and analysis recovery
+
+[Five follow-up fixes](docs/plans/2026-12-27-rescue-followup.md) prevent
+duplicate submissions, false partial results and stranded analysis.
+The three generation exports and edge table match the previous replay
+byte for byte. The CLI recovery regression used simulated MD.
 
 ### 2026-12-27 — Start rescue follow-up
 
