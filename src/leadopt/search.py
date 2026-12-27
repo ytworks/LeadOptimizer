@@ -217,7 +217,15 @@ class Search:
             )
             self.db.put(checkpoint, request, [asdict(batch) for batch in batches])
         else:
-            batches = [DockingBatch(**row) for row in saved]
+            batches = [
+                DockingBatch(
+                    row["batch_id"],
+                    row["parent_pose_id"],
+                    row["control_id"],
+                    tuple(row["proposal_ids"]),
+                )
+                for row in saved
+            ]
         streams = {}
         for pid, p in parents.items():
             total = sum(len(b.proposal_ids) for b in batches if b.parent_pose_id == pid)
