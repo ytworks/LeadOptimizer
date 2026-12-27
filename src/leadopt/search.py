@@ -316,8 +316,21 @@ class Search:
                         self.seed,
                     )
                 pool = self.seed_pools[generation, pid]
+                slots = (
+                    (batch, name)
+                    for batch in batches
+                    if batch.parent_pose_id == pid
+                    for name in batch.proposal_ids
+                )
+
+                def on_draw(item, slots=slots, p=p):
+                    # Preserve partially generated waves before invoking the next provider.
+                    batch, name = next(slots)
+                    register(p, batch, name, item)
+
                 draws = pool.draw(
                     count=total,
+                    on_draw=on_draw,
                     resample=resample,
                     offset=self.offsets[pid],
                     seen=self.seen,
@@ -326,13 +339,6 @@ class Search:
                     progress=lambda used, pid=pid: self._attempted(pid, used),
                     work=self.out / "generation" / f"g{generation:04d}-r{int(resample)}-{pid}",
                 )
-                # This whole wave is already generated. Include all reserved
-                # proposals in a snapshot even if the first docking batch fails.
-                pending = iter(draws)
-                for batch in batches:
-                    if batch.parent_pose_id == pid:
-                        for name, item in zip(batch.proposal_ids, pending, strict=False):
-                            register(p, batch, name, item)
                 streams[pid] = iter(draws)
                 continue
             provider = generate

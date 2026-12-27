@@ -156,6 +156,39 @@ def test_next_generation_expands_only_the_fep_promoted_pose(expanded, capsys):
     assert result["budget_used"]["rbfe_edges"] == expanded.calls["execute"] == 2
 
 
+def test_interrupted_first_provider_preserves_partial_wave_and_resumes(
+    expanded, monkeypatch, capsys
+):
+    def interrupt(*args, **kwargs):
+        yield next(generate(*args, **kwargs))
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(generation_seeds, "generate", interrupt)
+        stopped = _invoke(expanded.argv, capsys, expected=3)
+    assert stopped["status"] == "interrupted"
+    assert not expanded.batches and not expanded.calls
+    assert (
+        stopped["budget_used"]["docking_evaluations"] == stopped["budget_used"]["rbfe_edges"] == 0
+    )
+    directory = expanded.out / "generations/0001"
+    pending = _rows(directory / "all.csv")
+    assert Counter(r["generator"] for r in pending) == {"biohop": 2, "rdkit_local": 1}
+    assert all(not r["docking_score"] and r["docking_reason"] for r in pending)
+    assert sum(int(s["generated"]) for s in _rows(directory / "generation_seeds.csv")) == 3
+
+    done = _invoke([*expanded.argv, "--resume"], capsys)
+    completed = _rows(directory / "all.csv")
+    assert len(completed) == len({r["smiles"] for r in completed}) == 24
+    for before, after in zip(pending, completed[:3], strict=True):
+        for name in ("proposal_id", "generation_seed_id", "smiles", "generation_attempt"):
+            assert before[name] == after[name]
+    assert done["budget_used"]["rbfe_edges"] == expanded.calls["execute"] == 1
+    assert done["budget_used"]["docking_evaluations"] == sum(
+        1 + len(names) for _, _, names in expanded.batches
+    )
+
+
 def test_interrupted_first_dock_preserves_the_full_generated_wave(expanded, monkeypatch, capsys):
     def interrupt(work, *, candidates, **kwargs):
         assert len(candidates) <= 16

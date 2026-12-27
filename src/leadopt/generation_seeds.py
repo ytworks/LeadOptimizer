@@ -220,7 +220,9 @@ class SeedPool:
             quotas[self.original.id] = original
         return quotas
 
-    def draw(self, *, count, resample, offset, seen, outside, origins, progress, work):
+    def draw(
+        self, *, count, resample, offset, seen, outside, origins, progress, work, on_draw=None
+    ):
         """Freeze one parent wave before docking. Replay must not launch any provider."""
         cap = self.config.generation.max_attempts_per_parent - offset
         if count == 0 or cap <= 0:
@@ -228,29 +230,38 @@ class SeedPool:
         name = self.name + f"-wave-{int(resample)}"
         request = [self.request, resample, offset, count, key(sorted(seen))]
 
+        draws = []
+
+        def deliver(item):
+            if item.smiles in seen:
+                raise ValueError("Previously evaluated generation seed proposal")
+            seen.add(item.smiles)
+            draws.append(item)
+            if on_draw:
+                on_draw(item)
+
         def compute():
-            return self._produce(min(count, cap), cap, resample, offset, set(seen), progress, work)
+            return self._produce(
+                min(count, cap), cap, resample, offset, seen, progress, work, deliver
+            )
 
         saved = self._cached(name, request, compute)
         for sid, (allocated, attempts, status, pose) in saved["stats"].items():
             s = self.seeds[sid]
-            s.allocated += allocated
-            s.attempts += attempts
+            s.allocated = allocated
+            s.attempts = attempts
             s.status = status
             s.pose_status = pose
+        if not draws:
+            for binary, text, fixed, site, attempt, sid, provider, sim in saved["draws"]:
+                deliver(
+                    Draw(_decode(binary), text, tuple(fixed), site, attempt, sid, provider, sim)
+                )
         progress(saved["used"])
         for text, site, sid in saved["duplicates"]:
             origins.add(("S" + key(text)[:24], self.generation, self.parent.name, site, sid))
         for row in saved["outside"]:
             outside(self.parent.name, *row)
-        draws = []
-        for binary, text, fixed, site, attempt, sid, provider, sim in saved["draws"]:
-            if text in seen:
-                raise ValueError("Previously evaluated generation seed proposal")
-            seen.add(text)
-            draws.append(
-                Draw(_decode(binary), text, tuple(fixed), site, attempt, sid, provider, sim)
-            )
         self.run.emit(
             "biohop_wave",
             generation=self.generation,
@@ -262,11 +273,11 @@ class SeedPool:
         )
         return draws
 
-    def _produce(self, count, cap, resample, offset, seen, progress, work):
+    def _produce(self, count, cap, resample, offset, seen, progress, work, deliver):
         cfg = self.config
         quotas = self._quotas(count)
         original = self.original.id
-        stats = defaultdict(lambda: [0, 0])
+        prior = {k: s.allocated for k, s in self.seeds.items()}
         draws, outside, duplicates = [], [], set()
         used = 0
 
@@ -279,7 +290,11 @@ class SeedPool:
             elif item.smiles in seen:
                 duplicates.add((item.smiles, item.site, s.id))
             else:
-                seen.add(item.smiles)
+                deliver(
+                    Draw(
+                        item.mol, item.smiles, item.fixed, item.site, attempt, s.id, generator, sim
+                    )
+                )
                 draws.append(
                     [
                         _encode(item.mol),
@@ -305,9 +320,9 @@ class SeedPool:
                 v = s.variant
                 site = "biohop:" + ",".join(map(str, v.routes[0]["atom_indices"]))
                 used += 1
-                stats[sid][1] += 1
+                s.attempts += 1
                 if accept(s, Proposal(v.mol, v.smiles, v.fixed, site, used), "biohop", used):
-                    stats[sid][0] += 1
+                    s.allocated += 1
                     quotas[sid] -= 1
                 s.status = "selected"
 
@@ -332,7 +347,7 @@ class SeedPool:
                 s.status = "selected"
                 allowance = min(cap - used, ceil((cap - used) * size / remaining))
                 remaining -= size
-                stats[sid][0] += size
+                s.allocated += size
                 start = used
                 before = len(draws)
                 provider = generate
@@ -347,10 +362,11 @@ class SeedPool:
                         "work": work / sid / f"round-{round_no:04d}",
                     }
 
-                def advance(n, start=start, allowance=allowance):
+                def advance(n, start=start, allowance=allowance, seed=s):
                     nonlocal used
                     if not 0 <= n <= allowance:
                         raise ValueError("Seed exceeded attempt allowance")
+                    seed.attempts += max(0, start + n - used)
                     used = max(used, start + n)
                     progress(used)
 
@@ -376,7 +392,6 @@ class SeedPool:
                     advance(item.attempt)
                     kind = "flowr_root" if item.site.startswith("flowr:") else "rdkit_local"
                     accept(s, item, kind, start + item.attempt)
-                stats[sid][1] += used - start
                 if len(draws) - before == size:
                     active.append(s)
             if not active and original not in sources and cfg.biohop.template_fraction > 0:
@@ -385,15 +400,18 @@ class SeedPool:
             quotas = _split(count - len(draws), active)
             if quotas:
                 committed = Counter(row[5] for row in draws)
-                for sid in stats:
-                    stats[sid][0] = committed[sid]
+                for sid, seed in self.seeds.items():
+                    seed.allocated = prior[sid] + committed[sid]
             round_no += 1
         return {
             "used": used,
             "draws": draws,
             "outside": outside,
             "duplicates": sorted(duplicates),
-            "stats": {sid: [*stats[sid], s.status, s.pose_status] for sid, s in self.seeds.items()},
+            "stats": {
+                sid: [s.allocated, s.attempts, s.status, s.pose_status]
+                for sid, s in self.seeds.items()
+            },
         }
 
 
