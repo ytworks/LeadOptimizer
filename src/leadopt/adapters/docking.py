@@ -9,8 +9,11 @@ from __future__ import annotations
 import csv
 import json
 import os
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,11 +29,36 @@ if TYPE_CHECKING:
     from leadopt.config import Config
 
 
+def _receptor_dms(request: dict) -> dict:
+    """Only the owning run can populate this cache, under its existing output lock."""
+    from ankyra.prep.cache import PrepCache, file_sha256
+    from ankyra.prep.receptor import prepare_receptor
+
+    cache = PrepCache(request["cache"]) if "cache" in request else None
+    receptor = prepare_receptor(
+        request["receptor"], fmt="dms", cache=cache, private_outdir=Path.cwd() / "receptor"
+    )
+    path = receptor.path.resolve()
+    stamp = path.with_suffix(".dms.sha256")
+    digest = file_sha256(path)
+    if not path.stat().st_size:
+        raise ValueError("Empty prepared DMS")
+    if receptor.from_cache:
+        if not stamp.is_file() or stamp.read_text().strip() != digest:
+            raise ValueError("Unverified or damaged cached DMS")
+    else:
+        stamp.write_text(digest + "\n")
+    return {
+        "receptor": str(path),
+        "receptor_cached": receptor.from_cache,
+        "receptor_sha256": digest,
+    }
+
+
 def _prepare() -> None:
     """Use the same preparation and core gate as ankyra.engines.commands.run_dock."""
     from ankyra.io.box import Box
     from ankyra.prep.ligand import remove_error_compounds, write_sdf_files
-    from ankyra.prep.receptor import prepare_receptor
     from ankyra.prep.template import (
         default_min_core_atoms,
         filter_by_common_core,
@@ -42,19 +70,26 @@ def _prepare() -> None:
     threshold = request["min_core_atoms"] or default_min_core_atoms(reference)
     with Path("candidates.csv").open(newline="") as stream:
         inputs = [(row["ID"], row["SMILES"]) for row in csv.DictReader(stream)]
-    batch = remove_error_compounds(inputs, embed_seed=request["seed"])
-    kept, dropped = filter_by_common_core(reference, batch.prepared, min_core_atoms=threshold)
+    # RDKit's embed and MMFF routines release the GIL. Keep each molecule's
+    # random seed unchanged and consume chunk results in input order.
+    workers = min(16, int(os.getenv("OMP_NUM_THREADS", "1")), len(inputs) // 8)
+    prepare = partial(remove_error_compounds, embed_seed=request["seed"])
+    if workers > 1:
+        with ThreadPoolExecutor(workers) as pool:
+            batches = list(pool.map(prepare, (inputs[i : i + 8] for i in range(0, len(inputs), 8))))
+    else:
+        batches = [prepare(inputs)]
+    ligands = [ligand for b in batches for ligand in b.prepared]
+    errors = [item for b in batches for item in b.dropped]
+    kept, dropped = filter_by_common_core(reference, ligands, min_core_atoms=threshold)
     files = write_sdf_files(kept, Path.cwd() / "ligands")
     report = {
         "threshold": threshold,
         "paths": {key: str(path) for key, path in files.paths.items()},
-        "failed": [item.to_dict() for item in [*batch.dropped, *dropped, *files.failed]],
+        "failed": [item.to_dict() for item in [*errors, *dropped, *files.failed]],
     }
     if files.paths:
-        receptor = prepare_receptor(
-            request["receptor"], fmt="dms", private_outdir=Path.cwd() / "receptor"
-        )
-        report["receptor"] = str(receptor.path.resolve())
+        report.update(_receptor_dms(request))
     Path("prepared.json").write_text(json.dumps(report))
 
 
@@ -94,6 +129,65 @@ def _launch() -> None:
     write_config(Path("config.yaml"), configuration)
     binary = unidock2_binary()
     os.execv(binary, [binary, "docking", "-cf", str(Path("config.yaml").resolve())])
+
+
+def _shards(job: dict, gpu_limit: int) -> list[dict]:
+    """Partition one reserved batch, including its single control, by prepared ID."""
+    keys = list(job["paths"])
+    workers = job["cpu_workers"]
+    if workers == "auto":
+        workers = (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else os.cpu_count() or 1
+        )
+    # Keep small batches on one device. A full default batch can use four.
+    count = min(gpu_limit, workers, max(1, len(keys) // 32))
+    if count == 1:
+        return [job]
+    jobs = []
+    width, extra = divmod(len(keys), count)
+    offset = 0
+    for i in range(count):
+        size = width + (i < extra)
+        group = keys[offset : offset + size]
+        offset += size
+        item = {**job, "cpu_workers": workers // count + (i < workers % count)}
+        for field in ("paths", "mapping"):
+            if job[field] is not None:
+                item[field] = {k: job[field][k] for k in group}
+        jobs.append(item)
+    return jobs
+
+
+def _launch_shards(count: int) -> None:
+    """Stay in the runtime's process group so its deadline also stops every shard."""
+    devices = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+    if (
+        len(devices) != count
+        or len(set(devices)) != count
+        or not all(device.startswith("GPU-") for device in devices)
+    ):
+        raise ValueError("Expected one distinct allocated UUID per docking shard")
+    processes = []
+    try:
+        for i, device in enumerate(devices):
+            processes.append(
+                subprocess.Popen(
+                    [sys.executable, "-I", str(Path(__file__).resolve()), "dock"],
+                    cwd=Path(f"batch-{i:06d}"),
+                    env={**os.environ, "CUDA_VISIBLE_DEVICES": device},
+                )
+            )
+        statuses = [p.wait() for p in processes]
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+                process.wait()
+    for status in statuses:
+        if status:
+            raise SystemExit(128 - status if status < 0 else status)
 
 
 def _heavy_indices(mol: Chem.Mol) -> list[int]:
@@ -212,6 +306,9 @@ def dock_batch(
         "seed": seed,
         "min_core_atoms": config.docking.min_core_atoms,
     }
+    # The run manifest guards the image, preparation tools and receptor on resume.
+    if isinstance(getattr(run, "out", None), Path) and work.is_relative_to(run.out):
+        request["cache"] = str(run.out / "docking" / "receptor-cache")
     (work / "request.json").write_text(json.dumps(request))
     run([*bridge, "prepare"], cwd=work, stage="docking_prepare", gpus=0)
     report = json.loads((work / "prepared.json").read_text())
@@ -271,10 +368,8 @@ def dock_batch(
         return None
 
     keys = list(prepared)
-    # Candidate capacity excludes the control. Never split it from its own batch.
+    # Candidate capacity excludes the control. Each ID belongs to exactly one shard.
     if keys:
-        folder = work / "batch-000000"
-        folder.mkdir()
         job = {
             "paths": {key: str(prepared[key]) for key in keys},
             "mapping": {key: mappings[key] for key in keys} if fixed else None,
@@ -284,21 +379,34 @@ def dock_batch(
             "cpu_workers": config.resources.cpu_workers,
             "seed": seed,
         }
-        (folder / "job.json").write_text(json.dumps(job))
-        run([*bridge, "dock"], cwd=folder, stage="docking", gpus=1)
-        selected = select_poses(
-            {key: prepared[key] for key in keys},
-            [folder / "poses.sdf"],
-            parent_id=parent_id,
-            validate=validate,
-        )
-        for key, result in selected.items():
-            pose = result.pose
-            if pose is not None:
-                pose = replace(pose, mol=_ordered_pose(molecules[key], pose.mol))
-            results[key] = replace(result, pose=pose)
+        shards = _shards(job, config.resources.docking_gpu_limit)
+        dumps = []
+        for i, shard in enumerate(shards):
+            folder = work / f"batch-{i:06d}"
+            folder.mkdir()
+            (folder / "job.json").write_text(json.dumps(shard))
+            dumps.append(folder / "poses.sdf")
+        if len(shards) == 1:
+            run([*bridge, "dock"], cwd=folder, stage="docking", gpus=1)
+        else:
+            run([*bridge, "shards", str(len(shards))], cwd=work, stage="docking", gpus=len(shards))
+        for shard, dump in zip(shards, dumps, strict=True):
+            selected = select_poses(
+                {key: prepared[key] for key in shard["paths"]},
+                [dump],
+                parent_id=parent_id,
+                validate=validate,
+            )
+            for key, result in selected.items():
+                pose = result.pose
+                if pose is not None:
+                    pose = replace(pose, mol=_ordered_pose(molecules[key], pose.mol))
+                results[key] = replace(result, pose=pose)
     return {key: results[key] for key in inputs}
 
 
 if __name__ == "__main__":
-    {"prepare": _prepare, "dock": _launch}[sys.argv[1]]()
+    if sys.argv[1] == "shards":
+        _launch_shards(int(sys.argv[2]))
+    else:
+        {"prepare": _prepare, "dock": _launch}[sys.argv[1]]()
