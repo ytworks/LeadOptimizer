@@ -200,7 +200,18 @@ def next_templates(batch: Iterable[Candidate], fit: NetworkFit, config: Config) 
             for key in eligible
             if not any(dominates(objectives[other], objectives[key]) for other in eligible)
         ]
-        winner = min(front, key=lambda key: (objectives[key], key))
+        if not chosen:
+            # Preserve the strongest conservative gain, even when still off-range.
+            winner = min(front, key=lambda key: (objectives[key][0], key))
+        else:
+            # Count strictly better values on the current front, sharing ranks on ties.
+            # Every percentile has the same denominator, so sum the integer ranks.
+            ranks = Counter()
+            for axis in range(3):
+                first = {}
+                for i, key in enumerate(sorted(front, key=lambda k: objectives[k][axis])):
+                    ranks[key] += first.setdefault(objectives[key][axis], i)
+            winner = min(front, key=lambda key: (ranks[key], key))
         selected.append(pool[winner])
         chosen.append(winner)
         counts[pool[winner].candidate.lineage] += 1

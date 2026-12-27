@@ -122,3 +122,26 @@ def test_ambiguous_comparison_parent_rejected_even_when_only_one_can_promote():
     ambiguous = [candidate("C", parent="A"), candidate("C", parent="B")]
     with pytest.raises(ValueError, match="Ambiguous"):
         next_templates(ambiguous, network, Config(properties={}))
+
+
+def test_later_slots_balance_gain_penalty_and_diversity_without_relaxing_gate():
+    config = Config(
+        properties={"heavy_atoms": {"final": [1, 6], "target": [1, 5], "scale": 1, "weight": 1}},
+        search={"parents_per_generation": 2},
+        generation={"max_tanimoto_between_templates": 1.0},
+    )
+    rows = [
+        candidate("A", "CCCCCCCCCCCC"),
+        candidate("B", "CCCCCCCCCC"),
+        candidate("C", "c1ccccc1"),
+        candidate("D", "CCO"),
+    ]
+    network = fit(
+        ("P", "A", -2, 0.1),
+        ("P", "B", -1, 0.1),
+        ("P", "C", -0.99, 0.1),
+        ("P", "D", 0.1, 0.1),
+    )
+    for batch in (rows, reversed(rows)):
+        picks = next_templates(batch, network, config)
+        assert [item.candidate.structure_id for item in picks] == ["A", "C"]

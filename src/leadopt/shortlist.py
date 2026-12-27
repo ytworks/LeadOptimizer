@@ -170,7 +170,7 @@ def shortlist(
     chosen = ranked[: config.docking.shortlist_per_parent]
     # A negative delta makes a violation worth exploring. Never use that
     # heuristic in the independent RBFE promotion or final-candidate gates.
-    if chosen and not any(r.final > 0 and r.delta < 0 for r in chosen):
+    if len(chosen) > 1 and not any(r.final > 0 and r.delta < 0 for r in chosen):
         promising = next((r for r in ranked if r.final > 0 and r.delta < 0), None)
         if promising is not None:
             chosen[-1] = promising

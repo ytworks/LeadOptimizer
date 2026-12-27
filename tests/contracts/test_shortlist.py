@@ -111,3 +111,9 @@ def test_large_generation_never_builds_an_all_pairs_similarity_table(monkeypatch
     result = pick(rows, limit=12, threshold=1.0)
     assert len(result) == len(set(result)) == 12
     assert comparisons <= 30_000 * 12
+
+
+def test_single_slot_is_never_overwritten_by_off_range_reservation():
+    rows = [row("A", "CCO", -7), row("B", "CCCCCCCC", -5.1)]
+    assert pick(rows, properties=RULES, limit=1) == ["A"]
+    assert pick(rows[1:], properties=RULES, limit=1) == ["B"]
