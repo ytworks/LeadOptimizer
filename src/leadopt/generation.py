@@ -26,6 +26,7 @@ def finish_generation(
     previous: Mapping[int, Sequence[GenerationRecord]],
     fit: NetworkFit,
     config: Config,
+    write_csv: bool = True,
 ) -> GenerationResult:
     """Run at a generation barrier, after any resampling and all result QC.
 
@@ -60,6 +61,8 @@ def finish_generation(
     history = {**previous, generation: marked}
     eligible = (c for rows in history.values() for c in endpoints(rows))
     finals = tuple(final_candidates(eligible, fit, config))
+    if not write_csv:
+        return GenerationResult(marked, templates, finals, {})
     final_ids = {row.candidate.pose_id for row in finals}
     files = {
         n: write_generation_csv(out, n, rows, fit=fit, config=config, final_pose_ids=final_ids)

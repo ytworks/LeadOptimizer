@@ -404,19 +404,16 @@ def partial_run(inputs, monkeypatch):
     return job, inputs["config"], data
 
 
-def test_failed_job_preserves_valid_sibling_only_when_fresh_and_can_resume(partial_run):
+def test_partial_network_is_replayed_without_replacing_its_successful_sibling(partial_run):
     job, config, data = partial_run
     summary = job.work / "map/cufep/runs/0001/summary.json"
-    charged = set()
+    charged = []
     calls = []
 
     def run(argv, *, stage, **_):
         calls.append(stage)
         if stage == "rbfe":
             resolved_config(job.work / "map/cufep", 8)
-            if calls.count("rbfe") == 2:
-                # A CLI fatal error must never look like a second partial result.
-                raise subprocess.CalledProcessError(1, argv)
             pending = summary.with_suffix(".tmp")
             pending.write_text(json.dumps(data))
             pending.replace(summary)
@@ -425,7 +422,7 @@ def test_failed_job_preserves_valid_sibling_only_when_fresh_and_can_resume(parti
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def reserve(active):
-        charged.update(active.calculations)
+        charged.extend(active.calculations)
 
     kwargs = {"config": config, "protocol": "v1", "run": run, "reserve": reserve}
     report = native.execute(job, **kwargs)
@@ -436,17 +433,19 @@ def test_failed_job_preserves_valid_sibling_only_when_fresh_and_can_resume(parti
     assert "solvent" in " ".join(report.rejected[failed])
     assert not (job.work / "production.json").exists()
     assert not (job.work / "analysis.json").exists()
-    with pytest.raises(subprocess.CalledProcessError):
-        native.execute(job, **kwargs)
+    assert native.execute(job, **kwargs) == report
+    assert len(charged) == 2
+    assert calls == ["rbfe"]
     data["edges"][1] = edge("L00001", "L00003")
     data["failed_in_this_run"] = []
-    recovered = native.execute(job, **kwargs)
-    assert recovered.execution_error is None and len(recovered.observations) == 2
-    assert len(charged) == 2
-    assert calls == ["rbfe", "rbfe", "rbfe", "analyze"]
+    summary.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="partial"):
+        native.execute(job, **kwargs)
+    assert calls == ["rbfe"]
 
 
-def test_exit_zero_requires_fresh_summary_on_retry(partial_run):
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_fatal_exit_requires_fresh_summary_on_retry(partial_run, exit_code):
     job, config, data = partial_run
     summary = job.work / "map/cufep/runs/0001/summary.json"
 
@@ -454,14 +453,18 @@ def test_exit_zero_requires_fresh_summary_on_retry(partial_run):
         if stage == "rbfe" and not summary.exists():
             resolved_config(job.work / "map/cufep", 8)
             summary.write_text(json.dumps(data))
-            raise subprocess.CalledProcessError(1, argv)
+            raise subprocess.CalledProcessError(2, argv)
+        if exit_code:
+            raise subprocess.CalledProcessError(exit_code, argv)
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     kwargs = {"config": config, "protocol": "v1", "run": run, "reserve": lambda _: None}
-    assert native.execute(job, **kwargs).execution_error
-    with pytest.raises(ValueError, match="fresh"):
+    with pytest.raises(subprocess.CalledProcessError):
+        native.execute(job, **kwargs)
+    with pytest.raises(subprocess.CalledProcessError if exit_code else ValueError):
         native.execute(job, **kwargs)
     assert not (job.work / "production.json").exists()
+    assert not (job.work / "partial.json").exists()
 
 
 @pytest.mark.parametrize(

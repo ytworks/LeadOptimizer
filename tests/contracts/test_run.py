@@ -304,7 +304,8 @@ def test_deadline_during_md_preserves_charged_endpoint_without_promotion(
         raise runtime.BudgetStop("max_wall_hours")
 
     monkeypatch.setattr(search.native, "execute", expire)
-    result = _invoke(example.argv, capsys)
+    result = _invoke(example.argv, capsys, expected=3)
+    assert result["status"] == "partial"
     assert result["stop_reason"] == "max_wall_hours" and result["generations_completed"] == 0
     assert result["budget_used"]["rbfe_edges"] == 1
     (edge,) = _rows(example.out / "edges.csv")

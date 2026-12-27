@@ -478,12 +478,20 @@ def execute(
     root = job.work / "map"
     folder = root / "cufep"
     summary = folder / "runs/0001/summary.json"
+    completed = job.work / "production.json"
+    analyzed = job.work / "analysis.json"
+    frozen = job.work / "partial.json"
     gpus = config.resources.rbfe_gpu_limit
     with engine_lock(job.work, "execute"):
+        published = completed.exists() or analyzed.exists() or frozen.exists()
+        if published and not (job.work / "launch.json").is_file():
+            raise ValueError("Missing launch record for published cuFEP results")
         if (
             not (folder / "report.json").exists()
             or not (root / "common/charges/cufep.json").exists()
         ):
+            if published:
+                raise ValueError("Missing preparation for published cuFEP results")
             if (folder / "report.json").exists() and not _read(folder / "report.json").get(
                 "prepared"
             ):
@@ -541,7 +549,6 @@ def execute(
                 if summary.exists():
                     raise ValueError("Unowned cuFEP output before reservation")
                 _write(launch, record)
-            completed = job.work / "production.json"
 
             def read_results() -> QCReport:
                 return read_summary(
@@ -551,6 +558,25 @@ def execute(
                     require_sufficient_samples=config.rbfe.require_sufficient_samples,
                 )
 
+            if frozen.exists():
+                # A successful sibling may already have supplied the parent
+                # for later generations. Its job cannot be run a second time.
+                if completed.exists() or analyzed.exists() or summary.is_symlink():
+                    raise ValueError("Conflicting partial cuFEP result")
+                audit_resolved(path, gpus)
+                marker = _read(frozen)
+                if marker.get("summary_sha256") != digest(summary):
+                    raise ValueError("Changed partial cuFEP summary")
+                partial = read_results()
+                if (
+                    not partial.observations
+                    or not partial.execution_error
+                    or marker.get("execution_error") != partial.execution_error
+                ):
+                    raise ValueError("Invalid partial cuFEP result")
+                return partial
+            if analyzed.exists() and not completed.exists():
+                raise ValueError("Missing production record for analyzed cuFEP results")
             if not completed.exists():
                 previous = summary.stat() if summary.is_file() else None
 
@@ -592,6 +618,14 @@ def execute(
                         raise error from invalid
                     if partial.execution_error is None:
                         raise
+                    if partial.observations:
+                        _write(
+                            frozen,
+                            {
+                                "summary_sha256": digest(summary),
+                                "execution_error": partial.execution_error,
+                            },
+                        )
                     # Keep the run's own exclusions. Do not mark it complete
                     # or analyze older leg files in place of the failed legs.
                     return partial
@@ -601,7 +635,6 @@ def execute(
             if _read(completed) != {"summary_sha256": digest(summary)}:
                 raise ValueError("cuFEP summary changed after production")
             audit_resolved(path, gpus)
-            analyzed = job.work / "analysis.json"
             if not analyzed.exists():
                 # Pinned analyze without --write reads the results; run already
                 # wrote summary.json, including failures from that invocation.

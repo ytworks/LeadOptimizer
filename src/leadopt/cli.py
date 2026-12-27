@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import math
 import shutil
 import sqlite3
 import subprocess
@@ -21,7 +22,7 @@ from leadopt.chemistry.poses import fixed_core, read_seed, seed_box
 from leadopt.chemistry.properties import calculate_properties
 from leadopt.chemistry.screening import screen
 from leadopt.config import Config, load_config
-from leadopt.runtime import BudgetStop, DiagnosticError, Runtime
+from leadopt.runtime import BudgetStop, DiagnosticError, PendingExecution, Runtime
 from leadopt.state import digest, key, write_json
 
 
@@ -148,8 +149,8 @@ def _check_ledger(out, prior):
     usage = prior.get("budget_used", {})
     if prior or (out / "events.jsonl").exists():
         times = json.loads((out / "runtime.json").read_bytes())
-        for name in ("wall_hours", "gpu_hours"):
-            if times[name] < usage.get(name, 0):
+        for name in ("wall_hours", "gpu_hours", "analysis_extra_hours"):
+            if times.get(name, 0) < usage.get(name, 0):
                 raise ValueError(f"Regressed {name} in runtime.json")
     path = out / "state.sqlite"
     if (
@@ -173,6 +174,11 @@ def _check_ledger(out, prior):
 
 
 def _run(args, summary):
+    extra = args.analysis_extra_hours
+    if extra is not None and (
+        not args.resume or args.dry_run or not math.isfinite(extra) or extra <= 0
+    ):
+        raise ValueError("--analysis-extra-hours requires --resume and a finite positive value")
     cfg = load_config(args.config)
     out = args.out.resolve()
     if args.resume and not (out / "inputs.json").is_file():
@@ -194,8 +200,24 @@ def _run(args, summary):
                 return 0, data
         if args.resume:
             _check_ledger(out, data)
+            pending = runtime.pending_rbfe = data.get("pending_rbfe")
+            runtime.replaying = bool(pending)
+            analysis = pending and pending["stage"] == "analysis"
+            if extra and not analysis:
+                raise ValueError("No existing production result awaiting analysis")
+            if analysis and (extra or data["stop_reason"] == "max_wall_hours"):
+                network = pending["network"]
+                if not network or Path(network).name != network or network == "..":
+                    raise ValueError("Invalid analysis network")
+                runtime.resume_analysis(out / "networks" / network, extra or 0)
         runtime.start_accounting()
         runtime.emit("inputs_checked", run_id=summary["run_id"])
+        if runtime.analysis_only:
+            runtime.emit(
+                "resume_analysis",
+                network=runtime.analysis_only.name,
+                analysis_extra_hours=extra or 0,
+            )
         search = None
         code = 0
         try:
@@ -214,8 +236,11 @@ def _run(args, summary):
             else:
                 from leadopt.search import Search
 
-                env = runtime.diagnose()
-                write_json(out / "environment.json", env)
+                if runtime.pending_rbfe:
+                    runtime.check()
+                if not runtime.analysis_only:
+                    env = runtime.diagnose()
+                    write_json(out / "environment.json", env)
                 receptor = out / "receptor.pdb"
                 info = prepare_receptor(out / "inputs/target.pdb", receptor, seed, runtime)
                 summary["warnings"].extend(info["warnings"])
@@ -237,6 +262,11 @@ def _run(args, summary):
             runtime.emit("diagnostic_failed", reason=str(exc))
         except BudgetStop as exc:
             summary.update(status="completed", stop_reason=exc.reason)
+        except PendingExecution as exc:
+            code = 3
+            summary.update(status="partial", stop_reason="execution_failed")
+            summary["warnings"].append(str(exc))
+            runtime.emit("execution_failed", reason=str(exc), exception=type(exc).__name__)
         except KeyboardInterrupt:
             summary.update(status="interrupted", stop_reason="interrupted")
             code = 3
@@ -249,13 +279,18 @@ def _run(args, summary):
             )
             summary["warnings"].append(str(exc))
             runtime.emit("execution_failed", reason=str(exc), exception=type(exc).__name__)
+        if runtime.pending_rbfe:
+            summary["pending_rbfe"] = runtime.pending_rbfe
+            if not code:
+                summary["status"] = "partial"
+                code = 3
         if search is not None and search.errors:
             summary["warnings"].extend(search.errors)
             if code == 0:
                 code = 3
                 summary["status"] = "partial"
         summary["budget_used"] = runtime.usage() if search is None else search.usage()
-        if search is not None:
+        if search is not None and not runtime.replaying:
             summary["generations_completed"] = len(search.history)
             summary["generations"] = search.counts_by_generation()
             summary["artifacts"].update(search.files)
@@ -271,9 +306,9 @@ def _run(args, summary):
                         "se_vs_seed": top.seed.se,
                         "unit": "kcal/mol",
                     }
-        # A retry may run out of time or fail diagnostics before replaying any
-        # generation. Keep the saved scientific results and all prior charges.
-        if data and (search is None or search.result is None):
+        # A retry may run out of time or fail diagnostics before reaching the
+        # pending job. Keep the saved scientific results and all prior charges.
+        if data and (search is None or search.result is None or runtime.replaying):
             for name in ("generations", "generations_completed", "n_final", "best"):
                 if name in data:
                     summary[name] = data[name]
@@ -347,6 +382,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 help="CPU input checks and small RDKit preview only",
             )
             cmd.add_argument("--resume", action="store_true")
+            cmd.add_argument(
+                "--analysis-extra-hours",
+                type=float,
+                help="With --resume, grant extra wall time only to analyze existing production",
+            )
     arguments = sys.argv[1:] if argv is None else argv
     args = argparse.Namespace(command=next(iter(arguments), None), json="--json" in arguments)
     try:

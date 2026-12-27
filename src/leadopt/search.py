@@ -26,10 +26,10 @@ from leadopt.docking_budget import DockingBudget
 from leadopt.generation import GenerationResult, finish_generation
 from leadopt.generation_csv import GenerationRecord, outside_neighborhood, write_generation_csv
 from leadopt.network import fit_network
-from leadopt.runtime import BudgetStop
+from leadopt.runtime import BudgetStop, PendingExecution
 from leadopt.selection import Candidate, final_candidates, next_templates
 from leadopt.shortlist import shortlist
-from leadopt.state import State, key
+from leadopt.state import State, digest, key
 
 
 class DockingError(RuntimeError):
@@ -441,6 +441,29 @@ class Search:
 
     def _compute(self, job, generation, records):
         self._check_anchors(job, records)
+        production = job.work / "production.json"
+        partial = job.work / "partial.json"
+        checkpoint = "partial-" + job.work.name
+        request = [generation, job.manifest_sha256, job.calculations, self.protocol]
+        fingerprint = self.db.get(checkpoint, request)
+        if fingerprint and (not partial.is_file() or digest(partial) != fingerprint):
+            raise ValueError("Missing or changed partial result on resume")
+        published = production.is_file() or partial.is_file()
+        if published and not self._admitted(job, generation):
+            raise ValueError("Uncharged production result")
+        pending = getattr(self.runtime, "pending_rbfe", None)
+        recovering = pending and pending["network"] == job.work.name
+        if recovering and pending["stage"] == "analysis" and not production.is_file():
+            raise ValueError("Missing production result for pending analysis")
+        if recovering:
+            self.runtime.replaying = False
+
+        def unfinished():
+            self.runtime.pending_rbfe = {
+                "network": job.work.name,
+                "stage": "analysis" if production.is_file() else "production",
+                "generation": generation,
+            }
 
         # Replaying an existing production marker never incurs a second charge.
         def reserve(active):
@@ -457,20 +480,21 @@ class Search:
         try:
             # Reading a finished job does not require a fresh production window.
             # A new one must fit the shutdown margin even before GPU preflight.
-            if not (job.work / "production.json").is_file():
+            if not published:
                 self.runtime.check_rbfe(self.config.resources.rbfe_gpu_limit, work=job.work)
             report = native.execute(
                 job, config=self.config, protocol=self.protocol, run=self.runtime, reserve=reserve
             )
         except (BudgetStop, KeyboardInterrupt):
             if self._admitted(job, generation):
+                unfinished()
                 incomplete = QCReport((), {k: ("incomplete",) for k in job.calculations})
                 self._record(job, generation, records, incomplete)
             else:
                 for target in job.endpoints:
                     records[target] = replace(records[target], fep_reason="not_admitted")
             raise
-        except (subprocess.CalledProcessError, OSError, RuntimeError, ValueError) as exc:
+        except (subprocess.CalledProcessError, OSError, RuntimeError, ValueError, TypeError) as exc:
             # A failed process can belong to preparation, production or analysis.
             # Only the committed path proves the MD attempt consumed the budget.
             if not self._admitted(job, generation):
@@ -480,11 +504,26 @@ class Search:
                 for target in job.endpoints:
                     records[target] = replace(records[target], fep_reason="preparation_rejected")
                 return False
-            self.errors.append(f"MD or analysis failed: {job.work.name} ({exc})")
-            report = QCReport((), {k: ("execution_failed",) for k in job.calculations})
-        if error := getattr(report, "execution_error", None):
-            self.errors.append(error)
+            report = QCReport(
+                (),
+                {k: ("execution_failed",) for k in job.calculations},
+                f"MD or analysis failed: {job.work.name} ({exc})",
+            )
         self._record(job, generation, records, report)
+        if error := getattr(report, "execution_error", None):
+            if not report.observations or not partial.is_file():
+                # Retrying could change the evidence. Do not commit dependent
+                # waves, parent choices or generation reservations yet.
+                unfinished()
+                raise PendingExecution(error)
+            if not fingerprint:
+                self.db.put(checkpoint, request, digest(partial))
+            self.errors.append(error)
+        if recovering:
+            self.runtime.pending_rbfe = None
+            if getattr(self.runtime, "analysis_only", None) == job.work:
+                # Publish the recovered evidence at the original budget stop.
+                raise BudgetStop("max_wall_hours")
         return True
 
     def _record(self, job, generation, records, report):
@@ -797,7 +836,13 @@ class Search:
             self._explore(n, parents, records)
             fit = self._fit()
             self.result = finish_generation(
-                self.out, n, records.values(), previous=self.history, fit=fit, config=self.config
+                self.out,
+                n,
+                records.values(),
+                previous=self.history,
+                fit=fit,
+                config=self.config,
+                write_csv=not getattr(self.runtime, "replaying", False),
             )
         except (
             BudgetStop,
@@ -807,7 +852,7 @@ class Search:
             ValueError,
             subprocess.CalledProcessError,
         ):
-            if records:
+            if records and not getattr(self.runtime, "replaying", False):
                 self._snapshot(n, records)
             raise
         finally:
@@ -817,7 +862,8 @@ class Search:
             if failed:
                 self.errors.append(f"Unresolved native preparation for {', '.join(failed)}")
         self.history[n] = self.result.records
-        self._publish(fit)
+        if self.result.files:
+            self._publish(fit)
         self.runtime.emit(
             "generation_completed",
             generation=n,
