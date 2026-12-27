@@ -13,7 +13,7 @@ from rdkit import Chem
 
 from leadopt.adapters import docking, native
 from leadopt.adapters.ankyra import DockingScore
-from leadopt.adapters.history import extension, prefix, same_pose
+from leadopt.adapters.history import extension, prefix, same_pose, verification_anchor
 from leadopt.adapters.replan import surviving_endpoints
 from leadopt.adapters.results import QCReport
 from leadopt.allocation import DockingBatch, fep_limits, reserve_generation
@@ -75,6 +75,8 @@ class Search:
         self.db = State(out / "state.sqlite", config)
         self.budget = DockingBudget(out / "state.sqlite", config.budget.max_docking_evaluations)
         self.history, self.poses, self.edges, self.observations = {}, {}, {}, []
+        self._quarantine = ()
+        self._verification_attempts = set()
         self.seen = {canonical(seed)}
         self.other_origins = set()
         self.errors = []
@@ -92,6 +94,7 @@ class Search:
         """Compare to the hypothetical cost of one direct edge per proposal, without running it."""
         if self.result is None:
             return []
+        excluded = self._fit().excluded
         latest = {d.candidate.pose_id for d in self.result.finals}
         history = {**self.history, max(self.result.files): self.result.records}
         stats = []
@@ -105,7 +108,10 @@ class Search:
                     "docking_accepted": sum(r.docking_score is not None for r in rows),
                     "fep_endpoints": sum(bool(r.fep_attempt_ids) for r in rows),
                     "new_edges": len(charged),
-                    "qc_passed_edges": sum("ddg" in e and not e["reason"] for e in charged),
+                    "qc_passed_edges": sum(
+                        "ddg" in e and not e["reason"] and e["calculation_id"] not in excluded
+                        for e in charged
+                    ),
                     "templates": sum(r.is_template for r in rows),
                     "finals": sum(r.candidate.pose_id in latest for r in rows),
                     "direct_edge_difference_vs_all": len(rows) - len(charged),
@@ -114,12 +120,15 @@ class Search:
         return stats
 
     def _fit(self):
-        return fit_network(
+        fit = fit_network(
             "seed",
             self.observations,
             protocol=self.protocol,
             cycle_z_max=self.config.rbfe.cycle_z_max,
+            quarantined=self._quarantine,
         )
+        self._quarantine = tuple(c for c in fit.cycles if c.inconsistent)
+        return fit
 
     def _dock(self, parent, name, control, mols, cores):
         request = [
@@ -517,6 +526,91 @@ class Search:
                     self.runtime.emit("preparation_replan", endpoints=survivors, parent=pid)
             round_no += 1
 
+    def _verify_cycles(self, n, records, edge_limit):
+        """Reconnect current held endpoints through one unused direct edge each."""
+        spent = sum(e["generation"] == n for e in self.edges.values())
+        spare = min(
+            self.repair_remaining,
+            edge_limit - spent,
+            self.config.budget.max_rbfe_edges_total - len(self.edges),
+        )
+        if spare <= 0:
+            return
+        fit = self._fit()
+        if not self._quarantine:
+            return
+        for target in sorted(k for k, r in records.items() if r.fep_attempt_ids):
+            old = records[target]
+            parent = old.candidate.parent_pose_id
+            if (
+                old.candidate.generation != n
+                or (n, target) in self._verification_attempts
+                or target not in self.poses
+                or parent not in fit.estimates
+                or fit.contrast("seed", target).status != "pending"
+            ):
+                continue
+            blocked = {frozenset((e["a"], e["b"])) for e in self.edges.values()}
+            anchors = {
+                a: self.poses[a]
+                for a in fit.nodes
+                if a in self.poses and frozenset((a, target)) not in blocked
+            }
+            child = self.poses[target]
+            via = verification_anchor(parent, target, child, anchors, self.receptor, self.config)
+            if not via:
+                continue
+            self._verification_attempts.add((n, target))
+            job = native.plan(
+                self.out / "networks" / f"g{n:04d}-verify-{key([via, target])[:24]}",
+                receptor=self.receptor,
+                parent_id=via,
+                parent=anchors[via],
+                candidates={target: child},
+                config=self.config,
+                max_edges=1,
+                max_endpoints=1,
+                max_closures=0,
+                intermediate_pose=lambda *_: None,
+            )
+            if job is None:
+                continue
+            if (
+                job.paths != {target: (via, target)}
+                or job.endpoints != (target,)
+                or len(job.edges) != 1
+                or frozenset(job.edges[0]) != frozenset((via, target))
+            ):
+                raise ValueError("Unexpected verification route")
+            trial = {target: old}
+            try:
+                self._compute(job, n, trial)
+            finally:
+                if job.calculations.keys() <= self.edges.keys():
+                    self.repair_remaining -= 1
+                    spare -= 1
+                    fit = self._fit()
+                    verified = trial[target]
+                    records[target] = replace(
+                        verified if target in fit.estimates else old,
+                        fep_attempt_ids=(*old.fep_attempt_ids, *job.calculations),
+                        fep_reason=verified.fep_reason,
+                    )
+                    self.runtime.emit(
+                        "cycle_verification",
+                        generation=n,
+                        target=target,
+                        original_path=old.fep_path,
+                        original_attempts=old.fep_attempt_ids,
+                        original_reused=old.reused_ids,
+                        verification_path=verified.fep_path,
+                        verification_attempts=verified.fep_attempt_ids,
+                        verification_reused=verified.reused_ids,
+                        status=fit.contrast("seed", target).status,
+                    )
+            if spare <= 0:
+                return
+
     def _admissible(self, records):
         return next_templates(
             [r.candidate for r in records.values() if r.fep_attempt_ids], self._fit(), self.config
@@ -534,6 +628,7 @@ class Search:
         self._evaluate(
             n, parents, records, queues, "first", limits.initial_endpoints, limits.initial_edges
         )
+        self._verify_cycles(n, records, limits.initial_edges)
         if self._admissible(records):
             self._evaluate(
                 n, parents, records, queues, "next", limits.held_endpoint, limits.held_edge
@@ -554,6 +649,7 @@ class Search:
                     cfg.rbfe.max_new_endpoints_per_generation - slots,
                     left,
                 )
+        self._verify_cycles(n, records, limits.initial_edges)
 
     def _publish(self, fit):
         self.files = publish(

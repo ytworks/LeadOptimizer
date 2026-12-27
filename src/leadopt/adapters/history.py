@@ -7,7 +7,7 @@ from fastmapper.planner import Settings
 from fastmapper.pose import read_pocket
 from rdkit import Chem
 
-from leadopt.adapters.fastmapper import _fixed_pose, assess_pairs
+from leadopt.adapters.fastmapper import _fixed_pose, assess_pairs, closure_quality
 from leadopt.chemistry.generate import canonical
 
 
@@ -65,4 +65,23 @@ def extension(parent, target, anchors, receptor, config):
     pairs = [(0, i) for i in range(1, len(mols))]
     rows, _, _ = assess_pairs(mols, pairs, pocket, cfg)
     choices = [(-row["quality"], names[i - 1]) for (_, i), row in rows.items() if "quality" in row]
+    return min(choices)[1] if choices else None
+
+
+def verification_anchor(parent_id, target_id, target, anchors, receptor, config):
+    """Prefer the comparison parent, then the best high-quality independent link."""
+    cfg = Settings(**config.mapping.model_dump(), seed=config.seed, workers=1, budget=1)
+    child = _fixed_pose(target_id, target)
+    identity = canonical(target)
+    choices = []
+    for name in sorted(anchors, key=lambda k: (k != parent_id, k)):
+        if canonical(anchors[name]) == identity:
+            continue
+        origin = _fixed_pose(name, anchors[name])
+        rows, _, _ = assess_pairs([origin, child], [(0, 1)], read_pocket(receptor, origin), cfg)
+        row = rows[0, 1]
+        if closure_quality(row, cfg):
+            if name == parent_id:
+                return name
+            choices.append((-row["quality"], name))
     return min(choices)[1] if choices else None

@@ -131,6 +131,7 @@ def fit_network(
     *,
     protocol: str,
     cycle_z_max: float = 3.0,
+    quarantined: Iterable[Cycle] = (),
 ) -> NetworkFit:
     """Fit one protocol and quarantine inconsistent cycles before computing contrasts."""
     if not seed or not protocol or not isfinite(cycle_z_max) or cycle_z_max <= 0:
@@ -159,7 +160,19 @@ def fit_network(
         if e.a not in connected:
             excluded[e.calculation_id] = "disconnected"
     edges = [e for e in edges if e.a in connected]
-    audit = []
+    # Adding a noisy independent edge may change the spanning tree and hide
+    # previously detected conflicts. Exclude those before testing new cycles.
+    audit = list(quarantined)
+    if audit:
+        for cycle in audit:
+            if not cycle.inconsistent or any(
+                k not in unique or unique[k].protocol != protocol for k, _ in cycle.terms
+            ):
+                raise ValueError("Invalid historical cycle quarantine")
+            for k, _ in cycle.terms:
+                excluded[k] = "cycle_inconsistent"
+        edges = [e for e in edges if e.calculation_id not in excluded]
+        paths, cycles = _basis(seed, edges, cycle_z_max)
     while any(c.inconsistent for c in cycles):
         failed = [c for c in cycles if c.inconsistent]
         audit.extend(failed)
