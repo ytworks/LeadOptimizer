@@ -208,13 +208,18 @@ class SeedPool:
         s.pose_status = saved.get("error", "verified")
         return _decode(saved["pose"]) if "pose" in saved else None
 
-    def _quotas(self, count):
+    def _quotas(self, count, *, resample=False):
         opts = self.config.biohop
-        original = ceil(count * opts.template_fraction) if self.eligible else count
+        seeds = self.eligible
+        if resample:
+            # Direct products already used their slot in the first wave.
+            # Reuse its viable seeds, even when only one draw per seed fits.
+            seeds = [s for s in seeds if s.status == "selected"]
+        original = ceil(count * opts.template_fraction) if seeds else count
         transformed = count - original
-        # Leave room for a direct product and at least one descendant when possible.
-        limit = min(opts.max_seeds_per_parent or len(self.eligible), max(1, transformed // 2))
-        choices = _diverse(self.eligible, limit) if transformed else []
+        slots = transformed if resample else max(1, transformed // 2)
+        limit = min(opts.max_seeds_per_parent or len(seeds), slots)
+        choices = _diverse(seeds, limit) if transformed else []
         quotas = _split(transformed, choices)
         if original:
             quotas[self.original.id] = original
@@ -275,7 +280,7 @@ class SeedPool:
 
     def _produce(self, count, cap, resample, offset, seen, progress, work, deliver):
         cfg = self.config
-        quotas = self._quotas(count)
+        quotas = self._quotas(count, resample=resample)
         original = self.original.id
         prior = {k: s.allocated for k, s in self.seeds.items()}
         draws, outside, duplicates = [], [], set()
