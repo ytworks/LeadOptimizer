@@ -11,33 +11,38 @@ evaluation budget. Write all, selected and FEP-executed CSVs per generation.
 
 ## Current Status
 
-The [implementation plan](docs/plans/2026-12-27-lead-optimization.md) is active.
-The run command now connects input checks, RDKit generation, template docking,
-fixed-pose mapping, native preflight, MD reservation, analysis and CSV export.
-The CPU suite passed over 430 contracts. The pinned TYK2 seed generated
-30,000 distinct proposals across the initial and resampling quotas in a
-CPU-only test. This does not measure full-scale GPU throughput.
-The combined Docker entrypoint docked 12 proposals and one control on CUDA.
-A read-only replay recovered all 12 raw candidate scores, nine accepted
-poses and the same one-edge FastMapper input. Both native systems passed
-validation. cuPotential ran both legs through analysis at the pinned
-production settings. The command exited successfully with one promoted
-template and no final hits. The fraction of sp3 carbons missed the lower
-bound. The completed-run resume returned identical JSON without rerunning MD.
-The rebuilt image verified cuPotential on all eight cards, passed 341 CPU
-contracts (one optional checkout missing) and reconstructed all three
-generation tables from read-only GPU evidence.
-The [FLOWR.ROOT worker](docs/flowr.md), [layout measurements](docs/gpu-benchmarks.md)
-and [release checks](docs/release.md) have CPU coverage. The TYK2 intermediate
-test recovered the same two edges from FastMapper after a restart. An
-independent two-generation run promoted one off-range parent and retained
-zero final hits. The latest standard image passed replay of both generations
-and an SPDX inventory check. Full model inference and large docking are in
-validation.
-No image has been published. The [CI workflow](.github/workflows/ci.yml)
-covers the development harness and CPU contracts.
+The [implementation plan](docs/plans/2026-12-27-lead-optimization.md) is complete
+for local GPU builds. The three-input Docker entrypoint exercised TYK2 on
+eight GPUs. One run completed an edge and returned identical JSON on resume.
+An independent two-generation run produced 24 proposals and two QC-passing
+production edges. One off-range parent was promoted. No final hits qualified.
+The current [image](docs/engine-contracts.md) replayed both generations without
+new MD. Native preflight validated a separate two-edge intermediate route.
+All four FLOWR.ROOT modes ran on CUDA. Hybrid mode docked 24 proposals and
+stopped at the configured time budget before MD.
+
+The CPU suite passed 461 tests. It covers cycle quarantine, an independent
+verification edge, sparse generator recovery and parallel CSV equivalence.
+The 1/2/4 GPU docking pilot compared 512 proposals per layout. The user
+requested small development tests. We stopped the optional 30,000-candidate
+trial after two complete batches, retaining the production YAML limits.
+The image fixes a reproducible 64 KiB SDF read error. Both original affected
+files and a minimal two-record fixture passed the corrected reader.
+
+No full-scale six-generation search or independent multi-network RBFE
+layout comparison was performed. The [release checks](docs/release.md)
+generated an SPDX inventory and checked 13 license and notice files.
+The registry image has not been published. Model redistribution remains
+unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Finish integration and keep development runs small
+
+Completed the [implementation](docs/plans/2026-12-27-lead-optimization.md)
+with a checked SDF reader, independent cycle rechecks and resume coverage.
+The [docking harness](docs/gpu-benchmarks.md) now defaults to at most 128
+proposals per layout. The 12-proposal smoke test preserves MD settings.
 
 ### 2026-12-27 — Complete a two-generation search and verify its outputs
 
