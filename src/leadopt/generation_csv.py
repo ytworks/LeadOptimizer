@@ -31,6 +31,7 @@ _COLUMNS = (
     "edit_site",
     "generation_attempt",
     "fep_path",
+    "fep_reused_ids",
     "promotion_ddg_vs_parent",
     "promotion_se_vs_parent",
     *_PROPERTIES,
@@ -81,6 +82,7 @@ class GenerationRecord:
     edit_site: str = ""
     attempt: int | None = None
     fep_path: tuple[str, ...] = ()
+    reused_ids: tuple[str, ...] = ()
     promotion_ddg: float | None = None
     promotion_se: float | None = None
 
@@ -135,6 +137,7 @@ def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_i
         "edit_site": record.edit_site,
         "generation_attempt": record.attempt,
         "fep_path": _array(record.fep_path),
+        "fep_reused_ids": _array(record.reused_ids),
         "promotion_ddg_vs_parent": record.promotion_ddg,
         "promotion_se_vs_parent": record.promotion_se,
         **decision.values,

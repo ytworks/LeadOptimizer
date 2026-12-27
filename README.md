@@ -115,7 +115,7 @@ QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_al
 
 ## 開発者向け検証
 
-[GPU 配分の比較](docs/gpu-benchmarks.md) と
+[GPU 時間と進捗の読み方](docs/runtime.md)、[GPU 配分の比較](docs/gpu-benchmarks.md) と
 [中間体の受け渡し試験](docs/engine-contracts.md#受け渡しの再現試験) は
 通常運用の外で明示的に実行します。
 

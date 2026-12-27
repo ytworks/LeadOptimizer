@@ -13,6 +13,7 @@ from rdkit import Chem
 
 from leadopt.adapters import docking, native
 from leadopt.adapters.ankyra import DockingScore
+from leadopt.adapters.history import extension, prefix, same_pose
 from leadopt.adapters.replan import surviving_endpoints
 from leadopt.adapters.results import QCReport
 from leadopt.allocation import fep_limits, reserve_generation
@@ -311,7 +312,18 @@ class Search:
                 for calc, (a, b) in job.calculations.items()
             )
 
+    def _check_anchors(self, job, records):
+        for name in job.poses.keys() & self.poses.keys():
+            if not same_pose(job.poses[name], self.poses[name]):
+                raise ValueError(f"Changed pose for an existing network node: {name}")
+        for target, route in job.paths.items():
+            parent = records[target].candidate.parent_pose_id
+            if parent != route[0] and not prefix(parent, route[0], self._fit(), self.observations):
+                raise ValueError("No validated prefix to the proposed extension")
+
     def _compute(self, job, generation, records):
+        self._check_anchors(job, records)
+
         # Replaying an existing production marker never incurs a second charge.
         def reserve(active):
             self.runtime.check_rbfe(self.config.resources.rbfe_gpu_limit)
@@ -350,6 +362,8 @@ class Search:
         return True
 
     def _record(self, job, generation, records, report):
+        before = self._fit()
+        prior = tuple(self.observations)
         self.poses.update(job.poses)
         self.observations.extend(report.observations)
         passed = {obs.calculation_id: obs for obs in report.observations}
@@ -371,11 +385,21 @@ class Search:
             ids = tuple(by_pair[frozenset(pair)] for pair in pairwise(path))
             reasons = [reason for i in ids for reason in report.rejected.get(i, ())]
             record = records[target]
+            source = record.candidate.parent_pose_id
+            reused = ()
+            if source != path[0]:
+                existing = prefix(source, path[0], before, prior)
+                if not existing:
+                    raise ValueError("Disconnected path prefix")
+                via, reused = existing
+                path = (*via[:-1], *path)
             records[target] = replace(
                 record,
                 candidate=replace(record.candidate, mol=job.poses[target]),
                 fep_attempt_ids=ids,
                 fep_path=tuple(path),
+                fep_reused=bool(reused),
+                reused_ids=reused,
                 fep_reason=",".join(reasons),
             )
 
@@ -397,14 +421,33 @@ class Search:
                 # Rebuild those once in isolation, with no optional new closures.
                 recovering = retry.pop(pid, ())
                 targets = recovering or tuple(queue)
+                origin, pose = pid, p.mol
+                if n > 1 and not recovering and self.observations:
+                    fit = self._fit()
+                    anchors = {k: self.poses[k] for k in fit.nodes if k != pid and k in self.poses}
+                    via = (
+                        extension(
+                            p.mol,
+                            records[targets[0]].candidate.mol,
+                            anchors,
+                            self.receptor,
+                            self.config,
+                        )
+                        if pid in fit.nodes
+                        else None
+                    )
+                    if via:
+                        origin, pose = via, anchors[via]
+                        targets = targets[:1]
+                        self.runtime.emit("reuse_prefix", parent=pid, via=via, target=targets[0])
                 job = native.plan(
                     work,
                     receptor=self.receptor,
-                    parent_id=pid,
-                    parent=p.mol,
+                    parent_id=origin,
+                    parent=pose,
                     candidates={k: records[k].candidate.mol for k in targets},
                     config=self.config,
-                    max_edges=ceil(edges / count),
+                    max_edges=1 if origin != pid else ceil(edges / count),
                     max_closures=0 if recovering else ceil(self.repair_remaining / count),
                     max_endpoints=limit,
                     intermediate_pose=lambda name, mol, p=p: self._bridge(p, name, mol),

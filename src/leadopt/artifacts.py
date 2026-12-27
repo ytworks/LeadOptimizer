@@ -183,6 +183,7 @@ def publish(
                         proposal["generation"] = generation
                         proposal["fep_attempt_ids"] = json.loads(row["fep_attempt_ids"] or "[]")
                         proposal["fep_path"] = json.loads(row["fep_path"] or "[]")
+                        proposal["fep_reused_ids"] = json.loads(row["fep_reused_ids"] or "[]")
                         for field in ("promotion_ddg_vs_parent", "promotion_se_vs_parent"):
                             proposal[field] = float(row[field]) if row[field] else None
                         for flag in ("is_template", "is_final"):
