@@ -132,6 +132,9 @@ def test_only_existing_analysis_can_use_additional_wall_time(example, monkeypatc
     assert done["status"] == "completed" and done["stop_reason"] == "max_wall_hours"
     assert done["budget_used"]["wall_hours"] == pytest.approx(1.02)
     assert done["budget_used"]["analysis_extra_hours"] == pytest.approx(0.03)
+    for name in ("environment.json", "receptor.pdb"):
+        assert done["artifacts"][name] == name
+        assert done["output_sha256"][name] == stopped["output_sha256"][name]
     ledger = json.loads((example.out / "runtime.json").read_text())
     assert ledger["analysis_extra_hours"] == pytest.approx(0.03)
     assert ledger["gpu_hours"] == 0
@@ -205,6 +208,9 @@ def test_gpu_exhaustion_recovers_only_interrupted_analysis(
     assert result["n_final"] == int(target == 2)
     assert result["budget_used"]["gpu_hours"] == gpu_used
     assert result["budget_used"]["rbfe_edges"] == target
+    for name in ("environment.json", "receptor.pdb"):
+        assert result["artifacts"][name] == name
+        assert result["output_sha256"][name] == first["output_sha256"][name]
     assert example.calls == {"dock": target, "execute": target}
     assert not _rows(example.out / "edges.csv")[-1]["reason"]
     events = map(json.loads, (example.out / "events.jsonl").read_text().splitlines())

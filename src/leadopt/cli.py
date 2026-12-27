@@ -213,6 +213,12 @@ def _run(args, summary):
                 runtime.resume_analysis(
                     out / "networks" / network, extra or 0, previous_stop=data["stop_reason"]
                 )
+                if runtime.analysis_only:
+                    # No fresh diagnostics or preparation on CPU-only recovery.
+                    # Reject changes before recording any extra wall allowance.
+                    for name in ("environment.json", "receptor.pdb"):
+                        if digest(out / name) != data["output_sha256"].get(name):
+                            raise ValueError(f"Output changed before analysis: {name}")
         runtime.start_accounting()
         runtime.emit("inputs_checked", run_id=summary["run_id"])
         if recovery := runtime.analysis_only:
@@ -249,8 +255,10 @@ def _run(args, summary):
                 if not runtime.analysis_only:
                     env = runtime.diagnose()
                     write_json(out / "environment.json", env)
+                summary["artifacts"]["environment.json"] = "environment.json"
                 receptor = out / "receptor.pdb"
                 info = prepare_receptor(out / "inputs/target.pdb", receptor, seed, runtime)
+                summary["artifacts"]["receptor.pdb"] = "receptor.pdb"
                 summary["warnings"].extend(info["warnings"])
                 protocol = key(
                     [digest(receptor), versions, cfg.rbfe.protocol, "cupotential", "CUDA", False]
@@ -258,9 +266,6 @@ def _run(args, summary):
                 search = Search(out, cfg, runtime, seed, core, box, receptor, protocol)
                 reason = search.run()
                 summary.update(status="completed", stop_reason=reason)
-                summary["artifacts"].update(
-                    {"environment.json": "environment.json", "receptor.pdb": "receptor.pdb"}
-                )
         except DiagnosticError as exc:
             code = 2
             summary.update(
