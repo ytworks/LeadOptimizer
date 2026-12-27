@@ -12,6 +12,10 @@ FEP-executed CSVs per generation, retaining every screened proposal and reason.
 
 ## Current Status
 
+[BioHop integration](docs/plans/2026-12-27-biohop.md) is in progress. Use
+multiple generation seeds within each original parent's budget and retain
+that parent for docking and RBFE. The small GPU test is pending.
+
 [Follow-up fixes](docs/plans/2026-12-27-review-recovery.md) recover pending
 CPU analysis after GPU exhaustion, reconsider paths when their actual edge
 allowance grows and preserve verified outputs on early exit. Each stereo
@@ -66,6 +70,11 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Start BioHop integration
+
+The [plan](docs/plans/2026-12-27-biohop.md) adds direct replacements and their
+descendants to each generation while keeping the configured search limits.
 
 ### 2026-12-27 — Complete the three follow-up fixes
 
