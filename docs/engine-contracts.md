@@ -30,6 +30,8 @@ FastMapper、cuFEP の各 HEAD に差分はなかった。下記の組合せで�
 | `d1dea1a7193275f536d5230deb485a50bfe57e00` | `8d87c31bb72ee8fd714f9a2c9c2d5f340f9f591d670243d132ed005b75361b15` | 閉路の再検査、コンテナの CPU 試験、二世代再生、3 入力でのドライランと再開 |
 | `7bc98cb0d2c32c901f475ccc59d151504c6ad3d9` | `a61718791e82003aeae8696f4b8959d811fd76b06925ec66d2a46dfaa42ddee9` | レビュー修正後の 8 GPU 本計算・解析・再開 |
 | `a64978164fa26369d07d2fc72b89b502b6d5fe26` | `ecb875d88a5406bd6f7dff981c9267871a766e4252f50ad17eaeab01fa32889e` | 非 root 用キャッシュの修正後に再ビルド。保存結果の再開と再生を検証 |
+| `4bee5cdb9f470df5b69782ab6699de15fc6adc02` | `d698aebe2d7cc8dd5899938f8ca71f55a4a11e4bd88e5efa3eff92c0e9e2318e` | 保存した 6 ポーズと仮想中間体で 7 辺のネイティブ準備・両脚・解析 |
+| `09805ab6b921c47f25b7fa001b3c431e08244f9f` | `c8bff26b74d07037e76539e572673198eae20536d4c63479aa84d891dc0652aa` | 再計画、入力ハッシュと計算後の全候補列の再照合 |
 
 BioIsosterHopping を含む生成・物性評価は RDKit 2026.09.3、ankyra は RDKit 2026.09.2、
 FastMapper のネイティブ準備と cuFEP は RDKit 2026.03.1、OpenMM 8.6.1。

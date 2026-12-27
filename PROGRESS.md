@@ -15,13 +15,16 @@ seeds. Keep the generation's original parent for docking and RBFE.
 ## Current Status
 
 [Mapping rescue and the BioHop review](docs/plans/2026-12-27-mapping-rescue.md)
-are in progress. Archived TYK2 poses reproduce all four mismatches. All four
-now pass the fixed-pose native mapping check via two existing proposals and
-one docked FastMapper intermediate. Image 4bee5cd prepared seven shared
-edges with no failures or pruning. GPU production is in progress.
-Image 09805ab reproduced all paths, poses, pairs and manifest from the saved
-docking checkpoints. It passed 105 focused tests and 11 historical replay
-tests. Both local stereo modes passed 830 tests with six skips.
+are complete. Image 4bee5cd rescued all four archived TYK2 poses through
+two existing candidates and one docked FastMapper intermediate. All seven
+distinct edges passed both legs and QC. No endpoint improved on the seed.
+The tree has no cycle check. No upstream FastMapper change was needed.
+Image 09805ab reproduced the paths, engine input hashes, original ledger
+and all historical result columns. A separate three-input run docked 24
+proposals plus one control and stopped before MD at the wall guard.
+Resume preserved the outputs. Both stereo modes passed 830 local tests
+with six skips. Docker passed 105 focused and 11 historical replay tests.
+No large run or second production network was started.
 
 [BioHop integration](docs/plans/2026-12-27-biohop.md) supports fixed cores,
 direct products and descendants under shared limits. Each stereo mode passed
@@ -89,6 +92,13 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Complete the four-candidate GPU rescue
+
+[Seven shared edges](docs/plans/2026-12-27-mapping-rescue.md) resolved the
+four direct element mismatches within the eight-edge cap. Independent signed
+path sums and uncertainties agreed with all six endpoint contrasts. A
+three-input run and its resume verified the rebuilt CLI separately.
 
 ### 2026-12-27 — Verify alternative mappings and preserve FEP roles
 
