@@ -92,11 +92,10 @@ def replay(inputs, jobs):
 
 
 def test_auto_keeps_displaced_score_out_and_reports_every_id(inputs):
-    inputs["config"] = Config(docking={"max_candidates_per_parent": 1})
     inputs["candidates"]["D"] = Chem.MolFromSmiles("CCN")
     jobs = []
     results = docking.dock_batch(**inputs, run=replay(inputs, jobs))
-    assert [list(j["paths"]) for j in jobs] == [["P"], ["C"]]
+    assert [list(j["paths"]) for j in jobs] == [["P", "C"]]
     assert all(j["mapping"] is None for j in jobs)
     assert results["P"].pose.score == -11
     assert results["D"].reasons == ("small_common_core",)
@@ -166,6 +165,7 @@ def test_pinned_ankyra_prepares_and_serializes_real_order(inputs, monkeypatch):
     binary.write_text('#!/bin/sh\ntest "$1" = protein_prep && echo simulated > "$5"\n')
     binary.chmod(0o755)
     monkeypatch.setenv("PATH", f"{binary.parent}:{os.environ['PATH']}")
+    inputs["config"] = Config(resources={"cpu_workers": 4})
     inputs["cores"] = {"P": tuple(range(2, 8)), "C": tuple(range(2, 8))}
 
     def launch(executable, args):
@@ -174,6 +174,7 @@ def test_pinned_ankyra_prepares_and_serializes_real_order(inputs, monkeypatch):
         prep = config["Preprocessing"]
         assert prep["template_docking"] is True and prep["compute_center"] is False
         assert config["Hardware"]["gpu_device_id"] == 0
+        assert config["Hardware"]["n_cpu"] == 4
         assert config["Advanced"]["seed"] == 42
         ref = Chem.SDMolSupplier(prep["reference_sdf_file_name"], removeHs=False)[0]
         paths = Path(config["Required"]["ligand_batch"]).read_text().splitlines()
@@ -199,3 +200,17 @@ def test_pinned_ankyra_prepares_and_serializes_real_order(inputs, monkeypatch):
 
     with pytest.raises(StopIteration):
         docking.dock_batch(**inputs, run=run)
+
+
+def test_full_batch_includes_control_in_same_gpu_call(inputs):
+    inputs["config"] = Config(docking={"max_candidates_per_parent": 1})
+    jobs = []
+    docking.dock_batch(**inputs, run=replay(inputs, jobs))
+    assert [list(j["paths"]) for j in jobs] == [["P", "C"]]
+
+
+def test_unreserved_batch_split_is_rejected(inputs):
+    inputs["config"] = Config(docking={"max_candidates_per_parent": 1})
+    inputs["candidates"]["D"] = Chem.MolFromSmiles("CCN")
+    with pytest.raises(ValueError, match="batch"):
+        docking.dock_batch(**inputs, run=pytest.fail)

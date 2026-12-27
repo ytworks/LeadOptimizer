@@ -89,6 +89,8 @@ def _launch() -> None:
         seed=job["seed"],
         compound_ids=list(paths),
     )
+    if job["cpu_workers"] != "auto":
+        configuration["Hardware"]["n_cpu"] = job["cpu_workers"]
     write_config(Path("config.yaml"), configuration)
     binary = unidock2_binary()
     os.execv(binary, [binary, "docking", "-cf", str(Path("config.yaml").resolve())])
@@ -169,6 +171,8 @@ def dock_batch(
 
     if parent_id in candidates or not box.contains(parent):
         raise ValueError("Duplicate control ID or parent outside the fixed docking box")
+    if len(candidates) > config.docking.max_candidates_per_parent:
+        raise ValueError("Split candidates and reserve one control per batch before docking")
     inputs = {parent_id: parent, **candidates}
     molecules = {key: Chem.RemoveAllHs(mol) for key, mol in inputs.items()}
     reference = molecules[parent_id]
@@ -267,23 +271,23 @@ def dock_batch(
         return None
 
     keys = list(prepared)
-    size = config.docking.max_candidates_per_parent
-    for start in range(0, len(keys), size):
-        chunk = keys[start : start + size]
-        folder = work / f"batch-{start:06d}"
+    # Candidate capacity excludes the control. Never split it from its own batch.
+    if keys:
+        folder = work / "batch-000000"
         folder.mkdir()
         job = {
-            "paths": {key: str(prepared[key]) for key in chunk},
-            "mapping": {key: mappings[key] for key in chunk} if fixed else None,
+            "paths": {key: str(prepared[key]) for key in keys},
+            "mapping": {key: mappings[key] for key in keys} if fixed else None,
             "reference": str(work / "parent.sdf"),
             "receptor": report["receptor"],
             "box": request["box"],
+            "cpu_workers": config.resources.cpu_workers,
             "seed": seed,
         }
         (folder / "job.json").write_text(json.dumps(job))
         run([*bridge, "dock"], cwd=folder, stage="docking", gpus=1)
         selected = select_poses(
-            {key: prepared[key] for key in chunk},
+            {key: prepared[key] for key in keys},
             [folder / "poses.sdf"],
             parent_id=parent_id,
             validate=validate,
