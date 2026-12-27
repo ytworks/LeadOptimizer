@@ -190,6 +190,24 @@ class StructuralFilters(_Section):
     pains: Literal["report", "exclude_final", "off"] = "report"
 
 
+class PredockFilter(_Section):
+    """Hard rejections before a candidate can consume any docking work."""
+
+    enabled: bool = True
+    max_ring_size: Annotated[int, Field(ge=3)] | None = 7
+    charged: bool = True
+    unstable_rings: bool = True
+    quaternary: bool = True
+    imine: bool = True
+    unstable_structure: bool = True
+    bredt_rule: bool = True
+    sulfur_cation: bool = True
+    max_bridgeheads: NonNegativeInt | None = 2
+    unstable_sulfur: bool = True
+    exclude_pains: bool = False
+    minimums: dict[PropertyName, float] = {}
+
+
 class Docking(_Section):
     engine: Literal["unidock2"] = "unidock2"
     box_padding_per_side_A: NonNegativeFloat = 5.0
@@ -254,6 +272,7 @@ class Config(_Section):
     generation: Generation = Generation()
     properties: dict[PropertyName, Property] = _DEFAULT_PROPERTIES
     structural_filters: StructuralFilters = StructuralFilters()
+    predock_filter: PredockFilter = PredockFilter()
     docking: Docking = Docking()
     mapping: Mapping = Mapping()
     rbfe: RBFE = RBFE()

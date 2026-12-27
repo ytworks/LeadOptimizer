@@ -3,18 +3,18 @@
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
-from functools import cache
 from math import fsum, ulp
 from typing import Literal
 
 from rdkit import Chem, DataStructs
-from rdkit.Chem import FilterCatalog, rdFingerprintGenerator
+from rdkit.Chem import rdFingerprintGenerator
 
 from leadopt.chemistry.properties import (
     PropertyEvaluation,
     calculate_properties,
     evaluate_properties,
 )
+from leadopt.chemistry.screening import pains_catalog
 from leadopt.config import Config
 from leadopt.network import Contrast, NetworkFit
 
@@ -43,13 +43,6 @@ class Decision:
     seed_bound: float | None
     promotion_failures: tuple[str, ...]
     final_failures: tuple[str, ...]
-
-
-@cache
-def _catalog():
-    params = FilterCatalog.FilterCatalogParams()
-    params.AddCatalog(params.FilterCatalogs.PAINS)
-    return FilterCatalog.FilterCatalog(params)
 
 
 def _bound(result: Contrast, multiplier: float) -> float | None:
@@ -97,7 +90,7 @@ def assess(candidate: Candidate, fit: NetworkFit, config: Config) -> Decision:
     final.extend(f"required:{s}" for s in filters.required_final_smarts if not matches(s))
     pains = ()
     if filters.pains != "off":
-        pains = tuple(sorted(hit.GetDescription() for hit in _catalog().GetMatches(mol)))
+        pains = tuple(sorted(hit.GetDescription() for hit in pains_catalog().GetMatches(mol)))
         if pains and filters.pains == "exclude_final":
             final.append("pains")
 

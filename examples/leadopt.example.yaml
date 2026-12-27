@@ -167,6 +167,25 @@ structural_filters:
   # report | exclude_final | "off"
   pains: report
 
+# 生成後・ドッキング前の除外条件。親対照には適用しない。
+# 全判定を無効化するときは enabled: false。数の上限は null で無効化。
+predock_filter:
+  enabled: true
+  max_ring_size: 7
+  charged: true
+  unstable_rings: true
+  quaternary: true
+  imine: true
+  unstable_structure: true
+  bredt_rule: true
+  sulfur_cation: true
+  max_bridgeheads: 2
+  unstable_sulfur: true
+  # 任意の追加除外。final・target の範囲とは独立。
+  exclude_pains: false
+  # 例 {mw: 200, qed: 0.45}。各下限と等しい値は通過。
+  minimums: {}
+
 docking:
   engine: unidock2
 

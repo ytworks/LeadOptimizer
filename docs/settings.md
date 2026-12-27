@@ -78,6 +78,19 @@ D は [rdMolDescriptors](https://www.rdkit.org/docs/source/rdkit.Chem.rdMolDescr
 | `structural_filters.forbidden_smarts` | 文字列 の配列 | — | `[]` |
 | `structural_filters.required_final_smarts` | 文字列 の配列 | — | `[]` |
 | `structural_filters.pains` | "report" / "exclude_final" / "off" | — | `"report"` |
+| `predock_filter.enabled` | 真偽値 | — | `true` |
+| `predock_filter.max_ring_size` | 整数 ≥3 / null | 原子 | `7` |
+| `predock_filter.charged` | 真偽値 | — | `true` |
+| `predock_filter.unstable_rings` | 真偽値 | — | `true` |
+| `predock_filter.quaternary` | 真偽値 | — | `true` |
+| `predock_filter.imine` | 真偽値 | — | `true` |
+| `predock_filter.unstable_structure` | 真偽値 | — | `true` |
+| `predock_filter.bredt_rule` | 真偽値 | — | `true` |
+| `predock_filter.sulfur_cation` | 真偽値 | — | `true` |
+| `predock_filter.max_bridgeheads` | 整数 ≥0 / null | 原子 | `2` |
+| `predock_filter.unstable_sulfur` | 真偽値 | — | `true` |
+| `predock_filter.exclude_pains` | 真偽値 | — | `false` |
+| `predock_filter.minimums` | 物性名から下限値（実数）へのマップ | 各物性と同じ | `{}` |
 | `docking.engine` | "unidock2" | — | `"unidock2"` |
 | `docking.box_padding_per_side_A` | 実数 ≥0 | Å | `5.0` |
 | `docking.min_box_edge_A` | 実数 >0 | Å | `20.0` |

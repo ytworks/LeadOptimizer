@@ -38,6 +38,8 @@ def describe(field):
         return " / ".join(map(dump, field["enum"]))
     if field["type"] == "array":
         return describe(field["items"]) + " の配列"
+    if field["type"] == "object" and "propertyNames" in field:
+        return "物性名から下限値（実数）へのマップ"
     labels = {
         "integer": "整数",
         "number": "実数",
@@ -58,6 +60,10 @@ def describe(field):
 
 
 def unit(name):
+    if name == "minimums":
+        return "各物性と同じ"
+    if name in {"max_ring_size", "max_bridgeheads"}:
+        return "原子"
     if name.endswith("_hours"):
         return "時間"
     if name.endswith("_A"):
