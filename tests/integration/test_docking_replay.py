@@ -4,7 +4,7 @@ import csv
 import json
 import os
 import shutil
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,10 +12,11 @@ import pytest
 from pydantic import model_serializer
 from rdkit import Chem
 
-from leadopt.chemistry import generate
+from leadopt.chemistry import docking_core, generate
 from leadopt.chemistry.poses import fixed_core, read_seed, seed_box
 from leadopt.config import Config, PredockFilter
 from leadopt.generation_csv import write_generation_csv
+from leadopt.generation_seeds import SeedPool
 from leadopt.search import Search, _number
 from leadopt.state import digest, key
 
@@ -58,8 +59,31 @@ def recorded_draws(source):
     request = json.loads((source / "inputs.json").read_text())["request"]
     if key(versions) != request["versions"]:
         raise ValueError("Changed recorded versions")
+    with ExitStack() as stack:
+        if "settings" in request or (source / "resolved.json").is_file():
+            settings = json.loads((source / "resolved.json").read_text())
+            if key(settings) != request.get("settings"):
+                raise ValueError("Changed recorded settings")
+            if "enumerate_new_stereocenters" not in settings.get("biohop", {}):
+                # These editions neither prioritized seeds by connected-core
+                # size nor removed undersized candidates before docking.
+                initialize = SeedPool.__init__
+
+                def historical_pool(pool, *args, **kwargs):
+                    initialize(pool, *args, **kwargs)
+                    for seed in pool.eligible:
+                        seed.core_issue = ""
+
+                stack.enter_context(patch.object(SeedPool, "__init__", historical_pool))
+                stack.enter_context(patch.object(docking_core, "rejections", return_value={}))
+        with _recorded_rules(versions):
+            yield versions.get("source")
+
+
+@contextmanager
+def _recorded_rules(versions):
     if versions["rules"] == generate.RULESET_VERSION:
-        yield versions.get("source")
+        yield
         return
     if versions["rules"] != "rdkit-local/1":
         raise ValueError("Unknown recorded generator rules")
@@ -76,7 +100,7 @@ def recorded_draws(source):
         patch.object(generate, "_sites", v1_sites),
         patch.object(generate, "_fragment_groups", _v1_fragment_groups),
     ):
-        yield versions.get("source")
+        yield
 
 
 class _Offline:
@@ -98,6 +122,10 @@ class _RecordedConfig(Config):
         for name in ("predock_filter", "biohop"):
             if name not in self.model_fields_set:
                 result.pop(name, None)
+        for section in ("generation", "biohop"):
+            if section in result:
+                fields = getattr(self, section).model_fields_set
+                result[section] = {k: v for k, v in result[section].items() if k in fields}
         return result
 
 
@@ -105,20 +133,26 @@ def _replay_config(saved):
     return _RecordedConfig.model_validate(saved)
 
 
-def _legacy_csv(path, source_hash):
+def _legacy_csv(path, source_hash, *, before_screening=True):
     """Write a temporary CSV using the historical columns and reason labels."""
     projected = path.with_suffix(".legacy.csv")
     with path.open(newline="") as stream, projected.open("w", newline="") as output:
         reader = csv.DictReader(stream)
         fields = reader.fieldnames.copy()
-        fields.remove("predock_filtered")
-        fields.remove("filter_reasons")
+        if before_screening:
+            fields.remove("predock_filtered")
+            fields.remove("filter_reasons")
+        for field in ("direct_mapping_reason", "mapping_rescued"):
+            if field in fields:
+                fields.remove(field)
         writer = csv.DictWriter(
             output, fieldnames=fields, lineterminator="\n", extrasaction="ignore"
         )
         writer.writeheader()
         for row in reader:
-            assert row["predock_filtered"] == "0" and row["filter_reasons"] == ""
+            if before_screening:
+                assert row["predock_filtered"] == "0" and row["filter_reasons"] == ""
+            assert not row.get("direct_mapping_reason") and row.get("mapping_rescued", "0") == "0"
             if source_hash == _EARLY_PILOT and row["fep_reason"] == "shortlisted_not_run":
                 row["fep_reason"] = "not_shortlisted"
             writer.writerow(row)
@@ -169,7 +203,9 @@ def replay(source, tmp_path):
         tmp_path, 1, records.values(), fit=engine._fit(), config=config, final_pose_ids=set()
     )
     for name, path in tables.items():
-        actual = _legacy_csv(path, source_hash) if "predock_filter" not in saved else path
+        actual = path
+        if "enumerate_new_stereocenters" not in saved.get("biohop", {}):
+            actual = _legacy_csv(path, source_hash, before_screening="predock_filter" not in saved)
         if name == "all":
             assert digest(actual) == summary["all_csv_sha256"]
         assert digest(actual) == digest(source / "generations/0001" / path.name)
@@ -206,9 +242,9 @@ def test_only_legacy_docking_replays_use_the_unscreened_checkpoint_identity():
 def test_legacy_pilot_uses_its_original_unfunded_reason(tmp_path, source_hash, expected):
     path = tmp_path / "all.csv"
     data = (
-        "proposal_id,predock_filtered,filter_reasons,fep_reason\n"
-        "A,0,,shortlisted_not_run\n"
-        "B,0,,invalid_control\n"
+        "proposal_id,predock_filtered,filter_reasons,fep_reason,direct_mapping_reason,mapping_rescued\n"
+        "A,0,,shortlisted_not_run,,0\n"
+        "B,0,,invalid_control,,0\n"
     )
     path.write_text(data)
     projected = _legacy_csv(path, source_hash)

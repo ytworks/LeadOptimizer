@@ -14,12 +14,13 @@ from unittest.mock import patch
 
 import pytest
 from rdkit import Chem
-from test_docking_replay import recorded_draws
+from test_docking_replay import _RecordedConfig, recorded_draws
 
 from leadopt.adapters import native
 from leadopt.adapters.results import read_summary
+from leadopt.chemistry import docking_core
 from leadopt.chemistry.poses import fixed_core, read_seed, seed_box
-from leadopt.config import Config, PredockFilter, load_config
+from leadopt.config import Config, load_config
 from leadopt.generation import finish_generation
 from leadopt.generation_seeds import write_seed_ledger
 from leadopt.search import Parent, Search
@@ -64,14 +65,16 @@ class _RecordedDocking:
 
 
 def _replay_config(saved, config):
-    legacy = "predock_filter" not in saved
-    if Config.model_validate(saved) != config or (
-        legacy and "predock_filter" in config.model_fields_set
+    if (
+        Config.model_validate(saved) != config
+        or ("predock_filter" not in saved and "predock_filter" in config.model_fields_set)
+        or (
+            "enumerate_new_stereocenters" not in saved.get("biohop", {})
+            and "enumerate_new_stereocenters" in config.biohop.model_fields_set
+        )
     ):
         raise ValueError("Stored settings differ from the original constraints")
-    if legacy:
-        return config.model_copy(update={"predock_filter": PredockFilter(enabled=False)})
-    return config
+    return _RecordedConfig.model_validate(saved)
 
 
 def _check_preflight_failure(job):
@@ -214,7 +217,15 @@ def _inspect(source, out):
             directory = out / "generations" / f"{n:04d}"
             write_seed_ledger(directory, [search.seed_pools[n, pid]], result.records)
             relative = directory.relative_to(out) / "generation_seeds.csv"
-            assert digest(out / relative) == digest(source / relative)
+            if "enumerate_new_stereocenters" in settings["biohop"]:
+                assert digest(out / relative) == digest(source / relative)
+            else:
+                # Compare every historical column, including complete serialized routes.
+                for before, now in zip(
+                    _rows(source / relative), _rows(out / relative), strict=True
+                ):
+                    assert set(now) - set(before) == {"common_core_atoms", "min_core_atoms"}
+                    assert {k: now[k] for k in before} == before
         if n < len(launches):
             (template,) = result.templates
             c = template.candidate
@@ -285,13 +296,67 @@ def test_older_rdkit_only_runs_keep_their_original_settings():
     for field in ("flowr_mode", "flowr_batch_size", "hybrid_flowr_fraction"):
         del reference["generation"][field]
     original = json.dumps(reference)
-    assert not _replay_config(reference, Config()).predock_filter.enabled
+    archived = _replay_config(reference, Config())
+    assert not archived.predock_filter.enabled
+    assert archived.model_dump(mode="json") == reference
     assert json.dumps(reference) == original
     with pytest.raises(ValueError, match="settings"):
         _replay_config(reference, Config(predock_filter={"enabled": True}))
     reference["generation"]["min_parent_tanimoto"] = 0.8
     with pytest.raises(ValueError, match="settings"):
         _replay_config(reference, Config())
+
+
+def test_archived_biohop_draws_keep_the_original_request_and_unfiltered_order(tmp_path):
+    from leadopt.chemistry.generate import canonical
+    from leadopt.generation_seeds import SeedPool
+
+    cfg = Config(
+        biohop={"enabled": True, "max_seeds_per_parent": 2},
+        generation={
+            "proposals_per_generation": 24,
+            "proposals_per_parent": 24,
+            "max_attempts_per_parent": 512,
+        },
+    )
+    saved = cfg.model_dump(mode="json")
+    saved["biohop"].pop("enumerate_new_stereocenters")
+    replay = _replay_config(saved, cfg)
+    assert key(replay.model_dump(mode="json")) == key(saved)
+    with pytest.raises(ValueError, match="settings"):
+        _replay_config(saved, Config.model_validate(cfg.model_dump(mode="json")))
+    seed = Chem.SDMolSupplier(
+        str(Path(__file__).parents[1] / "fixtures/tyk2/ligands.sdf"), removeHs=False
+    )[0]
+    parent = Parent("seed", seed, (), "")
+    runtime = _RecordedDocking(tmp_path, tmp_path)
+    versions = {"rules": "rdkit-local/2"}
+    request = {"settings": key(saved), "versions": key(versions)}
+    (tmp_path / "versions.json").write_text(json.dumps(versions))
+    (tmp_path / "resolved.json").write_text(json.dumps(saved))
+    (tmp_path / "inputs.json").write_text(json.dumps({"request": request}))
+    with recorded_draws(tmp_path):
+        pool = SeedPool(parent, 1, replay, None, runtime, None, None, parent)
+        draws = pool.draw(
+            count=24,
+            resample=False,
+            offset=0,
+            seen={canonical(seed)},
+            outside=lambda *args: None,
+            origins=set(),
+            progress=lambda n: None,
+            work=None,
+        )
+        child = {"linker": draws[1].mol}
+        assert not docking_core.rejections(seed, (), replay, child)
+    # The archived run selected LK017-F even though its connected core was too small.
+    assert docking_core.rejections(seed, (), replay, child) == {"linker": "no_common_core"}
+    assert key([d.smiles for d in draws]) == (
+        "8f5a1d0fd77a25932ab91824881a66d310cafe464ff5c0ccbeee5ba08baa7f22"
+    )
+    (tmp_path / "resolved.json").write_text(json.dumps(cfg.model_dump(mode="json")))
+    with pytest.raises(ValueError, match="settings"), recorded_draws(tmp_path):
+        pytest.fail("Changed settings should invalidate the replay")
 
 
 def test_replay_replans_after_an_element_mismatch_and_rejects_an_unrelated_failure(tmp_path):

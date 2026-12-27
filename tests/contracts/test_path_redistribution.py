@@ -112,6 +112,8 @@ def test_later_shortlisted_candidate_can_use_a_validated_anchor(tmp_path, monkey
 
 def test_failed_optional_intermediate_docking_defers_to_alternatives(tmp_path):
     controller, parents, _records, _queues = _two_parents(tmp_path)
+    controller.db = search.State(tmp_path / "bridge.sqlite", controller.config)
+    parents["A"].mol = Chem.MolFromSmiles("Cc1ccccc1")
     controller.budget = SimpleNamespace(reserve_extra=lambda *args, **kwargs: True)
     events = []
     controller.runtime.emit = lambda stage, **kw: events.append((stage, kw))
@@ -120,7 +122,7 @@ def test_failed_optional_intermediate_docking_defers_to_alternatives(tmp_path):
         raise search.DockingError("test_mid", "docking_retry_exhausted")
 
     controller._dock = reject
-    assert controller._bridge(parents["A"], "test_mid", Chem.MolFromSmiles("CCO")) is None
+    assert controller._bridge(parents["A"], "test_mid", Chem.MolFromSmiles("Oc1ccccc1")) is None
     assert events[-1][1]["reason"] == "docking_retry_exhausted"
 
 

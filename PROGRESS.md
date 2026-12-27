@@ -15,9 +15,10 @@ seeds. Keep the generation's original parent for docking and RBFE.
 ## Current Status
 
 [Mapping rescue and the BioHop review](docs/plans/2026-12-27-mapping-rescue.md)
-are in progress. Archived TYK2 poses reproduce all four mismatches. Three
-targets have compatible two-edge routes through two existing proposals.
-The fourth needs a docked intermediate. No additional MD has run yet.
+are in progress. Archived TYK2 poses reproduce all four mismatches. All four
+now pass the fixed-pose native mapping check via two existing proposals and
+one docked FastMapper intermediate. Seven shared edges are in GPU validation.
+Both stereo modes passed 801 CPU tests with six skips.
 
 [BioHop integration](docs/plans/2026-12-27-biohop.md) supports fixed cores,
 direct products and descendants under shared limits. Each stereo mode passed

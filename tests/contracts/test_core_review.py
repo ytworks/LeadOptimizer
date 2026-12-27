@@ -86,6 +86,7 @@ def test_bridge_preserves_pyridine_attachment_site(example, reverse, smiles, att
 
     controller = object.__new__(search.Search)
     controller.config = Config()
+    controller.db = search.State(example.out.parent / "bridge.sqlite", controller.config)
     controller.budget = SimpleNamespace(reserve_extra=lambda *a, **k: True)
     controller._dock = dock
     controller._bridge(parent, "I", Chem.RenumberAtoms(intermediate, order))
