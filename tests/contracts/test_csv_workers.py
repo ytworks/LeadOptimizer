@@ -60,11 +60,14 @@ def test_spawn_keeps_views_identical_with_bounded_inflight_batches(tmp_path, mon
 
     monkeypatch.setattr(tables, "ProcessPoolExecutor", Spy)
     monkeypatch.setattr(tables, "_worker_count", lambda count, limit: min(count, limit))
-    records = list(_records(515))
-    serial = _export(tmp_path / "single", records, 1)
+    serial = _export(tmp_path / "single", _records(515), 1)
     assert not waves
+    records = list(_records(515))
     assert _export(tmp_path / "parallel", records, 2) == serial
     assert len(waves) > 1 and sum(waves) == len(records)
+    waves.clear()
+    assert _export(tmp_path / "rewritten", records, 2) == serial
+    assert not waves
     rows = list(csv.DictReader(serial["all"].decode().splitlines()))
     assert rows[0]["selected"] == rows[0]["fep_executed"] == "1"
     assert "[2H]" in rows[0]["smiles"] and ":7" not in rows[0]["smiles"]

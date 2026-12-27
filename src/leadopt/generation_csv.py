@@ -7,7 +7,7 @@ import sys
 from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from functools import partial
 from itertools import batched
 from math import isfinite
@@ -20,7 +20,7 @@ from rdkit import Chem
 from leadopt.adapters.ankyra import DockingScore
 from leadopt.config import Config, PropertyName
 from leadopt.network import NetworkFit
-from leadopt.selection import Candidate, assess
+from leadopt.selection import Candidate, assess, chemical_rules, score_molecule
 from leadopt.workers import available_cpus
 
 
@@ -138,7 +138,9 @@ def _array(items: tuple[str, ...]) -> str:
     return json.dumps(items, ensure_ascii=False, separators=(",", ":")) if items else ""
 
 
-def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_ids: set[str]):
+def _row(
+    record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_ids: set[str], rules
+):
     c = record.candidate
     executed = bool(record.fep_attempt_ids)
     has_fep = executed or record.fep_reused
@@ -156,7 +158,7 @@ def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_i
     if any(not key for key in record.fep_attempt_ids):
         raise ValueError("Empty FEP attempt ID")
 
-    decision = assess(c, fit, config)
+    decision = assess(c, fit, config, rules=rules)
     final = c.pose_id in final_pose_ids
     if (final or record.is_template) and not has_fep:
         raise ValueError("Cannot select a proposal without FEP evidence")
@@ -164,9 +166,6 @@ def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_i
         raise ValueError("Final flag conflicts with the latest network or constraints")
     if not has_fep and decision.seed.ddg is not None:
         raise ValueError("Missing FEP provenance for a connected pose")
-    mol = Chem.RemoveHs(c.mol)
-    for atom in mol.GetAtoms():
-        atom.SetAtomMapNum(0)
     props = decision.properties
     reason = record.fep_reason
     if not has_fep:
@@ -181,7 +180,7 @@ def _row(record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_i
         "pose_id": c.pose_id,
         "parent_pose_id": c.parent_pose_id,
         "lineage": c.lineage,
-        "smiles": Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True),
+        "smiles": decision.smiles,
         "generator": ("flowr_root" if record.edit_site.startswith("flowr:") else "rdkit_local")
         if record.edit_site
         else "",
@@ -241,28 +240,28 @@ def _worker_count(count, limit):
     return max(1, min(8, cpus, count // 256, 8 if limit == "auto" else limit))
 
 
-def _batch_rows(fit, config, final_pose_ids, batch):
-    return [_row(record, fit, config, final_pose_ids) for record in batch]
+def _batch_chemistry(config, batch):
+    rules = chemical_rules(config)
+    return [score_molecule(mol, rules) for mol in batch]
 
 
-def _rows(records, fit, config, final_pose_ids):
-    workers = _worker_count(len(records), config.resources.cpu_workers)
-    if workers == 1:
-        for record in records:
-            yield _row(record, fit, config, final_pose_ids)
-        return
-    render = partial(_batch_rows, fit, config, final_pose_ids)
+def prepare_chemistry(candidates, config):
+    """Precompute expensive chemistry in bounded waves. Small batches stay lazy."""
+    rules = chemical_rules(config)
+    missing = [c for c in candidates if c.chemistry.rules is not rules]
+    workers = _worker_count(len(missing), config.resources.cpu_workers)
+    if workers <= 1:
+        return rules
+    evaluate = partial(_batch_chemistry, config)
     batch_size = 64
     with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as pool:
-        # Executor.map is eager in Python 3.12. Bound each wave to two batches
-        # per worker and keep the only CSV writers in the parent process.
-        for wave in batched(records, 2 * workers * batch_size):
-            copies = (
-                replace(r, candidate=replace(r.candidate, mol=_WorkerMol(r.candidate.mol)))
-                for r in wave
-            )
-            for rows in pool.map(render, batched(copies, batch_size)):
-                yield from rows
+        # Executor.map is eager in Python 3.12. Bound each wave to two batches per worker.
+        for wave in batched(missing, 2 * workers * batch_size):
+            copies = (_WorkerMol(c.mol) for c in wave)
+            batches = pool.map(evaluate, batched(copies, batch_size))
+            for candidate, data in zip(wave, (d for batch in batches for d in batch), strict=True):
+                candidate.chemistry.store(rules, data)
+    return rules
 
 
 def write_generation_csv(
@@ -308,7 +307,9 @@ def write_generation_csv(
                 seen.add(identity(record))
                 if c.pose_id:
                     posed.add(c.pose_id)
-            for row in _rows(ordered, fit, config, final_pose_ids):
+            rules = prepare_chemistry((r.candidate for r in ordered), config)
+            for record in ordered:
+                row = _row(record, fit, config, final_pose_ids, rules)
                 writers["all"].writerow(row)
                 if row["selected"]:
                     writers["selected"].writerow(row)

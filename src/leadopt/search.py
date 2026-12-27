@@ -549,9 +549,13 @@ class Search:
                     raise ValueError("Disconnected path prefix")
                 via, reused = existing
                 path = (*via[:-1], *path)
+            candidate = replace(record.candidate, mol=job.poses[target])
+            cached = record.candidate.chemistry
+            if cached.data is not None and canonical(candidate.mol) == cached.data.smiles:
+                candidate.chemistry.store(cached.rules, cached.data)
             records[target] = replace(
                 record,
-                candidate=replace(record.candidate, mol=job.poses[target]),
+                candidate=candidate,
                 fep_attempt_ids=ids,
                 fep_path=tuple(path),
                 fep_reused=bool(reused),

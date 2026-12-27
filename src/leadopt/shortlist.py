@@ -9,9 +9,8 @@ from operator import attrgetter
 from rdkit import Chem, DataStructs
 from rdkit.Chem import rdFingerprintGenerator
 
-from leadopt.chemistry.properties import calculate_properties, evaluate_properties
 from leadopt.config import Config
-from leadopt.generation_csv import GenerationRecord
+from leadopt.generation_csv import GenerationRecord, prepare_chemistry
 
 
 @dataclass(frozen=True)
@@ -113,7 +112,6 @@ def shortlist(
     }
     if len(batch) > 1:
         raise ValueError("Shortlist requires a single parent and generation")
-    rules = {key: rule.model_dump() for key, rule in config.properties.items()}
     generator = rdFingerprintGenerator.GetMorganGenerator(
         radius=2, fpSize=2048, includeChirality=True
     )
@@ -145,12 +143,17 @@ def shortlist(
             best[c.structure_id] = entry
 
     rows = []
+    rules = None
+    if config.properties:
+        rules = prepare_chemistry((c for _, _, c in best.values()), config)
     for delta, pose, candidate in best.values():
         mol = Chem.RemoveHs(candidate.mol)
         if Chem.GetFormalCharge(mol):
             continue
-        properties = evaluate_properties(calculate_properties(mol) if rules else {}, rules)
-        final, target = properties.final.total, properties.target.total
+        final = target = 0.0
+        if rules is not None:
+            data = candidate.molecular_data(rules)
+            final, target = data.final_total, data.target_total
         if final is None or target is None or not isfinite(final + target):
             continue
         fp = generator.GetFingerprint(mol)

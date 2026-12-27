@@ -2,21 +2,125 @@
 
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 from math import fsum, ulp
-from typing import Literal
+from typing import Literal, get_args
 
 from rdkit import Chem, DataStructs
 from rdkit.Chem import rdFingerprintGenerator
 
 from leadopt.chemistry.properties import (
+    IntervalEvaluation,
     PropertyEvaluation,
+    PropertyRule,
     calculate_properties,
     evaluate_properties,
 )
 from leadopt.chemistry.screening import pains_catalog
-from leadopt.config import Config
+from leadopt.config import Config, PropertyName
 from leadopt.network import Contrast, NetworkFit
+
+_NAMES = get_args(PropertyName)
+
+
+@dataclass(frozen=True, slots=True)
+class ChemicalRules:
+    properties: dict[str, PropertyRule]
+    forbidden: tuple[tuple[str, Chem.Mol], ...]
+    required: tuple[tuple[str, Chem.Mol], ...]
+    pains: str
+
+
+def chemical_rules(config: Config) -> ChemicalRules:
+    """Cache by ordered constraint contents, including changes to nested config lists."""
+    filters = config.structural_filters
+    return _compile(
+        tuple(
+            (name, tuple(r.final), tuple(r.target), r.scale, r.weight)
+            for name, r in config.properties.items()
+        ),
+        tuple(filters.forbidden_smarts),
+        tuple(filters.required_final_smarts),
+        filters.pains,
+    )
+
+
+@lru_cache(maxsize=8)
+def _compile(properties, forbidden, required, pains):
+    queries = {s: Chem.MolFromSmarts(s) for s in dict.fromkeys((*forbidden, *required))}
+    return ChemicalRules(
+        {
+            name: PropertyRule(final=final, target=target, scale=scale, weight=weight)
+            for name, final, target, scale, weight in properties
+        },
+        tuple((s, queries[s]) for s in forbidden),
+        tuple((s, queries[s]) for s in required),
+        pains,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MolecularData:
+    """Retain compact tuples in history, never a mutable Decision or per-row rule dictionaries."""
+
+    smiles: str
+    values: tuple[int | float, ...]
+    final: tuple[tuple[str, float | None], ...]
+    target: tuple[tuple[str, float | None], ...]
+    final_total: float | None
+    target_total: float | None
+    forbidden: tuple[str, ...]
+    missing: tuple[str, ...]
+    pains: tuple[str, ...]
+
+    def penalties(self, rules):
+        def interval(scores, total):
+            penalties = dict.fromkeys(rules.properties, 0.0)
+            penalties.update(scores)
+            return IntervalEvaluation(penalties, total)
+
+        return PropertyEvaluation(
+            interval(self.final, self.final_total), interval(self.target, self.target_total)
+        )
+
+
+def score_molecule(molecule, rules: ChemicalRules) -> MolecularData:
+    mol = Chem.RemoveHs(molecule)
+    values = calculate_properties(mol)
+    properties = evaluate_properties(values, rules.properties)
+    forbidden = tuple(s for s, q in rules.forbidden if mol.HasSubstructMatch(q, useChirality=True))
+    missing = tuple(s for s, q in rules.required if not mol.HasSubstructMatch(q, useChirality=True))
+    pains = ()
+    if rules.pains != "off":
+        pains = tuple(sorted(hit.GetDescription() for hit in pains_catalog().GetMatches(mol)))
+    for atom in mol.GetAtoms():
+        atom.SetAtomMapNum(0)
+
+    def compact(interval):
+        # Passing intervals are exactly zero. Preserve missing values explicitly.
+        return tuple((name, v) for name, v in interval.penalties.items() if v != 0)
+
+    return MolecularData(
+        Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True),
+        tuple(values[name] for name in _NAMES),
+        compact(properties.final),
+        compact(properties.target),
+        properties.final.total,
+        properties.target.total,
+        forbidden,
+        missing,
+        pains,
+    )
+
+
+@dataclass(slots=True)
+class _ChemistryCache:
+    rules: ChemicalRules | None = None
+    data: MolecularData | None = None
+
+    def store(self, rules, data):
+        self.rules, self.data = rules, data
 
 
 @dataclass(frozen=True)
@@ -30,6 +134,15 @@ class Candidate:
     lineage: str
     mol: Chem.Mol
     role: Literal["candidate", "intermediate", "control"] = "candidate"
+    # dataclasses.replace starts a fresh cache when a new pose is bound.
+    chemistry: _ChemistryCache = field(
+        default_factory=_ChemistryCache, init=False, compare=False, repr=False
+    )
+
+    def molecular_data(self, rules: ChemicalRules) -> MolecularData:
+        if self.chemistry.rules is not rules:
+            self.chemistry.store(rules, score_molecule(self.mol, rules))
+        return self.chemistry.data
 
 
 @dataclass(frozen=True)
@@ -43,6 +156,7 @@ class Decision:
     seed_bound: float | None
     promotion_failures: tuple[str, ...]
     final_failures: tuple[str, ...]
+    smiles: str
 
 
 def _bound(result: Contrast, multiplier: float) -> float | None:
@@ -60,7 +174,9 @@ def _improved(result: Contrast, multiplier: float, threshold: float) -> bool:
     return bound + threshold < -tolerance
 
 
-def assess(candidate: Candidate, fit: NetworkFit, config: Config) -> Decision:
+def assess(
+    candidate: Candidate, fit: NetworkFit, config: Config, *, rules: ChemicalRules | None = None
+) -> Decision:
     """Evaluate a validated pose using the current network, independent of docking score."""
     seed = fit.nodes[0]
     parent = candidate.parent_pose_id
@@ -68,11 +184,10 @@ def assess(candidate: Candidate, fit: NetworkFit, config: Config) -> Decision:
         not parent or not candidate.lineage or candidate.pose_id in (seed, parent)
     ):
         raise ValueError("Expected a new candidate with a preassigned parent and lineage")
-    mol = Chem.RemoveHs(candidate.mol)
-    values = calculate_properties(mol)
-    rules = {name: rule.model_dump() for name, rule in config.properties.items()}
-    properties = evaluate_properties(values, rules)
-    filters = config.structural_filters
+    rules = rules or chemical_rules(config)
+    data = candidate.molecular_data(rules)
+    values = dict(zip(_NAMES, data.values, strict=True))
+    properties = data.penalties(rules)
     common = []
     if candidate.role != "candidate":
         common.append("non_candidate")
@@ -81,18 +196,12 @@ def assess(candidate: Candidate, fit: NetworkFit, config: Config) -> Decision:
     if properties.final.total is None or properties.target.total is None:
         common.append("missing_property")
 
-    def matches(smarts):
-        return mol.HasSubstructMatch(Chem.MolFromSmarts(smarts), useChirality=True)
-
-    common.extend(f"forbidden:{s}" for s in filters.forbidden_smarts if matches(s))
+    common.extend(f"forbidden:{s}" for s in data.forbidden)
     final = common.copy()
     final.extend(f"property:{name}" for name in properties.final.violations)
-    final.extend(f"required:{s}" for s in filters.required_final_smarts if not matches(s))
-    pains = ()
-    if filters.pains != "off":
-        pains = tuple(sorted(hit.GetDescription() for hit in pains_catalog().GetMatches(mol)))
-        if pains and filters.pains == "exclude_final":
-            final.append("pains")
+    final.extend(f"required:{s}" for s in data.missing)
+    if data.pains and rules.pains == "exclude_final":
+        final.append("pains")
 
     def comparison(origin):
         if origin == candidate.pose_id or candidate.role != "candidate":
@@ -110,12 +219,13 @@ def assess(candidate: Candidate, fit: NetworkFit, config: Config) -> Decision:
         candidate,
         values,
         properties,
-        pains,
+        data.pains,
         vs_parent,
         vs_seed,
         _bound(vs_seed, k),
         tuple(common),
         tuple(final),
+        data.smiles,
     )
 
 
@@ -135,7 +245,10 @@ def final_candidates(
     history: Iterable[Candidate], fit: NetworkFit, config: Config
 ) -> list[Decision]:
     """Reassess every generation and retain the best qualifying pose per structure."""
-    rows = [assess(c, fit, config) for c in _unambiguous(history) if c.role == "candidate"]
+    rules = chemical_rules(config)
+    rows = [
+        assess(c, fit, config, rules=rules) for c in _unambiguous(history) if c.role == "candidate"
+    ]
     rows = [r for r in rows if not r.final_failures]
     rows.sort(
         key=lambda r: (
@@ -159,8 +272,9 @@ def next_templates(batch: Iterable[Candidate], fit: NetworkFit, config: Config) 
     pool = {}
     fp = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048, includeChirality=True)
     fingerprints = {}
+    rules = chemical_rules(config)
     for candidate in batch:
-        row = assess(candidate, fit, config)
+        row = assess(candidate, fit, config, rules=rules)
         if row.promotion_failures or row.seed_bound is None:
             continue
         key = (candidate.structure_id, candidate.pose_id)
