@@ -4,16 +4,75 @@ import csv
 import json
 import os
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from pydantic import Field
+from rdkit import Chem
 
+from leadopt.chemistry import generate
 from leadopt.chemistry.poses import fixed_core, read_seed, seed_box
 from leadopt.config import Config, PredockFilter
 from leadopt.generation_csv import write_generation_csv
-from leadopt.search import Search
+from leadopt.search import Search, _number
 from leadopt.state import digest, key
+
+
+def _v1_fragment_groups(rng, max_size, rules):
+    """The original stream exhausted one fragment size before starting the next."""
+    links = [(s, Chem.MolFromSmiles(s).GetNumAtoms()) for s in generate._LINKERS]
+    caps = [(s, Chem.MolFromSmiles(s).GetNumAtoms()) for s in generate._CAPS]
+    rng.shuffle(links)
+    rng.shuffle(caps)
+
+    def compatible(previous, token):
+        if previous.startswith(("N", "O", "S")) or previous in generate._BRANCHED:
+            return (
+                token.startswith(("C", "c")) and token != "Cl" and token not in generate._BRANCHED
+            )
+        return previous not in ("C(=O)", "C#C") or token not in ("F", "Cl", "Br")
+
+    def build(size, depth=3, previous=""):
+        for token, cost in caps:
+            if cost == size and compatible(previous, token):
+                yield token
+        if depth:
+            for token, cost in links:
+                if cost < size and compatible(previous, token):
+                    for tail in build(size - cost, depth - 1, token):
+                        yield token + tail
+
+    return ((text for size in range(1, max_size + 1) for text in build(size)),)
+
+
+@contextmanager
+def recorded_draws(source):
+    """Select the historical draw order only for verified, read-only replay."""
+    versions = json.loads((source / "versions.json").read_text())
+    request = json.loads((source / "inputs.json").read_text())["request"]
+    if key(versions) != request["versions"]:
+        raise ValueError("Changed recorded versions")
+    if versions["rules"] == generate.RULESET_VERSION:
+        yield
+        return
+    if versions["rules"] != "rdkit-local/1":
+        raise ValueError("Unknown recorded generator rules")
+    sites = generate._sites
+
+    def v1_sites(parent, fixed):
+        # Single-bond cuts in /1 could never remove even a pendant ring.
+        rings = len(Chem.GetSSSR(parent))
+        for site in sites(parent, fixed):
+            if len(Chem.GetSSSR(site.base)) == rings:
+                yield site
+
+    with (
+        patch.object(generate, "_sites", v1_sites),
+        patch.object(generate, "_fragment_groups", _v1_fragment_groups),
+    ):
+        yield
 
 
 class _Offline:
@@ -81,8 +140,9 @@ def replay(source, tmp_path):
     before = engine.budget.counts()
     assert before.started == summary["total_evaluations"]
     records = {}
-    for resample in range(config.search.max_resamples_without_promotion + 1):
-        engine._generate(1, {"seed": engine.seed}, bool(resample), records)
+    with recorded_draws(source):
+        for resample in range(config.search.max_resamples_without_promotion + 1):
+            engine._generate(1, {"seed": engine.seed}, bool(resample), records)
     assert engine.budget.counts() == before
     assert engine.db.count() == summary["rbfe_edges"] == 0
     assert len(records) == summary["requested"] == summary["generated"]
@@ -112,6 +172,43 @@ def test_only_legacy_docking_replays_use_the_unscreened_checkpoint_identity():
         replayed = _replay_config(current)
         assert replayed.predock_filter.enabled is enabled
         assert replayed.model_dump(mode="json") == current
+
+
+def test_original_tyk2_draw_order_is_scoped_to_recorded_rules(tmp_path):
+    # Digest of the ordered SMILES from TYK2 two01/generations/0001/all.csv.
+    expected = "73dc1ac383156dc9b14d1613209c8fdfce5e8d696bcbb91bc5d7063400aa72ae"
+    sdf = Path(__file__).parents[1] / "fixtures/tyk2/ligands.sdf"
+    seed = Chem.SDMolSupplier(str(sdf), removeHs=False)[0]
+    cfg = Config(predock_filter={"enabled": False})
+
+    def draw():
+        proposals = generate.generate(
+            seed,
+            config=cfg,
+            fixed=(),
+            seed=_number(42, 1, "seed", False),
+            seen={generate.canonical(seed)},
+            limit=12,
+            max_attempts=512,
+        )
+        return key([item.smiles for item in proposals])
+
+    def record(rules):
+        versions = {"rules": rules}
+        (tmp_path / "versions.json").write_text(json.dumps(versions))
+        (tmp_path / "inputs.json").write_text(json.dumps({"request": {"versions": key(versions)}}))
+
+    current = draw()
+    record("rdkit-local/1")
+    with recorded_draws(tmp_path):
+        assert draw() == expected
+    assert draw() == current != expected
+    record("unknown")
+    with pytest.raises(ValueError, match="Unknown"), recorded_draws(tmp_path):
+        pytest.fail("Unrecognized generation settings")
+    (tmp_path / "versions.json").write_text('{"rules": "rdkit-local/1"}')
+    with pytest.raises(ValueError, match="Changed"), recorded_draws(tmp_path):
+        pytest.fail("Unverified generation settings")
 
 
 @pytest.mark.skipif(not os.getenv("LEADOPT_REPLAY_DOCKING"), reason="Needs completed GPU batches")

@@ -2,15 +2,16 @@
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from itertools import zip_longest
 from random import Random
 
 from rdkit import Chem, DataStructs, rdBase
 from rdkit.Chem import rdFingerprintGenerator
 from rdkit.Chem.rdEnumerateStereoisomers import StereoisomerEnumerator
 
-from leadopt.config import Config
+from leadopt.config import Config, PredockFilter
 
-RULESET_VERSION = "rdkit-local/1"
+RULESET_VERSION = "rdkit-local/2"
 # Rooted SMILES, with a single bond into the first atom. Compose up to three
 # linkers and a terminal group. The empty cap shortens a branch to hydrogen.
 _LINKERS = (
@@ -88,33 +89,54 @@ def canonical(mol: Chem.Mol) -> str:
     return Chem.MolToSmiles(_heavy(mol), isomericSmiles=True)
 
 
-def _fragments(rng: Random, max_size: int):
+def _fragment_groups(rng: Random, max_size: int, rules: PredockFilter):
+    """Mix caps, ring sizes and linker depths before a small batch fills up."""
     links = [(s, Chem.MolFromSmiles(s).GetNumAtoms()) for s in _LINKERS]
-    caps = [(s, Chem.MolFromSmiles(s).GetNumAtoms()) for s in _CAPS]
+    caps = [
+        (s, Chem.MolFromSmiles(s).GetNumAtoms())
+        for s in _CAPS
+        if s != "Br" or not (rules.enabled and rules.unstable_structure)
+    ]
     rng.shuffle(links)
     rng.shuffle(caps)
-
-    def build(size, depth, previous=""):
-        for token, cost in caps:
-            if cost == size and compatible(previous, token):
-                yield token
-        if depth:
-            for token, cost in links:
-                if cost < size and compatible(previous, token):
-                    for tail in build(size - cost, depth - 1, token):
-                        yield token + tail
+    rings = [(s, n) for s, n in caps if "1" in s]
+    simple = [(s, n) for s, n in caps if "1" not in s]
 
     def compatible(previous, token):
         if previous.startswith(("N", "O", "S")) or previous in _BRANCHED:
             return token.startswith(("C", "c")) and token != "Cl" and token not in _BRANCHED
         if previous in ("C(=O)", "C#C"):
             return token not in ("F", "Cl", "Br")
+        # Every attachment site and linker ends in C, N, O or S. Only a
+        # halogen cap can keep these saturated linkers outside the alert.
+        if rules.enabled and rules.quaternary and previous in ("C(C)(C)", "C(C)(O)"):
+            return token in ("F", "Cl", "Br")
         return True
 
-    largest = 3 * max(n for _, n in links) + max(n for _, n in caps)
-    for size in range(1, min(max_size, largest) + 1):
-        for text in build(size, 3):
-            yield Chem.MolFromSmiles(text)
+    def build(ends, size, depth, previous=""):
+        if not depth:
+            for token, cost in ends:
+                if cost == size and compatible(previous, token):
+                    yield token
+            return
+        for token, cost in links:
+            if cost < size and compatible(previous, token):
+                for tail in build(ends, size - cost, depth - 1, token):
+                    yield token + tail
+
+    def linked(ends, depths):
+        largest = max(depths) * max(n for _, n in links) + max(n for _, n in ends)
+        for size in range(1, min(max_size, largest) + 1):
+            for depth in depths:
+                yield from build(ends, size, depth)
+
+    return (
+        linked(simple, (0,)),
+        (s for s, n in rings if n <= max_size),
+        linked(rings, (1,)),
+        linked(simple, (1, 2, 3)),
+        linked(rings, (2, 3)),
+    )
 
 
 @dataclass(frozen=True)
@@ -150,8 +172,6 @@ def _sites(parent, fixed):
             remove = next(part for part in Chem.GetMolFrags(cut) if other in part)
             if len(remove) * 2 >= parent.GetNumAtoms() or set(remove).intersection(fixed):
                 continue
-            if any(parent.GetAtomWithIdx(i).IsInRing() for i in remove):
-                continue
             for i in sorted(remove, reverse=True):
                 cut.RemoveAtom(i)
             remap = {
@@ -163,7 +183,7 @@ def _sites(parent, fixed):
             )
 
 
-def _branches(parent, fixed, rng, delta):
+def _branches(parent, fixed, rng, delta, rules):
     sites = list(_sites(parent, fixed))
     rng.shuffle(sites)
     n = parent.GetNumAtoms()
@@ -173,7 +193,13 @@ def _branches(parent, fixed, rng, delta):
     for site in sites:
         if 0 < n - site.base.GetNumAtoms() <= delta:
             yield site, Chem.Mol(site.base)
-    for fragment in _fragments(rng, max_size):
+
+    def edits(texts):
+        for text in texts:
+            fragment = Chem.MolFromSmiles(text)
+            yield from attach(fragment)
+
+    def attach(fragment):
         for site in sites:
             count = site.base.GetNumAtoms()
             if abs(count + fragment.GetNumAtoms() - n) > delta:
@@ -190,6 +216,10 @@ def _branches(parent, fixed, rng, delta):
             edit.InsertMol(fragment)
             edit.AddBond(site.anchor, count, Chem.BondType.SINGLE)
             yield site, edit.GetMol()
+
+    categories = _fragment_groups(rng, max_size, rules)
+    for group in zip_longest(*(edits(texts) for texts in categories)):
+        yield from (edit for edit in group if edit is not None)
 
 
 def _hops(parent, fixed, rng):
@@ -335,7 +365,9 @@ def generate(
     reference = _FP.GetFingerprint(parent)
     emitted = {Chem.MolToSmiles(parent)}
     rng = Random(seed)
-    branches = _stereo(_branches(parent, fixed, rng, g.max_heavy_atom_delta_from_parent))
+    branches = _stereo(
+        _branches(parent, fixed, rng, g.max_heavy_atom_delta_from_parent, config.predock_filter)
+    )
     hops = _stereo(_hops(parent, fixed, rng))
     fraction = g.local_scaffold_hop_fraction
     hop_count = count = 0

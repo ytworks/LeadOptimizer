@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from rdkit import Chem
+from test_docking_replay import recorded_draws
 
 from leadopt.adapters import native
 from leadopt.adapters.results import read_summary
@@ -95,7 +96,8 @@ def _inspect(source, out):
         search.offsets = search.attempts.copy()
         search.cores = {}
         records = {}
-        queues = search._generate(n, {pid: parent}, False, records)
+        with recorded_draws(source):
+            queues = search._generate(n, {pid: parent}, False, records)
         candidates = [(k, records[k].candidate.mol) for k in queues[pid]]
         signature = [(k, Chem.MolToMolBlock(m)) for k, m in [(pid, parent.mol), *candidates]]
         request = native._key([digest(receptor), signature, settings])

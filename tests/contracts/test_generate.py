@@ -28,7 +28,7 @@ def test_tyk2_generation_is_deterministic_bounded_and_distinct():
     parent = Chem.SDMolSupplier(str(SDF), removeHs=False)[0]
     original = Chem.MolToMolBlock(parent)
     first = list(proposals(parent, limit=128))
-    assert RULESET_VERSION == "rdkit-local/1"
+    assert RULESET_VERSION == "rdkit-local/2"
     assert len({p.smiles for p in first}) == len(first) == 128
     assert canonical(parent) not in {p.smiles for p in first}
     assert [(p.smiles, p.site, p.attempt) for p in first] == [
@@ -155,3 +155,34 @@ def test_duplicate_origins_and_attempts_are_observable_when_nothing_is_emitted()
     assert rows == []
     assert attempts[-1] == initial[-1].attempt
     assert {smiles for smiles, _ in duplicate} == seen
+
+
+def test_small_batch_samples_side_rings_and_chain_edits_near_the_seed():
+    parent = Chem.SDMolSupplier(str(SDF))[0]
+    batch = list(proposals(parent, limit=128))
+    rings = parent.GetRingInfo().NumRings()
+    assert any(p.mol.GetRingInfo().NumRings() > rings for p in batch[:12])
+    assert any(sum(len(r) == 6 for r in p.mol.GetRingInfo().AtomRings()) >= 3 for p in batch)
+    assert any(
+        p.site.startswith("grow:") and p.mol.GetRingInfo().NumRings() == rings for p in batch
+    )
+
+
+def test_terminal_ring_edit_respects_fixed_atoms_and_filter_switches():
+    parent = Chem.MolFromSmiles("Cc1ccccc1C1CC1")
+    ring = (7, 8, 9)
+
+    def draw(fixed, enabled):
+        config = Config(
+            generation={"min_parent_tanimoto": 0.0, "local_scaffold_hop_fraction": 0.0},
+            predock_filter={"enabled": enabled},
+        )
+        return list(proposals(parent, fixed=fixed, config=config, limit=384))
+
+    enabled = draw((), True)
+    assert any(p.smiles == "Cc1ccccc1" for p in enabled)
+    biaryl = Chem.MolFromSmarts("c1ccccc1-!@a1aaaaa1")
+    assert any(p.site == "replace:6:7" and p.mol.HasSubstructMatch(biaryl) for p in enabled)
+    assert not any("Br" in p.smiles for p in enabled)
+    assert any("Br" in p.smiles for p in draw((), False))
+    assert not any(p.site == "replace:6:7" for p in draw(ring, True))
