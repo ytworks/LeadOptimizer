@@ -142,7 +142,7 @@ def _legacy_csv(path, source_hash, *, before_screening=True):
         if before_screening:
             fields.remove("predock_filtered")
             fields.remove("filter_reasons")
-        for field in ("direct_mapping_reason", "mapping_rescued"):
+        for field in ("direct_mapping_reason", "mapping_rescued", "fep_role"):
             if field in fields:
                 fields.remove(field)
         writer = csv.DictWriter(
@@ -153,6 +153,7 @@ def _legacy_csv(path, source_hash, *, before_screening=True):
             if before_screening:
                 assert row["predock_filtered"] == "0" and row["filter_reasons"] == ""
             assert not row.get("direct_mapping_reason") and row.get("mapping_rescued", "0") == "0"
+            assert not row.get("fep_role")
             if source_hash == _EARLY_PILOT and row["fep_reason"] == "shortlisted_not_run":
                 row["fep_reason"] = "not_shortlisted"
             writer.writerow(row)
@@ -242,9 +243,9 @@ def test_only_legacy_docking_replays_use_the_unscreened_checkpoint_identity():
 def test_legacy_pilot_uses_its_original_unfunded_reason(tmp_path, source_hash, expected):
     path = tmp_path / "all.csv"
     data = (
-        "proposal_id,predock_filtered,filter_reasons,fep_reason,direct_mapping_reason,mapping_rescued\n"
-        "A,0,,shortlisted_not_run,,0\n"
-        "B,0,,invalid_control,,0\n"
+        "proposal_id,predock_filtered,filter_reasons,fep_reason,direct_mapping_reason,mapping_rescued,fep_role\n"
+        "A,0,,shortlisted_not_run,,0,\n"
+        "B,0,,invalid_control,,0,\n"
     )
     path.write_text(data)
     projected = _legacy_csv(path, source_hash)

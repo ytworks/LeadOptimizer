@@ -74,8 +74,8 @@ jobs:
           RDK_USE_LEGACY_STEREO_PERCEPTION: "0"
         run: |
           .venv/bin/python -c 'from rdkit import Chem; assert not Chem.GetUseLegacyStereoPerception()'
-          .venv/bin/ruff check src tests/contracts tests/integration scripts/benchmark_*.py scripts/config_reference.py scripts/release.py
-          .venv/bin/ruff format --check src tests/contracts tests/integration scripts/benchmark_*.py scripts/config_reference.py scripts/release.py
+          .venv/bin/ruff check src tests/contracts tests/integration scripts/benchmark_*.py scripts/config_reference.py scripts/release.py scripts/verify_mapping_rescue.py
+          .venv/bin/ruff format --check src tests/contracts tests/integration scripts/benchmark_*.py scripts/config_reference.py scripts/release.py scripts/verify_mapping_rescue.py
           .venv/bin/python -m pytest -q tests/contracts tests/integration
       - name: Check legacy stereo in the FastMapper environment
         env:

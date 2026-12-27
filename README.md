@@ -74,9 +74,15 @@ cp examples/leadopt.biohop.smoke.yaml input/constraints.yaml
 事前フィルターを通過した分子だけをドッキングします。ドッキングの参照ポーズと
 昇格判定の RBFE 比較親は、すべての枝で世代開始時の親です。
 
-準備で原子対応が合わない場合は次順位の候補を試します。未解決の候補は
-`all.csv` の `fep_reason=preparation_rejected` で確認できます。別の候補で
-本計算と解析を完了しても、この未解決分があると実行全体は `partial` になります。
+BioHop で立体が未確定の変換体は既定で除外します。
+`biohop.enumerate_new_stereocenters: true` にすると、固定部の外に新しくできた
+四面体中心が 1～2 個の場合に限り、最大 4 種の異性体を個別に検査します。
+
+直接変換の原子対応が合わない場合は、不一致の辺を外し、検証済みの計算、
+ドッキング済みの候補、FastMapper が提案する仮想中間体の順で代替経路を探します。
+`mapping.intermediates: "off"` でも既存の候補を経由できます。
+残枠で経路全体を計算できない場合は次順位に進みます。準備の失敗を解消できず
+`fep_reason=preparation_rejected` が残った場合、実行全体は `partial` になります。
 本計算の件数と品質検査の合格数は `summary.json` の `generations` に記録します。
 [TYK2 の検証結果](docs/plans/2026-12-27-biohop.md#検証結果) も参照してください。
 
@@ -102,7 +108,10 @@ Uni-Dock2 が抽出できない部分芳香環（この例の `cnc` など）も
 
 明示指定時は原子種・結合・立体化学を維持し、受容体座標系でシードからの
 固定部 RMSD が上限を超えたポーズを除外します。上限は各世代でシードを基準に
-適用します。未指定の既定設定では親ごとに共通部分を判定します。
+適用します。連結した共通骨格の重原子数の下限は `docking.min_core_atoms` を
+優先し、未指定なら明示固定部の重原子数を使います。両方とも未指定の場合は
+親ごとに `max(6, ceil(親の重原子数 × 0.5))` を使います。下限不足や判定の
+時間切れはドッキングを計上する前に除外します。
 
 ## RDKit で生成する近傍
 
@@ -212,6 +221,12 @@ JSON 配列で残し、ドッキング得点と FEP の計算値は空欄とし�
 `docking_score` は検査を通ったポーズの最低値で、全ポーズ棄却時は空欄です。
 測定できなかった数値は空欄とし、理由を `docking_reason` または `fep_reason` に記録します。
 対照と仮想中間体は候補の一覧に含めません。
+生成候補の `fep_role` は評価終点なら `endpoint`、中継だけなら
+`intermediate_only` です。後者はその位置までの計算 ID と品質を表示し、
+昇格・最終選抜の対象から外します。`direct_mapping_reason` は直接辺の棄却理由、
+`mapping_rescued=1` は代替経路で親比を品質検査まで確認できたことを示します。
+改善の判定は別に行います。原子の対応差と計画経路は `mapping_diagnostics.jsonl`
+で確認できます。
 `generator`、`edit_site`、`generation_attempt` は生成元、変更部位、試行番号、
 `fep_path` は仮想中間体を含む経路です。昇格した時点の親比の根拠は
 `promotion_ddg_vs_parent` と `promotion_se_vs_parent` に残します。

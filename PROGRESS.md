@@ -17,8 +17,11 @@ seeds. Keep the generation's original parent for docking and RBFE.
 [Mapping rescue and the BioHop review](docs/plans/2026-12-27-mapping-rescue.md)
 are in progress. Archived TYK2 poses reproduce all four mismatches. All four
 now pass the fixed-pose native mapping check via two existing proposals and
-one docked FastMapper intermediate. Seven shared edges are in GPU validation.
-Both stereo modes passed 801 CPU tests with six skips.
+one docked FastMapper intermediate. Image 4bee5cd prepared seven shared
+edges with no failures or pruning. GPU production is in progress.
+Image 09805ab reproduced all paths, poses, pairs and manifest from the saved
+docking checkpoints. It passed 105 focused tests and 11 historical replay
+tests. Both local stereo modes passed 830 tests with six skips.
 
 [BioHop integration](docs/plans/2026-12-27-biohop.md) supports fixed cores,
 direct products and descendants under shared limits. Each stereo mode passed
@@ -86,6 +89,14 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Verify alternative mappings and preserve FEP roles
+
+[Mapping rescue](docs/plans/2026-12-27-mapping-rescue.md) now checks
+Kartograf before MD, tries paid prefixes and accepted poses before docking
+virtual intermediates, and records bridge-only participation separately.
+Review fixes cover core thresholds, BioHop selection, stereochemistry,
+provenance, and build integrity. The previous CSV format still replays.
 
 ### 2026-12-27 — Investigate four rejected transformations
 
