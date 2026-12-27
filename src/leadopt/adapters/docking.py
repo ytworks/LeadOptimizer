@@ -1,0 +1,300 @@
+"""Template docking with pinned ankyra APIs in its isolated GPU environment.
+
+The CLI deletes its per-ligand files. Keep them to map the actual SDF atom
+indices before launching Uni-Dock2 and to audit every pose afterwards.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import numpy as np
+from rdkit import Chem
+from rdkit.Chem import rdFMCS
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from leadopt.adapters.ankyra import PoseResult
+    from leadopt.chemistry.poses import Box
+    from leadopt.config import Config
+
+
+def _prepare() -> None:
+    """Use the same preparation and core gate as ankyra.engines.commands.run_dock."""
+    from ankyra.io.box import Box
+    from ankyra.prep.ligand import remove_error_compounds, write_sdf_files
+    from ankyra.prep.receptor import prepare_receptor
+    from ankyra.prep.template import (
+        default_min_core_atoms,
+        filter_by_common_core,
+        load_reference,
+    )
+
+    request = json.loads(Path("request.json").read_text())
+    reference = load_reference("parent.sdf", box=Box(**request["box"]))
+    threshold = request["min_core_atoms"] or default_min_core_atoms(reference)
+    with Path("candidates.csv").open(newline="") as stream:
+        inputs = [(row["ID"], row["SMILES"]) for row in csv.DictReader(stream)]
+    batch = remove_error_compounds(inputs, embed_seed=request["seed"])
+    kept, dropped = filter_by_common_core(reference, batch.prepared, min_core_atoms=threshold)
+    files = write_sdf_files(kept, Path.cwd() / "ligands")
+    report = {
+        "threshold": threshold,
+        "paths": {key: str(path) for key, path in files.paths.items()},
+        "failed": [item.to_dict() for item in [*batch.dropped, *dropped, *files.failed]],
+    }
+    if files.paths:
+        receptor = prepare_receptor(
+            request["receptor"], fmt="dms", private_outdir=Path.cwd() / "receptor"
+        )
+        report["receptor"] = str(receptor.path.resolve())
+    Path("prepared.json").write_text(json.dumps(report))
+
+
+def _launch() -> None:
+    """Keep the allocated UUID visible. Do not let automatic OOM retries spend new work."""
+    from ankyra.engines.unidock2 import (
+        UniDock2Settings,
+        build_config,
+        unidock2_binary,
+        write_config,
+        write_ligand_batch,
+    )
+
+    job = json.loads(Path("job.json").read_text())
+    paths = job["paths"]
+    mappings = job["mapping"]
+    if mappings is not None and (set(paths) != set(mappings) or not all(mappings.values())):
+        raise ValueError("Mixed automatic and explicit core mappings")
+    write_ligand_batch(Path("batch.txt"), [Path(path) for path in paths.values()])
+    Path("tmp").mkdir()
+    settings = UniDock2Settings(
+        template_docking=True, reference_sdf=job["reference"], core_atom_mapping=mappings
+    )
+    configuration = build_config(
+        receptor=Path(job["receptor"]),
+        ligand_batch=Path("batch.txt"),
+        **job["box"],
+        output_sdf=Path("poses.sdf"),
+        temp_dir=Path("tmp"),
+        settings=settings,
+        gpu_device_id=0,
+        seed=job["seed"],
+        compound_ids=list(paths),
+    )
+    write_config(Path("config.yaml"), configuration)
+    binary = unidock2_binary()
+    os.execv(binary, [binary, "docking", "-cf", str(Path("config.yaml").resolve())])
+
+
+def _heavy_indices(mol: Chem.Mol) -> list[int]:
+    return [atom.GetIdx() for atom in mol.GetAtoms() if atom.GetAtomicNum() > 1]
+
+
+def _order(original: Chem.Mol, observed: Chem.Mol) -> list[int]:
+    """Map the original heavy order into the actual full-atom SDF."""
+    from leadopt.adapters.ankyra import _identity
+
+    if observed is None or _identity(original) != _identity(observed):
+        raise ValueError("structure_mismatch")
+    match = Chem.RemoveAllHs(observed).GetSubstructMatch(original, useChirality=True)
+    if len(match) != original.GetNumAtoms():
+        raise ValueError("atom_order_mismatch")
+    heavy = _heavy_indices(observed)
+    return [heavy[i] for i in match]
+
+
+def _ordered_pose(original: Chem.Mol, observed: Chem.Mol) -> Chem.Mol:
+    order = _order(original, observed)
+    order.extend(a.GetIdx() for a in observed.GetAtoms() if a.GetAtomicNum() == 1)
+    pose = Chem.RenumberAtoms(observed, order)
+    for key in observed.GetPropNames(includePrivate=True):
+        pose.SetProp(key, observed.GetProp(key))
+    return pose
+
+
+def _signature(mol: Chem.Mol, core: tuple[int, ...]) -> str:
+    """Label the fixed subgraph in seed order, independent of the input atom order."""
+    from leadopt.chemistry.poses import fixed_core
+
+    fixed_core(mol, smarts=None, indices=list(core))
+    copy = Chem.RemoveAllHs(mol)
+    for i, index in enumerate(core, 1):
+        copy.GetAtomWithIdx(index).SetAtomMapNum(i)
+    return Chem.MolFragmentToSmiles(copy, atomsToUse=list(core), isomericSmiles=True)
+
+
+def _common(parent: Chem.Mol, child: Chem.Mol, threshold: int) -> tuple[np.ndarray, np.ndarray]:
+    mcs = rdFMCS.FindMCS([parent, child], ringMatchesRingOnly=True, timeout=10)
+    if mcs.canceled or mcs.numAtoms < threshold:
+        raise ValueError("insufficient_common_core")
+    query = Chem.MolFromSmarts(mcs.smartsString)
+    # Keep symmetry-related orderings of the same subgraph. Never fit or move the poses.
+    left, right = (
+        np.asarray(mol.GetSubstructMatches(query, uniquify=False, maxMatches=128))
+        for mol in (parent, child)
+    )
+    if not left.size or not right.size:
+        raise ValueError("unmatched_common_core")
+    return parent.GetConformer().GetPositions()[left], right
+
+
+def dock_batch(
+    work: Path,
+    *,
+    receptor: Path,
+    parent_id: str,
+    parent: Chem.Mol,
+    candidates: dict[str, Chem.Mol],
+    box: Box,
+    config: Config,
+    seed: int,
+    cores: dict[str, tuple[int, ...]],
+    run: Callable,
+    seed_pose: Chem.Mol | None = None,
+    seed_core: tuple[int, ...] = (),
+) -> dict[str, PoseResult]:
+    """Dock one parent and its children. Accepted poses follow input heavy-atom order."""
+    from fastmapper.pose import assess_pose, read_pocket
+
+    from leadopt.adapters.ankyra import PoseResult, _identity, select_poses
+    from leadopt.chemistry.poses import core_rmsd
+
+    if parent_id in candidates or not box.contains(parent):
+        raise ValueError("Duplicate control ID or parent outside the fixed docking box")
+    inputs = {parent_id: parent, **candidates}
+    molecules = {key: Chem.RemoveAllHs(mol) for key, mol in inputs.items()}
+    reference = molecules[parent_id]
+    pocket = read_pocket(receptor, reference)
+    if pocket.excluded_residues:
+        raise ValueError("Remove duplicate ligand from receptor before docking")
+    fixed = cores.get(parent_id, ())
+    gen = config.generation
+    explicit = gen.fixed_core_smarts or gen.fixed_seed_heavy_atom_indices or any(cores.values())
+    if (explicit or seed_core) and any(not cores.get(key) for key in inputs):
+        raise ValueError("Missing explicit core for parent or candidate")
+    if fixed:
+        if seed_pose is None:
+            seed_pose, seed_core = parent, fixed
+        signature = _signature(parent, fixed)
+        if not seed_core or _signature(seed_pose, seed_core) != signature:
+            raise ValueError("Parent fixed core differs from the seed")
+        pairs = list(zip(seed_core, fixed, strict=True))
+        if core_rmsd(seed_pose, parent, [pairs]) > gen.max_fixed_core_rmsd_A:
+            raise ValueError("Parent fixed core displaced from the seed")
+    work = work.resolve() / "ankyra"
+    work.mkdir(parents=True)
+    bridge = ["ankyra-python", "-I", str(Path(__file__).resolve())]
+    with Chem.SDWriter(str(work / "parent.sdf")) as writer:
+        template = Chem.Mol(parent)
+        template.SetProp("_Name", parent_id)
+        writer.SetProps([])
+        writer.write(template)
+    with (work / "candidates.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("ID", "SMILES"))
+        for key, mol in molecules.items():
+            writer.writerow((key, Chem.MolToSmiles(mol, isomericSmiles=True)))
+    request = {
+        "receptor": str(receptor.resolve()),
+        "box": {"center": box.center, "size": box.size},
+        "seed": seed,
+        "min_core_atoms": config.docking.min_core_atoms,
+    }
+    (work / "request.json").write_text(json.dumps(request))
+    run([*bridge, "prepare"], cwd=work, stage="docking_prepare", gpus=0)
+    report = json.loads((work / "prepared.json").read_text())
+    results = {item["id"]: PoseResult(None, (item["reason"],)) for item in report["failed"]}
+    if (
+        len(results) != len(report["failed"])
+        or results.keys() & report["paths"].keys()
+        or results.keys() | report["paths"].keys() != inputs.keys()
+    ):
+        raise ValueError("Incomplete or conflicting ankyra preparation inventory")
+
+    prepared, mappings, common = {}, {}, {}
+    parent_indices = _heavy_indices(parent)
+    for key, path in report["paths"].items():
+        try:
+            (mol,) = Chem.SDMolSupplier(path, removeHs=False)
+            if mol is None or not mol.HasProp("_Name") or mol.GetProp("_Name") != key:
+                raise ValueError("prepared_id_mismatch")
+            if Chem.GetFormalCharge(mol) or _identity(inputs[key]) != _identity(mol):
+                raise ValueError("structure_mismatch")
+            order = _order(molecules[key], mol)
+            if fixed:
+                if _signature(inputs[key], cores[key]) != signature:
+                    raise ValueError("fixed_core_mismatch")
+                # Uni-Dock2 maps reference SDF indices to query SDF indices, including H.
+                mappings[key] = {
+                    parent_indices[i]: order[j] for i, j in zip(fixed, cores[key], strict=True)
+                }
+            common[key] = _common(reference, molecules[key], report["threshold"])
+        except ValueError as error:
+            results[key] = PoseResult(None, (str(error),))
+            continue
+        prepared[key] = Path(path)
+
+    def validate(key, mol):
+        pose = Chem.RemoveAllHs(_ordered_pose(molecules[key], mol))
+        if not box.contains(pose):
+            return "outside_box"
+        if assess_pose(pose, pocket)["clashes"]:
+            return "receptor_clash"
+        positions = pose.GetConformer().GetPositions()
+        for bond in pose.GetBonds():
+            i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+            if np.linalg.norm(positions[i] - positions[j]) < 0.5:
+                return "coincident_bonded_atoms"
+        if fixed:
+            pairs = list(zip(seed_core, cores[key], strict=True))
+            if core_rmsd(seed_pose, pose, [pairs]) > gen.max_fixed_core_rmsd_A:
+                return "fixed_core_rmsd"
+        left, right = common[key]
+        xyz = positions[right]
+        limit = config.docking.max_parent_core_rmsd_A
+        if not any(
+            np.any(np.mean(np.sum((xyz - ref) ** 2, axis=2), axis=1) <= limit**2) for ref in left
+        ):
+            return "parent_core_rmsd"
+        return None
+
+    keys = list(prepared)
+    size = config.docking.max_candidates_per_parent
+    for start in range(0, len(keys), size):
+        chunk = keys[start : start + size]
+        folder = work / f"batch-{start:06d}"
+        folder.mkdir()
+        job = {
+            "paths": {key: str(prepared[key]) for key in chunk},
+            "mapping": {key: mappings[key] for key in chunk} if fixed else None,
+            "reference": str(work / "parent.sdf"),
+            "receptor": report["receptor"],
+            "box": request["box"],
+            "seed": seed,
+        }
+        (folder / "job.json").write_text(json.dumps(job))
+        run([*bridge, "dock"], cwd=folder, stage="docking", gpus=1)
+        selected = select_poses(
+            {key: prepared[key] for key in chunk},
+            [folder / "poses.sdf"],
+            parent_id=parent_id,
+            validate=validate,
+        )
+        for key, result in selected.items():
+            pose = result.pose
+            if pose is not None:
+                pose = replace(pose, mol=_ordered_pose(molecules[key], pose.mol))
+            results[key] = PoseResult(pose, result.reasons)
+    return {key: results[key] for key in inputs}
+
+
+if __name__ == "__main__":
+    {"prepare": _prepare, "dock": _launch}[sys.argv[1]]()
