@@ -4,8 +4,44 @@
 低分子リードを探索する開発中の CLI です。[実装計画](docs/plans/2026-12-27-lead-optimization.md)
 と [進捗](PROGRESS.md) を参照してください。
 
-現時点で使えるコマンドは `leadopt schema` です。候補生成から GPU 計算までを
-自動実行する `leadopt run` と公式イメージはまだ提供していません。
+## GPU で 1 世代を実行する
+
+Linux/amd64 の NVIDIA GPU 機で、リポジトリの [Dockerfile](docker/Dockerfile)
+から作業用イメージをビルドします。ビルドには Git と Docker BuildKit、依存先への
+ネットワーク接続が必要です。`leadopt:dev-gpu` はローカルタグです。レジストリへの
+公式リリースは準備中です。
+
+```bash
+scripts/build-docker.sh
+mkdir -p input results
+cp examples/leadopt.smoke.yaml input/constraints.yaml
+```
+
+`input/target.pdb` と同じ座標系にある中性の単一分子を `input/seed.sdf` に
+置きます。[小規模設定](examples/leadopt.smoke.yaml) は 8 GPU、最大 12 候補、
+1 世代、RBFE 最大 1 辺です。複合体と溶媒の両脚で本番設定の計算が走ります。
+GPU を使わず入力検査と小規模な生成だけを試す場合、下のコマンドから
+`--gpus all` を外して末尾に `--dry-run` を付け、別の出力先を指定してください。
+
+```bash
+docker run --rm --init --stop-timeout 210 --network=none --gpus all --shm-size=16g \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/input:/input:ro" -v "$PWD/results:/results" \
+  leadopt:dev-gpu run --protein /input/target.pdb --ligand /input/seed.sdf \
+  --config /input/constraints.yaml --out /results/run01 --json
+```
+
+標準出力に JSON 1 件、進捗は標準エラーと `events.jsonl`、各ツールの出力は
+`logs/` に記録します。終了コードは正常 0、実行障害 1、入力・環境不備 2、
+一部未解決または中断 3 です。最終候補ゼロも正常終了し得ます。
+結果の確認には `summary.json`、`final.csv`、`final.sdf` を使います。
+中断後は同じ入力・設定・イメージ・出力先で `--resume` を付けます。
+完了済みの実行では出力ハッシュを照合し、保存済みの結果を返します。
+
+通常探索では `input/constraints.yaml` を [探索設定例](examples/leadopt.example.yaml)
+に置き換えて新しい出力先で起動します。現時点の生成器は `rdkit_local` です。
+`flowr_root` と `hybrid` は重みを組み込んでいないため開始前にエラーを返します。
+配置や結合の良否は予測であり、実測活性を示すものではありません。
 
 ## YAML を検査する
 
@@ -85,4 +121,14 @@ TYK2 の 1 辺のネイティブ準備と両脚の短い動作確認までで止
 ```bash
 LEADOPT_TEST_NATIVE_TYK2=1 LEADOPT_CUFEP_SOURCE="$PWD/../cuFEP" \
 RDK_USE_LEGACY_STEREO_PERCEPTION=1 python -m pytest -q tests/integration/test_native_tyk2.py
+```
+
+Docker から実計算と解析までを確認する試験では、固定した TYK2 データの
+先頭 1 分子から実験値を除いて使います。新たに生成した分子で 1 辺を実行し、
+両脚のバックエンド、解決済み設定、CSV、解析結果とハッシュを照合します。
+
+```bash
+LEADOPT_TEST_GPU_RUN=1 LEADOPT_GPU_IMAGE=leadopt:dev-gpu \
+LEADOPT_CUFEP_SOURCE="$PWD/../cuFEP" \
+  .venv/bin/python -m pytest -q tests/integration/test_gpu_run.py
 ```

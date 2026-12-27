@@ -11,25 +11,25 @@ evaluation budget. Write all, selected and FEP-executed CSVs per generation.
 
 ## Current Status
 
-Started the [lead optimization plan](docs/plans/2026-12-27-lead-optimization.md).
-The CPU tests use the pinned RDKit 2026.09.3 stack. TYK2 descriptors and
-the final and target constraint calculations pass locally. Shared SDF
-selection and the pinned FastMapper export and reload pass CPU tests.
-The installed leadopt schema command validates the v1 YAML example.
-FastMapper's native preparation inventory is checked against reserved edges
-using simulated cuFEP systems. Native preparation, combined GPU execution
-and analysis on newly computed results have not been tested.
-The SQLite docking ledger and YAML quotas passed a 30,000-slot allocation
-test. The network fit, promotion rules and three CSV views per generation
-passed synthetic replay. All 225 local tests passed with one native GPU test
-skipped. The 39 FastMapper-related tests also passed with legacy stereo.
-Integrating generation, docking, native routing, MD admission and resume.
-Docker Desktop is available on Apple Silicon without NVIDIA devices.
-GPU verification needs a CUDA host. No image has been released.
-The SessionStart command was tested in a shell, outside Claude Code.
-The [CI workflow](.github/workflows/ci.yml) runs both checks on pull requests and pushes to main.
+The [implementation plan](docs/plans/2026-12-27-lead-optimization.md) is active.
+The run command now connects input checks, RDKit generation, template docking,
+fixed-pose mapping, native preflight, MD reservation, analysis and CSV export.
+The CPU suite passed 301 contracts, including a two-generation replay,
+a completed-run resume and the 30,000-slot allocation check. This is not a
+measurement of throughput or the number of distinct structures attainable.
+The GPU image built on Linux. Validation of one full TYK2 edge is in progress.
+FLOWR.ROOT, performance comparisons and release qualification remain open.
+No image has been published. The [CI workflow](.github/workflows/ci.yml)
+covers the development harness and CPU contracts.
 
 ## Change Log
+
+### 2026-12-27 — Exercise leadopt run with three inputs
+
+Added a [Docker integration test](tests/integration/test_gpu_run.py) to the
+[draft](https://github.com/ytworks/LeadOptimizer/pull/2). The one-edge budget
+limits cost while preserving both legs and adaptive sampling. The runtime
+reserves time to stop cuFEP and MPS before charging an edge.
 
 ### 2026-12-27 — Connect the runtime and Docker entrypoint
 
