@@ -10,17 +10,24 @@ Screen generated proposals before docking and dock only survivors. Stop
 generation at the global evaluation budget. Write all, selected and
 FEP-executed CSVs per generation, retaining every screened proposal and reason.
 When enabled, use BioIsosterHopping products as both candidates and generation
-seeds. Keep the generation's original parent for docking and RBFE.
+seeds. Preserve the generating parent for docking and comparison, and record
+the actual FEP origin if only another anchor is connected to the seed.
 
 ## Current Status
 
-[Continuous search](docs/plans/2026-12-28-continuous-search.md) is in progress.
-All three large TYK2 runs stopped at generation one without a confirmed gain.
+[Continuous search](docs/plans/2026-12-28-continuous-search.md) is complete.
 Version 2 ranks up to ten exploratory parents, scales MD limits with active
 parents and publishes recommendations separately. Version 1 keeps strict
 promotion and fixed caps. Across 89,643 archived proposals, each of the three
 trials now selects ten parents and ten recommendations, with zero confirmed
-final hits. The GPU verification is pending.
+final hits. Image e2f86e5 completed a separate five-generation, eight-GPU
+BioHop pilot with two parents per generation, ten recommendations and no
+confirmed gains. The one-edge test cap prevented routes in generations 2–4.
+Two edges ran. The first failed QC and the last was unfavorable. Resume
+preserved stdout and the ledger. Full five-generation allocation (128 edges)
+was verified only in the ledger, without starting those calculations.
+Replanning generation two with six edges found one audited two-edge route
+without new MD. Both stereo modes passed 963 tests each, with seven skips.
 
 [Preflight recovery](docs/plans/2026-12-27-preflight-helpers.md) preserves
 the priority of unused bridges and the roles of retried endpoints.
@@ -34,12 +41,8 @@ are complete. Image 4bee5cd rescued all four archived TYK2 poses through
 two existing candidates and one docked FastMapper intermediate. All seven
 distinct edges passed both legs and QC. No endpoint improved on the seed.
 The tree has no cycle check. No upstream FastMapper change was needed.
-Image 09805ab reproduced the paths, engine input hashes, original ledger
-and all historical result columns. A separate three-input run docked 24
-proposals plus one control and stopped before MD at the wall guard.
-Resume preserved the outputs. Both stereo modes passed 830 local tests
-with six skips. Docker passed 105 focused and 11 historical replay tests.
-No large run or second production network was started.
+Image 09805ab reproduced the paths, hashes, ledger and historical columns.
+A three-input run stopped at its wall budget before MD and resumed cleanly.
 
 [BioHop integration](docs/plans/2026-12-27-biohop.md) supports fixed cores,
 direct products and descendants. Trials covered fixed-core preview, four element
@@ -50,12 +53,8 @@ CPU analysis after GPU exhaustion, reconsider paths when their actual edge
 allowance grows and preserve verified outputs on early exit.
 
 The [post-review GPU test](docs/plans/2026-12-27-reviewed-gpu-smoke.md)
-completed on eight GPUs. The 7bc98cb image docked 12 TYK2 proposals and a
-control, ran one QC-passing edge and selected one off-range template. No final
-hits qualified. The rebuilt a649781 image fixed a non-root plotting cache warning.
-Both images returned identical JSON on resume and left the ledger unchanged.
-The second build also ran a fixed-core negative control. All 12 proposals were
-screened out, with no docking or MD. Read-only replay passed on both builds.
+covered one QC-passing edge, an off-range template, a fixed-core negative
+control and idempotent resume.
 
 [PR #2 fixes](docs/plans/2026-12-27-pr2-review.md) address all 21 inline findings
 against f727569. The updated CPU suite passed 684 tests per stereo mode, with
@@ -94,6 +93,12 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Verify five generations on eight GPUs
+
+The [TYK2 pilot](docs/plans/2026-12-28-continuous-search.md) completed
+all five generations even with no confirmed gains. Verified 120 proposals,
+84 accepted poses, both MD legs per edge, exported rankings and resume.
 
 ### 2026-12-28 — Honor first choices and verify ranking evidence
 

@@ -41,7 +41,11 @@ def _inputs(folder, lock):
 
 def _verify_analysis(out, pose_id):
     (analysis,) = (out / "networks").glob("*/analysis.json")
-    job = analysis.parent
+    _verify_edge(analysis.parent, pose_id)
+
+
+def _verify_edge(job, pose_id):
+    analysis = job / "analysis.json"
     run = job / "map/cufep/runs/0001"
     summary = run / "summary.json"
     checked = {"summary_sha256": hashlib.sha256(summary.read_bytes()).hexdigest()}
@@ -175,3 +179,66 @@ def test_offline_docker_three_inputs_to_analyzed_tyk2_edge(tmp_path):
     _verify_analysis(out, endpoint["pose_id"])
     # A completed calculation can fail QC or predict weaker binding.
     assert summary["n_final"] == int(endpoint["is_final"])
+
+
+@pytest.mark.skipif(
+    not os.getenv("LEADOPT_CONTINUOUS_GPU_RESULT"), reason="Needs the five-generation TYK2 result"
+)
+def test_five_generation_result_keeps_docking_parents_and_actual_fep_anchors():
+    """Read-only verification of the two-parent pilot, including empty FEP batches."""
+    from rdkit import Chem
+
+    from leadopt.chemistry.generate import canonical
+
+    out = Path(os.environ["LEADOPT_CONTINUOUS_GPU_RESULT"])
+    summary = _read(out / "summary.json")
+    assert summary["status"] == "completed" and summary["stop_reason"] == "max_generations"
+    assert summary["generations_completed"] == len(summary["generations"]) == 5
+    for name, checksum in summary["output_sha256"].items():
+        assert hashlib.sha256((out / name).read_bytes()).hexdigest() == checksum
+
+    def rows(name):
+        with (out / name).open(newline="") as stream:
+            return list(csv.DictReader(stream))
+
+    parents = {"seed"}
+    all_rows = []
+    measured = {}
+    for n, stats in enumerate(summary["generations"], 1):
+        assert stats["generation"] == n and stats["completed"]
+        assert set(stats["parent_ids"]) == parents
+        folder = f"generations/{n:04d}"
+        group = rows(f"{folder}/all.csv")
+        assert len(group) == stats["generated"] <= 24
+        assert all(row["parent_pose_id"] in parents for row in group)
+        assert all(row["docking_score"] or row["docking_reason"] for row in group)
+        assert rows(f"{folder}/selected.csv") == [r for r in group if r["selected"] == "1"]
+        fep = rows(f"{folder}/fep.csv")
+        assert fep == [r for r in group if r["fep_executed"] == "1"]
+        assert len(fep) == stats["new_edges"] <= stats["rbfe_edge_limit"] == 1
+        if fep:
+            (endpoint,) = fep
+            assert endpoint["fep_origin"] == "seed"
+            if n > 1:
+                assert endpoint["parent_pose_id"] != "seed"
+                assert not endpoint["ddg_vs_parent"] and not endpoint["se_vs_parent"]
+            measured[n] = endpoint["pose_id"]
+        selected = [r for r in group if r["is_template"] == "1"]
+        assert all(r["control_score"] and r["docking_score"] for r in selected)
+        parents = {r["pose_id"] for r in selected}
+        assert len(parents) == stats["templates"] == 2
+        all_rows.extend(group)
+    assert all_rows == rows("compounds.csv")
+    assert len(measured) == summary["budget_used"]["rbfe_edges"] == len(rows("edges.csv"))
+    assert 1 in measured and max(measured) > 1
+    for generation, pose_id in measured.items():
+        (analysis,) = (out / "networks").glob(f"g{generation:04d}-*/analysis.json")
+        _verify_edge(analysis.parent, pose_id)
+    ranked = rows("recommended.csv")
+    assert len(ranked) == summary["n_recommended"] == 10
+    assert len(rows("final.csv")) == summary["n_final"] == 0 and summary["best"] is None
+    assert ranked[0]["pose_id"] == summary["best_recommended"]["pose_id"]
+    poses = Chem.SDMolSupplier(str(out / "recommended.sdf"), removeHs=False)
+    for row, mol in zip(ranked, poses, strict=True):
+        assert mol.GetProp("pose_id") == row["pose_id"]
+        assert canonical(mol) == row["smiles"]

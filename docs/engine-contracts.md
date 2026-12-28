@@ -33,6 +33,7 @@ FastMapper、cuFEP の各 HEAD に差分はなかった。下記の組合せで�
 | `4bee5cdb9f470df5b69782ab6699de15fc6adc02` | `d698aebe2d7cc8dd5899938f8ca71f55a4a11e4bd88e5efa3eff92c0e9e2318e` | 保存した 6 ポーズと仮想中間体で 7 辺のネイティブ準備・両脚・解析 |
 | `09805ab6b921c47f25b7fa001b3c431e08244f9f` | `c8bff26b74d07037e76539e572673198eae20536d4c63479aa84d891dc0652aa` | 再計画、入力ハッシュと計算後の全候補列の再照合 |
 | `9d853210e1c968d549824ad166a0e49697706256` | `e282f8f98d048d2d08f8a69dec5d6973a800a489a0a99b431ad7172ea0001509` | 再計画・解析再開の修正後に保存済み 7 辺を再生して照合 |
+| `e2f86e55f48732b5a62d912da5e76535605fe653` | `df0be1b79469dd56a70e864fd24314d2601129471f0e26d5b241d0cc8ada0262` | [v2 の 5 世代試験](plans/2026-12-28-continuous-search.md)。8 GPU で 2 辺の両脚を実行し推薦・親更新・再開を確認 |
 
 BioIsosterHopping を含む生成・物性評価は RDKit 2026.09.3、ankyra は RDKit 2026.09.2、
 FastMapper のネイティブ準備と cuFEP は RDKit 2026.03.1、OpenMM 8.6.1。
