@@ -165,3 +165,60 @@ def test_offline_boltz2_screening_to_analyzed_tyk2_edge(tmp_path):
     before = {p: _digest(p) for p in files}
     assert invoke("--resume") == stdout
     assert {p: _digest(p) for p in files} == before
+
+
+@pytest.mark.skipif(
+    os.getenv("LEADOPT_TEST_BOLTZ_RESAMPLE") != "1",
+    reason="Requires an opt-in GPU run through the screening launcher",
+)
+def test_two_generations_resample_after_ineligible_mappings(tmp_path):
+    """Exercise the launcher, unmeasured parents and the two independent ranking passes."""
+    inputs = tmp_path / "input"
+    _inputs(inputs, _read(ROOT / "docker/dependencies.lock.json"))
+    cfg = yaml.safe_load((ROOT / "examples/leadopt.boltz2.smoke.yaml").read_text())
+    cfg["search"].update(
+        max_generations=2, parents_per_generation=1, max_resamples_without_promotion=1
+    )
+    cfg["generation"].update(proposals_per_generation=64, proposals_per_parent=64)
+    cfg["boltz2"]["candidates_per_parent"] = 4
+    cfg["docking"]["shortlist_per_parent"] = 2
+    # Keep real docking, prediction and mapping, with a strict negative control
+    # for MD. The separate production test above must still complete both legs.
+    cfg["mapping"] = {"hard_quality": 1.0, "intermediates": "off"}
+    cfg["resources"].update(gpu_count=4, boltz2_gpu_limit=4, rbfe_gpu_limit=4)
+    config = inputs / "constraints.yaml"
+    config.write_text(yaml.safe_dump(cfg))
+    out = Path(os.getenv("LEADOPT_RESAMPLE_RESULT") or tmp_path / "run02").resolve()
+    assert not out.exists() or not any(out.iterdir())
+    command = [
+        ROOT / "scripts/run-screening.sh",
+        inputs / "target.pdb",
+        inputs / "seed.sdf",
+        config,
+        out,
+    ]
+    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    assert result.returncode == 0, (result.stdout, result.stderr[-4000:])
+    summary = json.loads(result.stdout)
+    assert summary == _read(out / "summary.json")
+    assert summary["status"] == "completed" and summary["generations_completed"] == 2
+    assert summary["budget_used"]["rbfe_edges"] == 0
+    events = [json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()]
+    assert sum(e["stage"] == "boltz2_msa" and e.get("status") == "completed" for e in events) == 1
+    ranked = [e for e in events if e["stage"] == "boltz2_ranked"]
+    assert [(e["generation"], e["resample"]) for e in ranked] == [
+        (1, False),
+        (1, True),
+        (2, False),
+        (2, True),
+    ]
+    parent = "seed"
+    for n in (1, 2):
+        rows = _rows(out / f"generations/{n:04d}/all.csv")
+        assert {r["parent_pose_id"] for r in rows} == {parent}
+        for wave in (0, 1):
+            scored = [r for r in rows if f"-r{wave}-" in r["batch_id"] and r["boltz2_rank"]]
+            scored.sort(key=lambda r: (float(r["boltz2_affinity"]), int(r["docking_rank"])))
+            assert [int(r["boltz2_rank"]) for r in scored] == [1, 2, 3, 4]
+            assert [r["boltz2_reason"] for r in scored[2:]] == ["outside_shortlist"] * 2
+        (parent,) = [r["pose_id"] for r in rows if r["is_template"] == "1"]

@@ -18,8 +18,9 @@ the actual FEP origin if only another anchor is connected to the seed.
 [Boltz-2 screening](docs/plans/2026-12-28-boltz2-screening.md) is in progress.
 Use local MSAs and rank 24 shortlisted poses per parent to send up to 12 to
 mapping. Preserve exploratory selection and require RBFE for final hits.
-Both stereo modes passed 1,118 tests with 13 skips each. The GPU image
-and the two local databases are being provisioned for TYK2 verification.
+Both stereo modes passed 1,118 tests. Image 4038bba ran offline TYK2
+predictions on one and two GPUs with a small local MSA. Full database
+screening and production RBFE verification are pending.
 
 [Seed-relative ranking](docs/plans/2026-12-28-seed-ranking.md) keeps the
 generating parent's direction and ranks measured candidates within each tier

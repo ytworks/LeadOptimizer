@@ -85,3 +85,13 @@ LEADOPT_TEST_BOLTZ_GPU=1 python3 -m pytest -q tests/integration/test_boltz_gpu.p
 空の出力先に実行し、24 件の予測、上位 12 件から 1 辺の両脚と解析、
 完了後の再開で出力と台帳が変わらないことを検査します。
 `LEADOPT_BOLTZ_RESULT` だけを設定した場合は、保存済み結果を再検査します。
+
+再生成の試験には、同じ専用イメージと入力元を指定した状態で次を実行します。
+4 GPU で 2 世代を探索し、各世代の初回と再生成でそれぞれ 4 件を予測して
+2 件を選びます。マッピング品質の下限を 1.0 に上げ、FEP に進めない場合にも
+次世代の親を選べること、MSA 検索が 1 回で済むことを検査します。
+
+```bash
+LEADOPT_TEST_BOLTZ_RESAMPLE=1 LEADOPT_RESAMPLE_RESULT="$PWD/results/tyk2-resample" \
+  python3 -m pytest -q tests/integration/test_boltz_gpu.py -k resample
+```
