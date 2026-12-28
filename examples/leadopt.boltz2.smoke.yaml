@@ -1,0 +1,29 @@
+# TYK2 の 1 世代で 24 件を実推論し、上位 12 件から最大 1 辺を両脚で検証する。
+schema_version: 2
+seed: 42
+search:
+  max_generations: 1
+  max_resamples_without_promotion: 0
+generation:
+  proposals_per_generation: 128
+  proposals_per_parent: 128
+  max_attempts_per_parent: 4096
+docking:
+  max_candidates_per_parent: 128
+  shortlist_per_parent: 12
+boltz2:
+  enabled: true
+  candidates_per_parent: 24
+  msa_database_dir: /data/colabfold
+rbfe:
+  max_new_endpoints_per_generation: 1
+  reserved_repair_edges_per_generation: 0
+budget:
+  max_docking_evaluations: 160
+  max_rbfe_edges_per_generation: 1
+  max_rbfe_edges_total: 1
+resources:
+  gpu_count: 8
+  docking_gpu_limit: 2
+  boltz2_gpu_limit: 8
+  rbfe_gpu_limit: 8
