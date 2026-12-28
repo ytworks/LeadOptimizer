@@ -5,9 +5,12 @@ if (( $# < 4 )); then
   echo "Usage: $0 protein.pdb seed.sdf config.yaml results [--dry-run] [--resume] [--analysis-extra-hours N]" >&2
   exit 2
 fi
-root=$(cd "$(dirname "$0")/.." && pwd)
-revision=$(git -C "$root" rev-parse --short=12 HEAD)
-image=${LEADOPT_GPU_IMAGE:-leadopt:screening-$revision}
+image=${LEADOPT_GPU_IMAGE:-}
+if [[ -z $image ]]; then
+  root=$(cd "$(dirname "$0")/.." && pwd)
+  revision=$(git -C "$root" rev-parse --short=12 HEAD)
+  image=leadopt:screening-$revision
+fi
 for file in "$1" "$2" "$3"; do
   if [[ ! -f $file ]]; then
     echo "Missing input file $file" >&2
@@ -47,12 +50,23 @@ if [[ $cpu_only == false ]]; then
   mount=$(docker run "${offline[@]}" --entrypoint /opt/leadopt/env/bin/python "$image" -I -c '
 from leadopt.config import load_config
 from pathlib import Path
-cfg = load_config(Path("/input/constraints.yaml"))
+try:
+    cfg = load_config(Path("/input/constraints.yaml"))
+except (OSError, ValueError, ImportError) as exc:
+    from leadopt.cli import report_error
+    raise SystemExit(report_error("run", exc, compact=True))
 if cfg.boltz2.enabled:
     path = cfg.boltz2.msa_database_dir
     if not path.isprintable():
         raise SystemExit(2)
-    print(Path(path))')
+    print(Path(path))') || {
+    code=$?
+    # A config error printed its JSON into the substitution. Preserve Docker errors too.
+    if [[ -n $mount ]]; then
+      printf '%s\n' "$mount"
+    fi
+    exit "$code"
+  }
 fi
 if [[ -n $mount ]]; then
   volume=${LEADOPT_DB_VOLUME:-leadopt-colabfold-v1}
@@ -63,7 +77,7 @@ if [[ -n $mount ]]; then
   # Reject Docker volume syntax, path traversal and shadowing the application or inputs.
   if [[ $mount != /* || $mount == *:* || $mount == *[[:cntrl:]]* ||
         $mount/ == *//* || $mount/ == */../* || $mount/ == */./* ||
-        $mount/ =~ ^/(input|results|opt|usr|proc|sys|dev|etc|bin|sbin|lib|lib64|work|home|root|run|var)/ ]]; then
+        $mount/ =~ ^/(input|results|opt|usr|proc|sys|dev|etc|bin|sbin|lib|lib64|work|home|root|run|var|tmp)/ ]]; then
     echo 'Invalid container database directory' >&2
     exit 2
   fi

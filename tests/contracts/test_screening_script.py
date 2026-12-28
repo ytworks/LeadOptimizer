@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from leadopt.cli import main
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -40,6 +42,13 @@ if args[:2] == ["image", "inspect"]:
     sys.exit(int(os.environ["BUILD"]))
 if args[0] == "run" and "-c" in args:
     if "/input/constraints.yaml" in args[-1]:
+        if os.environ.get("PREFLIGHT_ERROR"):
+            print("docker could not start the image", file=sys.stderr)
+            sys.exit(125)
+        if os.path.getsize("settings.yaml"):
+            # Exercise the launcher's actual Python preflight against the local fixture.
+            code = args[-1].replace("/input/constraints.yaml", "settings.yaml")
+            os.execv(sys.executable, [sys.executable, "-c", code])
         print(os.environ["MOUNT"])
     else:
         sys.exit(int(os.environ["PROBE"]))
@@ -50,6 +59,8 @@ if "--protein" in args:
     docker.chmod(0o755)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
+    monkeypatch.delenv("PREFLIGHT_ERROR", raising=False)
     monkeypatch.delenv("LEADOPT_GPU_IMAGE", raising=False)
     monkeypatch.delenv("BASE_IMAGE", raising=False)
     monkeypatch.setenv("LEADOPT_DB_VOLUME", "screening-db")
@@ -66,9 +77,46 @@ if "--protein" in args:
             capture_output=True,
         )
         calls = Path("calls.jsonl")
-        return result, [json.loads(s) for s in calls.read_text().splitlines()]
+        lines = calls.read_text().splitlines() if calls.exists() else []
+        return result, [json.loads(s) for s in lines]
 
     return invoke
+
+
+@pytest.mark.parametrize(
+    "yaml",
+    ["seed: [", "schema_version: 2\nboltz2: {enabled: true, candidates_per_parent: 1}\n"],
+)
+def test_invalid_config_returns_the_run_cli_error_before_gpu_or_setup(launch, capsys, yaml):
+    Path("settings.yaml").write_text(yaml)
+    args = ["run", "--protein", "target.pdb", "--ligand", "seed.sdf", "--out", "results"]
+    assert main([*args, "--config", "settings.yaml", "--json"]) == 2
+    expected = capsys.readouterr().out
+    assert json.loads(expected)["status"] == "invalid_input"
+    result, calls = launch()
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == expected and "Traceback" not in result.stderr
+    (preflight,) = [args for args in calls if args[0] == "run"]
+    assert "--network=none" in preflight and "--gpus" not in preflight
+    assert not any(args[0] == "volume" or "--protein" in args for args in calls)
+
+
+def test_docker_preflight_failure_is_not_an_input_error(launch, monkeypatch):
+    monkeypatch.setenv("PREFLIGHT_ERROR", "1")
+    result, calls = launch()
+    assert result.returncode == 125 and result.stdout == ""
+    assert "docker could not start the image" in result.stderr
+    assert not any(args[0] == "volume" or "--protein" in args for args in calls)
+
+
+def test_explicit_local_image_does_not_require_a_git_checkout(launch, monkeypatch):
+    Path("bin/git").write_text("#!/bin/sh\nexit 128\n")
+    monkeypatch.setenv("LEADOPT_GPU_IMAGE", "local:verified")
+    result, calls = launch()
+    assert result.returncode == 0, result.stderr
+    assert calls[0] == ["image", "inspect", "local:verified"]
+    assert not any(args[0] == "build" for args in calls)
+    assert "local:verified" in calls[-1]
 
 
 @pytest.mark.parametrize(
@@ -137,7 +185,17 @@ def test_failed_probe_does_not_trigger_network_access_or_screening(launch):
 
 @pytest.mark.parametrize(
     "mount",
-    ["/", "/input", "/data/../results", "/results/run01", "/opt/leadopt", "/db:rw", "/db\nx"],
+    [
+        "/",
+        "/input",
+        "/data/../results",
+        "/results/run01",
+        "/opt/leadopt",
+        "/db:rw",
+        "/db\nx",
+        "/tmp",
+        "/tmp/leadopt-cache",
+    ],
 )
 def test_unsafe_database_mount_is_rejected_before_provisioning(launch, mount):
     result, calls = launch(mount=mount)
