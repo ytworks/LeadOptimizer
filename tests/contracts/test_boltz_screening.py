@@ -58,6 +58,8 @@ class Worker:
                 "confidence_score": 0.75,
                 **results[name],
             }
+            if "rejected" in results[name]:
+                row = {**job, **results[name]}
             (cwd / "results" / f"{name}.json").write_text(json.dumps(row))
         if error:
             raise error
@@ -157,6 +159,59 @@ def test_worker_failure_retries_only_unfinished_jobs_and_replays_frozen_failures
     assert worker.calls == [["a", "b", "c"], ["b", "c"]]
 
 
+def test_rejection_survives_pending_wave_and_resume_retries_only_missing_results(args):
+    queues = {"seed": ["a", "b"]}
+    worker = args["runtime"]
+    worker.batches = [
+        ({"a": {"rejected": "standardization_changed"}}, None),
+        ({}, None),
+        ({"b": {}}, None),
+    ]
+    rows = _records(queues)
+    with pytest.raises(PendingExecution):
+        boltz.screen(queues, rows, **args)
+    assert rows["a"].boltz2_reason == "standardization_changed"
+    assert rows["b"].boltz2_reason == "prediction_failed"
+    resumed = _records(queues)
+    assert boltz.screen(queues, resumed, **args) == {"seed": ["b"]}
+    assert resumed["a"].boltz2_reason == "standardization_changed"
+    assert worker.calls == [["a", "b"], ["b"], ["b"]]
+
+
+def test_frozen_wave_distinguishes_rejection_from_missing_prediction(args):
+    queues = {"p": ["a"], "q": ["b", "c"]}
+    worker = args["runtime"]
+    worker.batches = [({"a": {"rejected": "standardization_changed"}, "b": {}}, None), ({}, None)]
+    rows = _records(queues)
+    expected = {"p": [], "q": ["b"]}
+    assert boltz.screen(queues, rows, **args) == expected
+    assert worker.calls == [["a", "b", "c"], ["c"]]
+    worker.replaying = True
+    replay = _records(queues)
+    assert boltz.screen(queues, replay, **args) == expected
+    assert replay["a"].boltz2_reason == "standardization_changed"
+    assert replay["c"].boltz2_reason == "prediction_failed"
+    with closing(sqlite3.connect(args["db"].path)) as db, db:
+        db.execute("DELETE FROM checkpoints WHERE id = 'boltz2-score-a'")
+    with pytest.raises(ValueError, match="Missing or unexpected"):
+        boltz.screen(queues, _records(queues), **args)
+
+
+def test_all_rejections_freeze_empty_parent_queues_without_retries(args):
+    queues = {"p": ["a"], "q": ["b"]}
+    worker = args["runtime"]
+    worker.batches = [({name: {"rejected": "standardization_changed"} for name in "ab"}, None)]
+    for replaying in (False, True):
+        worker.replaying = replaying
+        rows = _records(queues)
+        assert boltz.screen(queues, rows, **args) == {"p": [], "q": []}
+        for row in rows.values():
+            assert row.boltz2_rank is None and row.boltz2_affinity is None
+            assert row.boltz2_reason == "standardization_changed"
+            assert row.fep_reason == "boltz2_failed"
+    assert worker.calls == [["a", "b"]]
+
+
 @pytest.mark.parametrize(
     "invalid",
     [
@@ -166,6 +221,16 @@ def test_worker_failure_retries_only_unfinished_jobs_and_replays_frozen_failures
         {"confidence_score": float("inf")},
         {"ligand_iptm": False},
         {"affinity_probability_binary": -0.01},
+        {"rejected": "standardization_changed", "id": "other"},
+        {"rejected": "standardization_changed", "smiles": "CCO"},
+        {"rejected": "other"},
+        {
+            "rejected": "standardization_changed",
+            "affinity_pred_value": 0,
+            "affinity_probability_binary": 0.9,
+            "ligand_iptm": 0.56,
+            "confidence_score": 0.75,
+        },
     ],
 )
 def test_invalid_predictions_do_not_enter_fep_even_if_the_worker_exits_zero(args, invalid):

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from leadopt.adapters import boltz_database
 from leadopt.adapters.boltz_msa import prepare_msa
-from leadopt.adapters.boltz_worker import ASSETS, VERSION
+from leadopt.adapters.boltz_worker import ASSETS, STANDARDIZATION_CHANGED, VERSION
 from leadopt.chemistry.generate import canonical
 from leadopt.config import Config
 from leadopt.generation_csv import GenerationRecord
@@ -42,8 +42,15 @@ def diagnose(runtime):
     return {**report, "msa_database": key(metadata)}
 
 
-def _scores(job, output):
-    if not isinstance(output, dict) or any(output.get(k) != v for k, v in job.items()):
+def _outcome(job, output):
+    """Only an exact, candidate-bound rejection is final without a prediction."""
+    if output == {**job, "rejected": STANDARDIZATION_CHANGED}:
+        return {"boltz2_reason": STANDARDIZATION_CHANGED, "fep_reason": "boltz2_failed"}
+    if (
+        not isinstance(output, dict)
+        or "rejected" in output
+        or any(output.get(k) != v for k, v in job.items())
+    ):
         raise ValueError("Boltz-2 result does not match the candidate")
     scores = {}
     for source, target in _FIELDS.items():
@@ -53,7 +60,7 @@ def _scores(job, output):
         if source != "affinity_pred_value" and not 0 <= value <= 1:
             raise ValueError(f"Invalid {source} range")
         scores[target] = value
-    return scores
+    return {**scores, "boltz2_reason": "awaiting_rank"}
 
 
 def _collect(work, pending, records, db, identity):
@@ -63,12 +70,12 @@ def _collect(work, pending, records, db, identity):
             continue
         try:
             result = json.loads(path.read_bytes())
-            values = _scores(job, result)
+            values = _outcome(job, result)
         except (ValueError, OverflowError):
             records[name] = replace(records[name], boltz2_reason="invalid_result")
             continue
         db.put("boltz2-score-" + name, identity, result)
-        records[name] = replace(records[name], **values, boltz2_reason="awaiting_rank")
+        records[name] = replace(records[name], **values)
         del pending[name]
 
 
@@ -108,9 +115,7 @@ def screen(
         if saved is None:
             pending[name] = job
         else:
-            records[name] = replace(
-                records[name], **_scores(job, saved), boltz2_reason="awaiting_rank"
-            )
+            records[name] = replace(records[name], **_outcome(job, saved))
     if frozen is None:
         if runtime.replaying or runtime.analysis_only:
             raise ValueError("Missing Boltz-2 ranking on replay")
@@ -143,20 +148,33 @@ def screen(
                 finally:
                     # A stopped GPU worker can leave complete results on the other devices.
                     _collect(work, pending, records, db, identity)
-        failures = {
+        transient = {
             n: "invalid_result"
             if records[n].boltz2_reason == "invalid_result"
             else "prediction_failed"
             for n in pending
         }
     else:
-        failures = frozen["failures"]
-        if set(pending) != set(failures):
-            raise ValueError("Missing or unexpected Boltz-2 results on replay")
+        # Rejections require an individual checkpoint. Only unresolved jobs have none.
+        transient = {
+            n: reason
+            for n, reason in frozen["failures"].items()
+            if reason in ("invalid_result", "prediction_failed")
+        }
 
-    for name, reason in failures.items():
+    rejected = {
+        n: STANDARDIZATION_CHANGED
+        for n in jobs
+        if records[n].boltz2_reason == STANDARDIZATION_CHANGED
+    }
+    failures = rejected | transient
+    if frozen is not None and (
+        transient.keys() != pending.keys() or failures != frozen["failures"]
+    ):
+        raise ValueError("Missing or unexpected Boltz-2 results on replay")
+    for name, reason in transient.items():
         records[name] = replace(records[name], boltz2_reason=reason, fep_reason="boltz2_failed")
-    if len(failures) == len(jobs):
+    if pending and len(failures) == len(jobs):
         raise PendingExecution("No Boltz-2 predictions succeeded. Check logs and resume.")
     ordered = {}
     limit = config.docking.shortlist_per_parent
