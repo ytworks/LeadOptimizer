@@ -115,6 +115,34 @@ def test_no_cpu_analysis_replay_can_launch_a_missing_msa(args):
         prepare_msa(**args, runtime=run)
 
 
+@pytest.mark.parametrize("mode", ["analysis_only", "replaying"])
+def test_verified_msa_replay_without_database_still_checks_saved_files(args, mode):
+    expected = prepare_msa(**args, runtime=_search())
+    manifest = Path(args["config"].boltz2.msa_database_dir) / "LEADOPT_DB.json"
+    manifest.unlink()
+
+    def run(*args, **kwargs):
+        pytest.fail("Replay launched an MSA search")
+
+    setattr(run, mode, True)
+    assert prepare_msa(**args, runtime=run) == expected
+    with pytest.raises(FileNotFoundError):
+        prepare_msa(**args, runtime=pytest.fail)
+    Path(expected["proteins"][0]["msa"]).write_text(">101\nAH\n>hit\nTT\n")
+    with pytest.raises(ValueError, match="Changed"):
+        prepare_msa(**args, runtime=run)
+
+
+def test_replay_rejects_a_changed_database_when_mounted(args):
+    prepare_msa(**args, runtime=_search())
+    manifest = Path(args["config"].boltz2.msa_database_dir) / "LEADOPT_DB.json"
+    manifest.write_text('{"revision":"changed"}')
+    run = _search()
+    run.replaying = True
+    with pytest.raises(ValueError, match="Stale|Changed"):
+        prepare_msa(**args, runtime=run)
+
+
 def test_verified_msa_can_replay_on_a_smaller_cpuset(args, monkeypatch):
     args["config"].resources.cpu_workers = "auto"
     monkeypatch.setattr("leadopt.workers.available_cpus", lambda: 2)

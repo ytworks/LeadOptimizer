@@ -143,7 +143,6 @@ def prepare_msa(*, receptor: Path, out: Path, config: Config, db: State, runtime
     """Share verified per-sequence files across candidates, generations and resume."""
     database = Path(config.boltz2.msa_database_dir).resolve()
     manifest = database / "LEADOPT_DB.json"
-    identity = key(json.loads(manifest.read_text()))
     source = digest(receptor)
     template, sequences = _template(receptor)
     folder = out.resolve() / "boltz2" / "msa"
@@ -155,11 +154,18 @@ def prepare_msa(*, receptor: Path, out: Path, config: Config, db: State, runtime
     if len(unique) > 1:
         options.append("--af3-json")
     # An auto CPU budget may resolve to a different cpuset during CPU-only replay.
-    request = [source, sequences, identity, options, config.resources.cpu_workers]
+    request = [source, sequences, options, config.resources.cpu_workers]
     saved = db.get("boltz2-msa", request)
+    replay = getattr(runtime, "analysis_only", None) or getattr(runtime, "replaying", False)
+    if replay and saved is None:
+        raise ValueError("Missing verified MSA on replay")
+    # Keep the database identity in the verified checkpoint. A CPU recovery
+    # can replay its frozen rankings without mounting the search databases.
+    if replay and not manifest.exists():
+        identity = saved["database"]
+    else:
+        identity = key(json.loads(manifest.read_text()))
     if saved is None:
-        if getattr(runtime, "analysis_only", None) or getattr(runtime, "replaying", False):
-            raise ValueError("Missing verified MSA on replay")
         folder.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=folder) as tmp:
             work = Path(tmp)
@@ -185,16 +191,19 @@ def prepare_msa(*, receptor: Path, out: Path, config: Config, db: State, runtime
             (work / pdb.name).write_text(template)
             for target in (pdb, *paths.values()):
                 (work / target.name).replace(target)
-    hashes = {p.name: digest(p) for p in (pdb, *paths.values())}
+    checkpoint = {
+        "database": identity,
+        "files": {p.name: digest(p) for p in (pdb, *paths.values())},
+    }
     if saved is None:
-        db.put("boltz2-msa", request, hashes)
-    elif saved != hashes:
-        raise ValueError("Changed Boltz-2 template or MSA on resume")
+        db.put("boltz2-msa", request, checkpoint)
+    elif saved != checkpoint:
+        raise ValueError("Changed Boltz-2 template, MSA or database on resume")
     return {
         "template": str(pdb),
         "proteins": [
             {"id": chain, "sequence": seq, "msa": str(paths[seq])}
             for chain, seq in sequences.items()
         ],
-        "fingerprint": key([request, hashes]),
+        "fingerprint": key([request, checkpoint]),
     }
