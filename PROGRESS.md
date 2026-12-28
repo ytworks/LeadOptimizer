@@ -21,7 +21,9 @@ mapping. Preserve exploratory selection and require RBFE for final hits.
 Both stereo modes passed 1,118 tests. Image 4038bba ran offline TYK2
 predictions on one and two GPUs with a small local MSA. The full local
 databases produced a shared MSA in 26.6 minutes. All 24 predictions on
-eight GPUs succeeded and 12 advanced. Production RBFE is in progress.
+eight GPUs succeeded and 12 advanced. One production edge passed both
+legs and QC. The compound missed the fraction_csp3 condition. Resume
+preserved stdout, the ledger and reports. Two-generation testing is pending.
 
 [Seed-relative ranking](docs/plans/2026-12-28-seed-ranking.md) keeps the
 generating parent's direction and ranks measured candidates within each tier

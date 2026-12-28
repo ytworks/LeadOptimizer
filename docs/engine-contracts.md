@@ -23,6 +23,7 @@ FastMapper、cuFEP の各 HEAD に差分はなかった。下記の組合せで�
 
 | 対象 | SHA-256 | 確認範囲 |
 |---|---|---|
+| [4038bba の Boltz-2 専用イメージ](plans/2026-12-28-boltz2-screening.md) | `2859f191e9860315bc2301e8e069efff4130efe8a8dc0d2cead938896a7592fc` | TYK2 のローカル MSA、8 GPU で 24 件の評価、上位 12 件から RBFE 1 辺の両脚・解析と完了後の再開 |
 | ankyra GPU ベース | `276b1b295179a96cc494d8a6c634ea96306e29d41d42f9c801454952d7a85400` | Dockerfile 内で固定した取得用 digest |
 | cuFEP ベース（初回） | `0579bc22a694190c936bd93a2fa21a9bd29122bd5bd0b46f5538a48b8275570e` | ビルドスクリプトで CUDA と micromamba の版を固定したローカルビルド |
 | cuFEP ベース（再ビルド） | `ac633629b6797367e42811d49689993836ac795d6b1f053762268f9c913eebed` | `e1a9de0` のビルド時に記録したローカル ID |
