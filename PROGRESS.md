@@ -12,19 +12,21 @@ FEP-executed CSVs per generation, retaining every screened proposal and reason.
 When enabled, use BioIsosterHopping products as both candidates and generation
 seeds. Preserve the generating parent for docking and comparison, and record
 the actual FEP origin if only another anchor is connected to the seed.
+In standard v2 examples, use Boltz-2 with a local MSA to prioritize FEP
+without changing the rules for exploratory parents or final hits.
 
 ## Current Status
 
-[Boltz-2 screening](docs/plans/2026-12-28-boltz2-screening.md) is in progress.
-Use local MSAs and rank 24 shortlisted poses per parent to send up to 12 to
-mapping. Preserve exploratory selection and require RBFE for final hits.
+[Boltz-2 screening](docs/plans/2026-12-28-boltz2-screening.md) is complete.
 Both stereo modes passed 1,118 tests. Image 4038bba ran offline TYK2
 predictions on one and two GPUs with a small local MSA. The full local
 databases produced a shared MSA in 26.6 minutes. All 24 predictions on
 eight GPUs succeeded and 12 advanced. One production edge passed both
 legs and QC. The compound missed the fraction_csp3 condition. Resume
-preserved stdout, the ledger and reports. The two-generation GPU test
-simulates an unavailable mapping since hard_quality permits direct routes.
+preserved stdout, the ledger and reports. A four-GPU test with simulated
+unavailable mapping ran 16 predictions over two generations, with one
+MSA and a separate resample in each generation. Multi-generation MD and
+the combined FLOWR.ROOT image remain untested with this screening step.
 
 [Seed-relative ranking](docs/plans/2026-12-28-seed-ranking.md) keeps the
 generating parent's direction and ranks measured candidates within each tier
@@ -95,6 +97,13 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Verify Boltz-2 screening on TYK2
+
+[PR #3](https://github.com/ytworks/LeadOptimizer/pull/3) adds automatic
+local database setup, offline predictions and checkpointed selection.
+Five of the 12 FEP candidates changed after prediction. One production
+edge completed and the separate resampling test kept unmeasured parents.
 
 ### 2026-12-28 — Start automated post-docking screening
 
