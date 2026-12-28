@@ -15,6 +15,10 @@ the actual FEP origin if only another anchor is connected to the seed.
 
 ## Current Status
 
+[Seed-relative ranking](docs/plans/2026-12-28-seed-ranking.md) is in progress.
+Separate directional tiers from the common binding rank, lengthen v2's default
+stopping window and preserve both comparisons at template selection.
+
 [Continuous search review](docs/plans/2026-12-28-continuous-review.md) fixed
 seed-based ranking for disconnected parents, unused FEP capacity and legacy
 configuration checks. Image 0650502 passed 277 offline tests. Reranking
@@ -90,6 +94,11 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Reproduce ranking across unequal parents
+
+The [selection review](docs/plans/2026-12-28-seed-ranking.md) identified
+inconsistent reference points, early stopping and ambiguous evidence flags.
 
 ### 2026-12-28 — Verify ranking evidence and deferred routes
 
