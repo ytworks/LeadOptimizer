@@ -18,7 +18,7 @@ without changing the rules for exploratory parents or final hits.
 ## Current Status
 
 [Boltz-2 review fixes](docs/plans/2026-12-28-boltz2-review.md) are in progress.
-CPU and GPU validation of these changes is pending. In the original
+Both stereo modes passed 1,167 tests. New GPU validation is pending. In the original
 [screening run](docs/plans/2026-12-28-boltz2-screening.md), all 24 predictions on
 eight GPUs succeeded and 12 advanced. One production edge passed both
 legs and QC. The compound missed the fraction_csp3 condition. Resume
@@ -96,6 +96,13 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Verify the eight review fixes on CPU
+
+The [review fixes](docs/plans/2026-12-28-boltz2-review.md) passed both
+stereo modes and Ruff. The revised checks also accepted both stored TYK2
+runs. A separate GPU test now simulates permanent rejections over two
+generations and checks resume.
 
 ### 2026-12-28 — Address Boltz-2 review findings
 

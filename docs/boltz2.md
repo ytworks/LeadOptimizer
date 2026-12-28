@@ -23,6 +23,8 @@ GPU が少ない場合は `resources.gpu_count` と各段階の GPU 上限を使
    初回の空き容量検査は DB 用に 940 GB を要求します。イメージと結果用の空きも
    確保してください。CPU での一括検索には [ColabFold の推奨構成](https://github.com/sokrypton/ColabFold#generating-msas-for-large-scale-structurecomplex-predictions)
    を参照してください。初回取得で中断した場合は同じコマンドで検査済み部分を再利用できます。
+   通信の一時障害と HTTP 429・5xx は再試行します。取得や展開に失敗すると
+   並行取得を中断し、展開が完了したアーカイブの一時ファイルを削除します。
 3. セットアップ用コンテナには分子や出力をマウントしません。探索は常に
    `--network=none` で DB を読み取り専用にし、準備した受容体から配列と構造テンプレートを作ります。
    最初の評価時にローカルで MSA を計算し、同一実行の全候補、全世代で共有します。
@@ -35,8 +37,12 @@ GPU が少ない場合は `resources.gpu_count` と各段階の GPU 上限を使
 | `BOLTZ_CACHE` | ビルド時に `boltz2_conf.ckpt`、`boltz2_aff.ckpt`、`mols.tar` を取得済みのローカルディレクトリ |
 | `LEADOPT_DB_VOLUME` | DB 専用の Docker ボリューム名。既定は `leadopt-colabfold-v1` |
 
-DB の版やファイルサイズが記録と異なる場合は自動上書きせずに停止します。
+DB は分類・マッピング、配列ヘッダーを含む36ファイルの有無とサイズを検査します。
+旧形式の18件のマニフェストもそのまま読み取り、同じ36ファイルを検査します。
+DB の版やファイルサイズが異なる場合は自動上書きせずに停止します。
 新規構築するときは空の専用ボリューム名を指定してください。
+コンテナ内の DB のマウント先には既定の `/data/colabfold` を推奨します。
+作業領域の `/tmp` とその配下は使用できません。
 同じイメージと構築済み DB があればオフラインで繰り返し実行できます。
 
 ### フル DB の実測例
@@ -72,8 +78,16 @@ FEP 実行の有無は `fep_executed` と `fep_reason` で確認します。
 `boltz2_failed`、`boltz2_shortlisted` が入ります。MSA と推論の時間は
 `budget_used` に記録し、推論中に割り当てた GPU 時間も全体予算に含めます。
 
-失敗した予測だけを `budget.max_transient_retries` 回まで再試行します。
-一部が失敗した場合は成功分を順位付けし、全件失敗した場合は FEP の前で保留します。
+分子の標準化で構造が変わった候補は `boltz2_reason=standardization_changed` と
+記録し、その候補の予測を再試行しません。一次順位は残し、予測値と二次順位は空欄にします。
+出力の欠落や不正などの一時失敗は `budget.max_transient_retries` 回まで再試行します。
+
+| その回の結果 | 次の処理 |
+|---|---|
+| 予測成功が1件以上 | 成功分だけを親ごとに順位付けして FEP 候補を決定 |
+| 全件が標準化による棄却 | FEP は0件。残予算と探索設定に従って再生成・次世代へ自動継続 |
+| 成功がなく一時失敗が残る | FEP の前で保留。再開時は未確定分だけを再試行 |
+
 再開には同じイメージ、入力、設定、出力先を使い、コマンド末尾に `--resume` を加えます。
 台帳に保存済みの予測を照合し、未確定分を再実行します。完了した MD の解析だけに
 時間を追加する場合は [CPU 解析の再開](../README.md#結果の確認と再開) を参照してください。
@@ -104,4 +118,14 @@ LEADOPT_TEST_BOLTZ_GPU=1 python3 -m pytest -q tests/integration/test_boltz_gpu.p
 ```bash
 LEADOPT_TEST_BOLTZ_RESAMPLE=1 LEADOPT_RESAMPLE_RESULT="$PWD/results/tyk2-resample" \
   python3 -m pytest -q tests/integration/test_boltz_gpu.py -k resample
+```
+
+全件棄却の試験では、テスト用のワーカー起動時に分子同一性の判定だけを
+「構造が変わった」に固定します。4 GPU の環境で MSA とドッキングを実行し、
+2世代の初回と再生成で計16件を棄却します。予測と FEP に進まないこと、
+再試行がないこと、完了後の再開で台帳と出力が変わらないことを確認します。
+
+```bash
+LEADOPT_TEST_BOLTZ_REJECTIONS=1 LEADOPT_REJECTIONS_RESULT="$PWD/results/tyk2-rejections" \
+  python3 -m pytest -q tests/integration/test_boltz_gpu.py -k permanent
 ```
