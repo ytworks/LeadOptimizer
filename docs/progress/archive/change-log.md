@@ -1,3 +1,38 @@
+### 2026-12-28 — Verify five generations on eight GPUs
+
+The [TYK2 pilot](docs/plans/2026-12-28-continuous-search.md) completed
+all five generations even with no confirmed gains. Verified 120 proposals,
+84 accepted poses, both MD legs per edge, exported rankings and resume.
+
+### 2026-12-28 — Honor first choices and verify ranking evidence
+
+The [replay](docs/plans/2026-12-28-continuous-search.md) verified 22,980
+accepted poses. A three-edge route gets a second chance before another
+parent's second endpoint. Validate output coordinates and FEP provenance,
+retain rejection reasons and cap replay telemetry at the run-wide balance.
+
+### 2026-12-28 — Rank exploratory templates and allocate FEP per active parent
+
+[Version 2](docs/plans/2026-12-28-continuous-search.md) preserves the docking
+parent and records a connected FEP origin for children of unmeasured parents.
+The 5-generation CPU replay produced recommendations with no confirmed hits.
+
+### 2026-12-28 — Start continuous search
+
+Separate exploratory picks from confirmed hits and plan parent-based budgets.
+See the [implementation plan](docs/plans/2026-12-28-continuous-search.md).
+
+### 2026-12-27 — Recheck prepared routes against the remaining budget
+
+Four [three-parent cases](docs/plans/2026-12-27-retry-budget.md) verified
+normal fallback and partial recovery after the budget fell from four edges
+to two. No stale target was submitted. The tests used simulated admissions.
+
+### 2026-12-27 — Reproduce a stale retry after redistribution
+
+The [retry plan](docs/plans/2026-12-27-retry-budget.md) covers the case
+where the queue shrinks after another parent spends the shared budget.
+
 ### 2026-12-27 — Recover prepared routes with their shortlisted bridges
 
 [Recovery tests](docs/plans/2026-12-27-preflight-helpers.md) verified

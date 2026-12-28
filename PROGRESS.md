@@ -15,6 +15,11 @@ the actual FEP origin if only another anchor is connected to the seed.
 
 ## Current Status
 
+[Boltz-2 screening](docs/plans/2026-12-28-boltz2-screening.md) is in progress.
+Use local MSAs and rank 24 shortlisted poses per parent to send up to 12 to
+mapping. Preserve exploratory selection and require RBFE for final hits.
+GPU verification is pending.
+
 [Seed-relative ranking](docs/plans/2026-12-28-seed-ranking.md) keeps the
 generating parent's direction and ranks measured candidates within each tier
 against the seed. V2 records both improvement flags and allows six stale
@@ -82,12 +87,6 @@ new MD. Native preflight validated a separate two-edge intermediate route.
 All four FLOWR.ROOT modes ran on CUDA. Hybrid mode docked 24 proposals and
 stopped at the configured time budget before MD.
 
-The 1/2/4 GPU docking pilot compared 512 proposals per layout. The user
-requested small development tests. We stopped the optional 30,000-candidate
-trial after two complete batches, retaining the production YAML limits.
-The image fixes a reproducible 64 KiB SDF read error. Both original affected
-files and a minimal two-record fixture passed the corrected reader.
-
 No full-scale six-generation search or independent multi-network RBFE
 layout comparison was performed. The [release checks](docs/release.md)
 generated an SPDX inventory and checked 13 license and notice files.
@@ -95,6 +94,11 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Start automated post-docking screening
+
+The [plan](docs/plans/2026-12-28-boltz2-screening.md) adds a local
+affinity prediction step before allocating the existing FEP budget.
 
 ### 2026-12-28 — Verify cumulative ranking and separate evidence
 
@@ -118,38 +122,3 @@ the three-edge limit, including on ledger replay.
 
 [Review fixes](docs/plans/2026-12-28-continuous-review.md) cover three
 PR comments and loss of deferred candidates between evaluation waves.
-
-### 2026-12-28 — Verify five generations on eight GPUs
-
-The [TYK2 pilot](docs/plans/2026-12-28-continuous-search.md) completed
-all five generations even with no confirmed gains. Verified 120 proposals,
-84 accepted poses, both MD legs per edge, exported rankings and resume.
-
-### 2026-12-28 — Honor first choices and verify ranking evidence
-
-The [replay](docs/plans/2026-12-28-continuous-search.md) verified 22,980
-accepted poses. A three-edge route gets a second chance before another
-parent's second endpoint. Validate output coordinates and FEP provenance,
-retain rejection reasons and cap replay telemetry at the run-wide balance.
-
-### 2026-12-28 — Rank exploratory templates and allocate FEP per active parent
-
-[Version 2](docs/plans/2026-12-28-continuous-search.md) preserves the docking
-parent and records a connected FEP origin for children of unmeasured parents.
-The 5-generation CPU replay produced recommendations with no confirmed hits.
-
-### 2026-12-28 — Start continuous search
-
-Separate exploratory picks from confirmed hits and plan parent-based budgets.
-See the [implementation plan](docs/plans/2026-12-28-continuous-search.md).
-
-### 2026-12-27 — Recheck prepared routes against the remaining budget
-
-Four [three-parent cases](docs/plans/2026-12-27-retry-budget.md) verified
-normal fallback and partial recovery after the budget fell from four edges
-to two. No stale target was submitted. The tests used simulated admissions.
-
-### 2026-12-27 — Reproduce a stale retry after redistribution
-
-The [retry plan](docs/plans/2026-12-27-retry-budget.md) covers the case
-where the queue shrinks after another parent spends the shared budget.
