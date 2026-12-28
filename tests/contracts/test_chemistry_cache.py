@@ -34,6 +34,7 @@ def test_chemistry_is_computed_once_from_shortlist_through_rewrite_and_snapshot(
     tmp_path, monkeypatch
 ):
     config = Config(
+        schema_version=1,
         properties={"heavy_atoms": {"final": [1, 8], "target": [1, 4], "scale": 2, "weight": 1}},
         structural_filters={"forbidden_smarts": ["[#9]"], "required_final_smarts": ["[#6]"]},
         resources={"cpu_workers": 1},
@@ -97,7 +98,7 @@ def test_chemistry_is_computed_once_from_shortlist_through_rewrite_and_snapshot(
 
 
 def test_replay_without_csv_only_scores_endpoints_until_export(tmp_path, monkeypatch):
-    config = Config(properties={})
+    config = Config(schema_version=1, properties={})
     fit = network(("P", "A", -0.8, 0.1))
     measured = record("A", fep_attempt_ids=("PA",))
     other = record("B", smiles="CCN", fep_reason="budget")

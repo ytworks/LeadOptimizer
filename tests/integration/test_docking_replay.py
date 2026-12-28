@@ -122,7 +122,7 @@ class _RecordedConfig(Config):
         for name in ("predock_filter", "biohop"):
             if name not in self.model_fields_set:
                 result.pop(name, None)
-        for section in ("generation", "biohop"):
+        for section in ("generation", "biohop", "search", "rbfe", "budget"):
             if section in result:
                 fields = getattr(self, section).model_fields_set
                 result[section] = {k: v for k, v in result[section].items() if k in fields}

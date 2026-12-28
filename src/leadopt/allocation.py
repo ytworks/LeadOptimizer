@@ -85,13 +85,80 @@ class FepLimits:
     held_endpoint: int
     held_edge: int
 
+    @property
+    def edges(self) -> int:
+        return self.initial_edges + self.held_edge
 
-def fep_limits(config: Config, *, remaining_edges: int) -> FepLimits:
-    """Hold at most one direct edge and endpoint, never reset the generation budget."""
-    if not 0 <= remaining_edges <= config.budget.max_rbfe_edges_total:
+    @property
+    def endpoints(self) -> int:
+        return self.initial_endpoints + self.held_endpoint
+
+
+def _generation_capacity(config: Config, generation: int, parent_count: int) -> tuple[int, int]:
+    """Unspent capacity before the run-wide balance and the optional resample hold."""
+    rbfe = config.rbfe
+    edges = config.budget.max_rbfe_edges_per_generation
+    endpoints = rbfe.max_new_endpoints_per_generation
+    if config.schema_version == 2:
+        if generation == 1:
+            size, count = rbfe.initial_edges, rbfe.initial_endpoints
+        else:
+            size = parent_count * rbfe.edges_per_parent
+            count = parent_count * rbfe.endpoints_per_parent
+        edges = size if edges == "auto" else min(edges, size)
+        endpoints = count if endpoints == "auto" else min(endpoints, count)
+    return min(endpoints, edges), edges
+
+
+def total_edge_limit(config: Config) -> int:
+    """Theoretical all-generations ceiling, independent of the actual parent history."""
+    cap = config.budget.max_rbfe_edges_total
+    if cap != "auto":
+        return cap
+    initial = _generation_capacity(config, 1, 1)[1]
+    subsequent = _generation_capacity(config, 2, config.search.parents_per_generation)[1]
+    return initial + (config.search.max_generations - 1) * subsequent
+
+
+def fep_limits(
+    config: Config, *, remaining_edges: int, generation: int = 1, parent_count: int = 1
+) -> FepLimits:
+    """Share a single hold across parents, only when it leaves each a first chance."""
+    if not 0 <= remaining_edges <= total_edge_limit(config):
         raise ValueError("Invalid run-wide remaining edge count")
-    edges = min(remaining_edges, config.budget.max_rbfe_edges_per_generation)
-    endpoints = min(edges, config.rbfe.max_new_endpoints_per_generation)
-    hold = int(bool(config.search.max_resamples_without_promotion) and min(edges, endpoints) > 1)
-    priority = min(config.rbfe.reserved_repair_edges_per_generation, max(0, edges - hold - 1))
+    if not 1 <= generation <= config.search.max_generations:
+        raise ValueError("Generation outside configured limits")
+    if not 1 <= parent_count <= config.search.parents_per_generation:
+        raise ValueError("Unexpected number of parent templates")
+    endpoints, edges = _generation_capacity(config, generation, parent_count)
+    edges = min(remaining_edges, edges)
+    endpoints = min(edges, endpoints)
+    first_pass = parent_count if config.schema_version == 2 else 1
+    hold = int(bool(config.search.max_resamples_without_promotion) and endpoints > first_pass)
+    repair = config.rbfe.reserved_repair_edges_per_generation
+    priority = edges - endpoints if repair == "auto" else min(repair, max(0, edges - hold - 1))
     return FepLimits(endpoints - hold, edges - hold, priority, hold, hold)
+
+
+def planning_caps(config: Config) -> tuple[int, int, int]:
+    """Absolute guard for offline planning. Search also passes each job's smaller share."""
+    total = total_edge_limit(config)
+    generations = [(1, 1)]
+    if config.search.max_generations > 1:
+        parents = config.search.parents_per_generation
+        generations.append((2, parents))
+        if config.rbfe.reserved_repair_edges_per_generation == "auto":
+            # Once an edge cap binds, endpoint counts may still grow and the
+            # repair allowance shrinks. Check both sides of that breakpoint.
+            cap = min(total, _generation_capacity(config, 2, parents)[1])
+            before = cap // config.rbfe.edges_per_parent
+            generations.extend((2, p) for p in (before, before + 1) if 0 < p < parents)
+    plans = [
+        fep_limits(config, remaining_edges=total, generation=n, parent_count=p)
+        for n, p in generations
+    ]
+    return (
+        max(limits.endpoints for limits in plans),
+        max(limits.edges for limits in plans),
+        max(limits.repair_priority for limits in plans),
+    )

@@ -1,5 +1,5 @@
 # BioHop の GPU 結合試験用。元親と最大 2 変換体で 24 件の生成枠を共有する。
-schema_version: 1
+schema_version: 2
 seed: 42
 search:
   max_generations: 1

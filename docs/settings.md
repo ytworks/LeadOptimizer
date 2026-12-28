@@ -6,6 +6,32 @@
 省略した設定には既定値を使う。設定全体と機械可読のスキーマは
 `leadopt schema --config /input/constraints.yaml --json` で照合できる。
 
+## 探索の継続と FEP 予算
+
+同梱例は `schema_version: 2`。旧 YAML（版の省略または `1`）は、親比の改善を
+確認できたときだけ親を更新し、固定の FEP 予算を使う。旧設定から移行する際は
+版を変更し、固定値で残したい上限以外は下記の `auto` を指定する。
+旧実行の再開には元の設定と同じソフトウェアを使う。
+
+- `search.parents_per_generation` は各世代から選ぶ次の親の上限、`recommended_count`
+  は全世代を通した推薦数の上限。各 10 件が既定。初代の子ごとに独立した系列を作り、
+  その子孫から次の親に選ぶ数は 1 系列につき `max_children_per_lineage` 件まで（既定 2）。
+  同一構造は重複採用しない。類似度上限や有効ポーズ数により枠が余ることがある。
+- 親比が負の候補、比較保留・未評価・差ゼロの候補、親比が正の候補の順で選ぶ。
+  全世代の推薦ではシード比を使う。未評価の候補は同じ親・世代内の対照差の順位を使う。
+  保守幅を含めた改善判定は別に記録する。未評価でも探索に残し、親比が求まらない場合は
+  その欄を空にする。シードに連結する起点から子を計算し、起点は `fep_origin` に記録する。
+- 初代は `rbfe.initial_endpoints` 件、`rbfe.initial_edges` 辺。第 2 世代以降は
+  その世代を開始した実親数に `endpoints_per_parent` と `edges_per_parent` をそれぞれ掛ける。
+  既定で初代 6 件・8 辺、以後は 4 親なら 8 件・12 辺、10 親なら 20 件・30 辺。
+- `rbfe.max_new_endpoints_per_generation` と `budget.max_rbfe_edges_per_generation`
+  の整数は自動配分をさらに制限する。`budget.max_rbfe_edges_total: auto` は
+  初代と残世代の最大親数で計算した辺数の合計（既定の 6 世代で 158 辺、5 世代で 128 辺）。
+  明示した総上限とその残りを常に優先する。中間体、再検証、独立再計算も全て計上する。
+- `rbfe.reserved_repair_edges_per_generation: auto` は辺数と終点枠の差を補修に優先配分する。
+  再生成が有効で全親の一次枠を確保できる場合だけ 1 終点・1 辺を取り置く。親比の改善を
+  確認できたら次点へ、確認できなければ再生成に回す。同じ世代の配分を再開時にも使う。
+
 ## 項目間の条件
 
 - `properties` を省略すると全既定値を使う。マップを明示した場合は書いた物性だけを
@@ -37,7 +63,7 @@
 - GPU の工程別上限は `gpu_count` 以下。FLOWR.ROOT の生成枠は 1 枚以上とし、
   fragment_growing では親との重原子数差の上限を 1 以上とする。
   時間の `null` は上限なし。補修辺の優先枠は世代の辺数以下で、使わなければ解放する。
-- 負の ΔΔG は結合に有利な予測。昇格と最終候補では比較元が異なり、双方とも
+- 負の ΔΔG は結合に有利な予測。親比の改善確認と最終候補のシード比改善確認には、いずれも
   `ΔΔG + uncertainty_multiplier × SE < −min_gain` が必要。
   終了目標は最終候補のシード比に同じ保守幅を加えた値で判定する。
   マッピングの `min_improvement` は変換品質の改善幅を指定する。
@@ -110,11 +136,12 @@ D は [rdMolDescriptors](https://www.rdkit.org/docs/source/rdkit.Chem.rdMolDescr
 
 | キー | 型・範囲 | 単位 | 既定値 |
 |---|---|---|---|
-| `schema_version` | 整数 ≥1 ≤1 | 整数 | `1` |
+| `schema_version` | 整数 ≥1 ≤2 | 整数 | `2` |
 | `seed` | 整数 ≥0 ≤2147483647 | 整数 | `42` |
 | `search.max_generations` | 整数 >0 | 世代 | `6` |
-| `search.parents_per_generation` | 整数 ≥1 ≤3 | 件 | `3` |
-| `search.max_children_per_lineage` | 整数 ≥1 ≤3 | 件 | `2` |
+| `search.parents_per_generation` | 整数 >0 | 件 | `10` |
+| `search.max_children_per_lineage` | 整数 >0 | 件 | `2` |
+| `search.recommended_count` | 整数 >0 | 件 | `10` |
 | `search.max_resamples_without_promotion` | 整数 ≥0 ≤1 | 件 | `1` |
 | `search.stop_after_stale_generations` | 整数 >0 | 世代 | `2` |
 | `search.min_best_gain_kcal_mol` | 実数 ≥0 | kcal/mol | `0.2` |
@@ -178,11 +205,15 @@ D は [rdMolDescriptors](https://www.rdkit.org/docs/source/rdkit.Chem.rdMolDescr
 | `rbfe.uncertainty_multiplier` | 実数 ≥0 | SE 倍 | `1.0` |
 | `rbfe.min_gain_vs_parent_kcal_mol` | 実数 ≥0 | kcal/mol | `0.0` |
 | `rbfe.min_gain_vs_seed_kcal_mol` | 実数 ≥0 | kcal/mol | `0.0` |
-| `rbfe.max_new_endpoints_per_generation` | 整数 >0 | 件 | `6` |
-| `rbfe.reserved_repair_edges_per_generation` | 整数 ≥0 | 辺 | `2` |
+| `rbfe.initial_endpoints` | 整数 >0 | 件 | `6` |
+| `rbfe.initial_edges` | 整数 >0 | 辺 | `8` |
+| `rbfe.endpoints_per_parent` | 整数 >0 | 件 | `2` |
+| `rbfe.edges_per_parent` | 整数 >0 | 辺 | `3` |
+| `rbfe.max_new_endpoints_per_generation` | 整数 >0 / "auto" | 件 | `"auto"` |
+| `rbfe.reserved_repair_edges_per_generation` | 整数 ≥0 / "auto" | 辺 | `"auto"` |
 | `budget.max_docking_evaluations` | 整数 >0 | 件 | `200000` |
-| `budget.max_rbfe_edges_per_generation` | 整数 >0 | 辺 | `8` |
-| `budget.max_rbfe_edges_total` | 整数 >0 | 辺 | `48` |
+| `budget.max_rbfe_edges_per_generation` | 整数 >0 / "auto" | 辺 | `"auto"` |
+| `budget.max_rbfe_edges_total` | 整数 >0 / "auto" | 辺 | `"auto"` |
 | `budget.max_gpu_hours` | 実数 >0 / null | 時間 | `null` |
 | `budget.max_wall_hours` | 実数 >0 / null | 時間 | `null` |
 | `budget.max_transient_retries` | 整数 ≥0 | 件 | `1` |

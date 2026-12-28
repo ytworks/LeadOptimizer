@@ -1,17 +1,18 @@
-# LeadOpt 設定案 v1
+# LeadOpt 設定例 v2
 # 製品のrunが読み、各エンジンの設定は内部で作成する。
 # 経口低分子の探索開始例。数値は標的とシリーズに応じて変更する。
 # 入力SDFは1分子。
 # 現行のFastMapperからcuFEPへの連携では正味電荷0が必須。
 
-schema_version: 1
+schema_version: 2
 seed: 42
 
 search:
   max_generations: 6
-  # 次世代へ採用する親の上限（1〜3）。最終候補には件数制限を設けない。
-  parents_per_generation: 3
+  # 次世代の親と全世代の推薦候補は別々に上限を設定する。厳格な最終適合には件数上限なし。
+  parents_per_generation: 10
   max_children_per_lineage: 2
+  recommended_count: 10
   max_resamples_without_promotion: 1
   stop_after_stale_generations: 2
   min_best_gain_kcal_mol: 0.20
@@ -26,7 +27,7 @@ generation:
   flowr_batch_size: 128
   hybrid_flowr_fraction: 0.5
 
-  # 全親・再生成を合わせた1世代の新規構造上限。3親なら各1万件が目安。
+  # 全親・再生成を合わせた1世代の新規構造上限。10親なら各3,000件が目安。
   proposals_per_generation: 30000
   # 1親の上限と生成試行の上限。近傍が枯渇したら件数未達でも終了する。
   proposals_per_parent: 30000
@@ -249,11 +250,17 @@ rbfe:
   # 最終候補はシードに対しても同じ判定
   min_gain_vs_seed_kcal_mol: 0.0
 
-  max_new_endpoints_per_generation: 6
+  # 初代は最大6終点・8辺。第2世代以降は実際の親数で計算し、10親なら20終点・30辺。
+  initial_endpoints: 6
+  initial_edges: 8
+  endpoints_per_parent: 2
+  edges_per_parent: 3
+  # 数値を指定すると世代ごとの終点数をさらに制限する。
+  max_new_endpoints_per_generation: auto
 
   # 中間体追加・閉路・再検証の優先枠
-  # 未使用分は解放する
-  reserved_repair_edges_per_generation: 2
+  # auto は世代の辺数から終点数を引いた値。未使用分は解放する。
+  reserved_repair_edges_per_generation: auto
 
 budget:
 
@@ -261,9 +268,10 @@ budget:
   # 対照・中間体・再試行を含む。残枠で次の対照と候補を予約できなければ新規生成を停止。
   max_docking_evaluations: 200000
 
-  # 仮想中間体・代替辺・独立再計算を含む
-  max_rbfe_edges_per_generation: 8
-  max_rbfe_edges_total: 48
+  # 仮想中間体・代替辺・独立再計算を含む。数値を指定すると上限をさらに制限する。
+  # auto の総上限は初代8辺と最大10親×3辺×残り5世代の合計158辺。
+  max_rbfe_edges_per_generation: auto
+  max_rbfe_edges_total: auto
 
   # nullは上限なし
   max_gpu_hours: null

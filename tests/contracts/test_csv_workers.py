@@ -39,7 +39,7 @@ def _export(out, records, workers):
         1,
         records,
         fit=fit,
-        config=Config(resources={"cpu_workers": workers}),
+        config=Config(schema_version=1, resources={"cpu_workers": workers}),
         final_pose_ids=set(),
     )
     return {name: path.read_bytes() for name, path in paths.items()}

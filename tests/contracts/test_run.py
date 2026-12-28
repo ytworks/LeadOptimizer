@@ -451,7 +451,7 @@ def test_verification_allowance_is_shared_across_parents_and_waves(tmp_path, mon
     monkeypatch.setattr(search.native, "plan", plan)
     controller = object.__new__(search.Search)
     controller.out = tmp_path
-    controller.config = SimpleNamespace()
+    controller.config = SimpleNamespace(schema_version=1)
     controller.receptor = None
     controller.repair_remaining = 2
     controller.observations = []

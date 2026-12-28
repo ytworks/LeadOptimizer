@@ -1,0 +1,176 @@
+"""The next parent need not have a path to the seed. The next measured endpoint does."""
+
+from itertools import pairwise
+from types import SimpleNamespace
+
+import pytest
+import test_run
+from rdkit import Chem
+from test_history_route import pose
+from test_run import _invoke, _rows
+
+from leadopt import search
+from leadopt.adapters import native
+from leadopt.adapters.results import QCReport
+from leadopt.chemistry.generate import Proposal, canonical
+from leadopt.config import Config
+from leadopt.generation_csv import GenerationRecord
+from leadopt.network import Observation
+from leadopt.search import Parent, Search
+from leadopt.selection import Candidate
+
+example = test_run.example
+
+
+def _v2_config(example):
+    text = example.config.read_text().replace("schema_version: 1", "schema_version: 2")
+    example.config.write_text(text)
+
+
+@pytest.mark.parametrize("first", ["unmapped", "unreliable", "weaker"])
+def test_generation_after_no_gain_keeps_the_parent_and_real_route(
+    example, capsys, monkeypatch, first
+):
+    _v2_config(example)
+    plan, execute = native.plan, native.execute
+    calls = []
+
+    def choose(work, **kwargs):
+        calls.append(kwargs["parent_id"])
+        if first == "unmapped" and len(calls) == 1:
+            return None
+        return plan(work, **kwargs)
+
+    def result(job, *, reserve, protocol, **kwargs):
+        if len(calls) > 1:
+            return execute(job, reserve=reserve, protocol=protocol, **kwargs)
+        reserve(job)
+        ((calc, (a, b)),) = job.calculations.items()
+        if first == "unreliable":
+            return QCReport((), {calc: ("not_reliable:complex",)})
+        return QCReport((Observation(calc, a, b, 0.5, 0.1, protocol),), {})
+
+    monkeypatch.setattr(native, "plan", choose)
+    monkeypatch.setattr(native, "execute", result)
+    summary = _invoke(example.argv, capsys)
+    assert summary["stop_reason"] == "max_generations"
+    assert summary["generations_completed"] == 2
+    a, _rejected, b = _rows(example.out / "compounds.csv")
+    assert a["is_template"] == "1" and a["rbfe_improvement_confirmed"] == "0"
+    assert b["parent_pose_id"] == a["pose_id"]
+    if first == "weaker":
+        assert calls == ["seed", a["pose_id"]]
+        assert b["fep_origin"] == a["pose_id"]
+        assert b["ddg_vs_parent"] and b["is_final"] == "0"
+    else:
+        assert calls == ["seed", "seed"]
+        assert b["fep_origin"] == "seed"
+        assert b["ddg_vs_parent"] == "" and b["ddg_vs_seed"]
+        assert b["is_final"] == "1"
+    assert _invoke([*example.argv, "--resume"], capsys) == summary
+    assert len(calls) == 2
+
+
+def test_five_completed_generations_even_without_a_measurable_edge(example, monkeypatch, capsys):
+    _v2_config(example)
+    p = example.config
+    p.write_text(
+        p.read_text()
+        .replace("max_generations: 2", "max_generations: 5")
+        .replace("max_docking_evaluations: 5", "max_docking_evaluations: 10")
+        .replace("max_rbfe_edges_total: 2", "max_rbfe_edges_total: 5")
+        .replace("proposals_per_generation: 2", "proposals_per_generation: 1")
+    )
+    sequence = [
+        Chem.SDMolSupplier(str(example.sdf), removeHs=False)[0],
+        example.off_range,
+        example.final,
+    ]
+    for ix in range(3):
+        mol = Chem.Mol(example.final)
+        for k, atom in enumerate(a for a in mol.GetAtoms() if a.GetSymbol() == "Cl"):
+            if k <= ix:
+                atom.SetAtomicNum(9)
+        if ix == 2:
+            atom = next(
+                a
+                for a in mol.GetAtoms()
+                if a.GetAtomicNum() == 1 and a.GetNeighbors()[0].GetIsAromatic()
+            )
+            atom.SetAtomicNum(9)
+        Chem.SanitizeMol(mol)
+        sequence.append(mol)
+    following = {canonical(a): b for a, b in pairwise(sequence)}
+
+    def generate(parent, **kwargs):
+        mol = following[canonical(parent)]
+        yield Proposal(mol, canonical(mol), (), "test", 1)
+
+    monkeypatch.setattr(search, "generate", generate)
+    monkeypatch.setattr(native, "plan", lambda *a, **kw: None)
+    summary = _invoke(example.argv, capsys)
+    assert summary["generations_completed"] == 5
+    assert summary["n_final"] == 0 and summary["best"] is None
+    assert summary["n_recommended"] > 0
+    assert summary["budget_used"]["rbfe_edges"] == 0
+    assert example.calls == {"dock": 5}
+    parent = "seed"
+    for i, stats in enumerate(summary["generations"], 1):
+        folder = example.out / "generations" / f"{i:04d}"
+        (chosen,) = _rows(folder / "selected.csv")
+        assert chosen["parent_pose_id"] == parent
+        assert not _rows(folder / "fep.csv")
+        assert stats["parent_count"] == 1
+        parent = chosen["pose_id"]
+    assert _invoke([*example.argv, "--resume"], capsys) == summary
+    assert example.calls == {"dock": 5}
+
+
+def _search(tmp_path):
+    seed = pose("Fc1ccccc1", 0)
+    return Search(
+        tmp_path,
+        Config(schema_version=2),
+        SimpleNamespace(emit=lambda *a, **kw: None),
+        seed,
+        (),
+        None,
+        None,
+        "v",
+    )
+
+
+def test_unconnected_parent_cannot_supply_an_isolated_edge(tmp_path):
+    s = _search(tmp_path)
+    child = Candidate("S", "C", "P", 2, "L", pose("Clc1ccccc1", 0))
+    rows = {"C": GenerationRecord(child, "C", "batch", -8.0)}
+    job = SimpleNamespace(
+        poses={"P": pose("Cc1ccccc1", 0), "C": child.mol}, paths={"C": ("P", "C")}
+    )
+    with pytest.raises(ValueError, match="connected"):
+        s._check_anchors(job, rows)
+
+
+def test_each_parent_gets_first_choice_before_second_and_resampling(tmp_path, monkeypatch):
+    s = _search(tmp_path)
+    parents = {name: Parent(name, pose("Cc1ccccc1", 0), (), name) for name in "ABCD"}
+    queues = {name: [name + "1", name + "2"] for name in parents}
+    records = {
+        i: GenerationRecord(Candidate(i, i, p, 2, p, pose("Clc1ccccc1", 0)), i, "b", -7.0)
+        for p in parents
+        for i in queues[p]
+    }
+    s.repair_remaining = 0
+    order = []
+
+    def fake(work, *, parent_id, candidates, max_endpoints, **kwargs):
+        assert parent_id == "seed"
+        picks = tuple(candidates)[:max_endpoints]
+        order.extend(x[0] for x in picks)
+        return SimpleNamespace(endpoints=picks, edges=range(len(picks)), rejected={})
+
+    monkeypatch.setattr(native, "plan", fake)
+    s._compute = lambda *a: True
+    s._evaluate(2, parents, records, queues, "first", 7, 11)
+    assert sorted(order[:4]) == list("ABCD")
+    assert len(order) == 7

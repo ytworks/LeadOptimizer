@@ -1,6 +1,6 @@
 # 標準の生成件数と物性条件で、各世代の親からバイオアイソスターを展開する。
 # 標準規則の 239 方向を使う。生成枠と計算予算はシード間で共有する。
-schema_version: 1
+schema_version: 2
 seed: 42
 generation:
   provider: rdkit_local

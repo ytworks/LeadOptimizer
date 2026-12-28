@@ -26,7 +26,7 @@ def rows(path):
 
 @pytest.fixture
 def run(tmp_path):
-    config = Config(properties={})
+    config = Config(schema_version=1, properties={})
     poses = dict(zip("PAB", Chem.SDMolSupplier(str(SDF), removeHs=False), strict=True))
     obs = [
         Observation("PI", "P", "I", 0.4, 0.1, "v1"),

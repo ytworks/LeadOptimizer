@@ -15,6 +15,7 @@ from leadopt.chemistry.generate import canonical
 from leadopt.generation import GenerationResult
 from leadopt.generation_csv import GenerationRecord, generation_columns
 from leadopt.network import NetworkFit
+from leadopt.selection import selection_reason
 
 _FILES = ("compounds.csv", "templates.csv", "final.csv", "final.sdf", "edges.csv", "lineage.json")
 _EDGE = ("calculation_id", "generation", "a", "b", "ddg", "se", "reason", "protocol")
@@ -63,20 +64,20 @@ def _write_pose(writer, poses, row):
     for name in mol.GetPropNames():
         mol.ClearProp(name)
     for name, value in row.items():
-        if value != "":
+        if value is not None and value != "":
             mol.SetProp(name, str(value))
     writer.write(mol)
 
 
-def _check_sdf(path, poses, finals):
+def _check_sdf(path, poses, decisions):
     # RDKit's standard SD writer rounds Cartesian coordinates to four decimal places.
-    if not finals:
+    if not decisions:
         if path.stat().st_size:
-            raise ValueError("Expected an empty final SDF")
+            raise ValueError(f"Expected an empty {path.name}")
         return
     with path.open("rb") as stream:
         records = Chem.ForwardSDMolSupplier(stream, removeHs=False)
-        for decision, saved in zip(finals, records, strict=True):
+        for decision, saved in zip(decisions, records, strict=True):
             key = decision.candidate.pose_id
             if (
                 saved is None
@@ -89,7 +90,53 @@ def _check_sdf(path, poses, finals):
                     atol=5.1e-5,
                 )
             ):
-                raise ValueError(f"Final SDF round-trip failed for {key}")
+                raise ValueError(f"{path.name} round-trip failed for {key}")
+
+
+def _ranked(directory, name, columns, decisions, rows, fit, poses, docking_poses):
+    """Build each ranking independently, including when the same pose appears in both."""
+    recommended = name == "recommended"
+    reason = ("recommendation_reason",) if recommended else ()
+    fields = ("rank", "seed_bound_kcal_mol", *reason, *columns)
+    sdf_path = directory / f"{name}.sdf"
+    verified = {}
+    with (
+        (directory / f"{name}.csv").open("w", encoding="utf-8", newline="") as stream,
+        Chem.SDWriter(str(sdf_path)) as sdf,
+    ):
+        writer = csv.DictWriter(stream, fields, lineterminator="\n")
+        writer.writeheader()
+        sdf.SetProps(list(fields))
+        for rank, decision in enumerate(decisions, 1):
+            candidate = decision.candidate
+            key = candidate.pose_id
+            row = rows[key]
+            endpoint = row["fep_role"] == "endpoint"
+            if (
+                key in verified
+                or row["structure_id"] != candidate.structure_id
+                or row["parent_pose_id"] != candidate.parent_pose_id
+                or row["smiles"] != canonical(candidate.mol)
+                or decision.seed != fit.contrast(fit.nodes[0], key)
+                or decision.parent != fit.contrast(candidate.parent_pose_id, key)
+                or (not recommended and (not endpoint or decision.final_failures))
+                or any(
+                    row[f"ddg_vs_{axis}"] != ("" if diff.ddg is None else str(diff.ddg))
+                    or row[f"se_vs_{axis}"] != ("" if diff.se is None else str(diff.se))
+                    or row[f"{axis}_qc"] != (diff.status if endpoint else "")
+                    for axis, diff in (("seed", decision.seed), ("parent", decision.parent))
+                )
+            ):
+                raise ValueError(f"{name} identity or RBFE evidence mismatch")
+            ranked = dict(row, rank=rank, seed_bound_kcal_mol=decision.seed_bound)
+            if recommended:
+                ranked["recommendation_reason"] = selection_reason(decision.seed)
+            # A docking-only recommendation has no cuFEP pose. For any admitted
+            # endpoint the original, checked RBFE input must still be present.
+            verified[key] = poses.get(key) if endpoint else docking_poses.get(key)
+            writer.writerow(ranked)
+            _write_pose(sdf, verified, ranked)
+    _check_sdf(sdf_path, verified, decisions)
 
 
 def publish(
@@ -102,10 +149,15 @@ def publish(
     poses: dict[str, Chem.Mol],
     other_origins=(),
     biohop: bool = False,
+    schema_version: int = 1,
 ) -> dict[str, str]:
     """Stage all views before replacement. Stream nonfinal rows to bound memory."""
     out.mkdir(parents=True, exist_ok=True)
     finals = result.finals if result else ()
+    exploratory = schema_version == 2
+    recommended = result.recommended if result and exploratory else ()
+    recommendation_ids = {d.candidate.pose_id for d in recommended}
+    exports = (*_FILES, "recommended.csv", "recommended.sdf") if exploratory else _FILES
     files = result.files if result else {}
     generations = dict(history)
     if files:
@@ -113,8 +165,7 @@ def publish(
     if set(generations) != set(files):
         raise ValueError("Incomplete generation exports")
     graph = _edges(edges, fit)
-    columns = generation_columns(biohop)
-    final_columns = ("rank", "seed_bound_kcal_mol", *columns)
+    columns = generation_columns(biohop, schema_version)
     origin_columns = (*_ORIGIN, "generation_seed_id") if biohop else _ORIGIN
     with TemporaryDirectory(dir=out) as tmp:
         directory = Path(tmp)
@@ -131,9 +182,6 @@ def publish(
             table("edges.csv", _EDGE).writerows(graph)
             compounds = table("compounds.csv", columns)
             templates = table("templates.csv", columns)
-            selected = table("final.csv", final_columns)
-            sdf = stack.enter_context(Chem.SDWriter(str(directory / "final.sdf")))
-            sdf.SetProps(list(final_columns))
             lineage = stack.enter_context((directory / "lineage.json").open("w", encoding="utf-8"))
             meta = {
                 "seed_pose_id": fit.nodes[0],
@@ -146,11 +194,14 @@ def publish(
                 "edges": graph,
                 "final_pose_ids": [d.candidate.pose_id for d in finals],
             }
+            if exploratory:
+                meta["recommended_pose_ids"] = [d.candidate.pose_id for d in recommended]
             lineage.write(
                 json.dumps(meta, sort_keys=True, allow_nan=False)[:-1] + ', "proposals": ['
             )
             separator = ""
             final_rows = {}
+            recommended_rows, docking_poses = {}, {}
             for generation, records in sorted(generations.items()):
                 with files[generation]["all"].open(encoding="utf-8", newline="") as handle:
                     reader = csv.DictReader(handle)
@@ -174,6 +225,18 @@ def publish(
                             or (record.generator and record.generator != row["generator"])
                         ):
                             raise ValueError("Generation seed mismatch")
+                        if exploratory and (
+                            row["is_template"] != str(int(record.is_template))
+                            or any(row[k] != v for k, v in record.selection_csv().items())
+                            or any(
+                                row[k] != ("" if v is None else str(v))
+                                for k, v in (
+                                    ("promotion_ddg_vs_parent", record.promotion_ddg),
+                                    ("promotion_se_vs_parent", record.promotion_se),
+                                )
+                            )
+                        ):
+                            raise ValueError("Generation selection mismatch")
                         compounds.writerow(row)
                         if row["is_template"] == "1":
                             templates.writerow(row)
@@ -182,9 +245,33 @@ def publish(
                             if key in final_rows:
                                 raise ValueError(f"Duplicate final pose {key}")
                             final_rows[key] = row
+                        if row["pose_id"] in recommendation_ids:
+                            key = row["pose_id"]
+                            if (
+                                not key
+                                or key in recommended_rows
+                                or record.helper_attempt_ids
+                                or record.control_score is None
+                                or record.docking_score is None
+                                or record.docking_reason
+                                or record.fep_reason == "invalid_control"
+                                or row["docking_score"] != str(record.docking_score)
+                                or row["fep_role"]
+                                != (
+                                    "endpoint"
+                                    if record.fep_attempt_ids or record.fep_reused
+                                    else ""
+                                )
+                            ):
+                                raise ValueError("Recommendation provenance mismatch")
+                            recommended_rows[key] = row
+                            if not row["fep_role"]:
+                                docking_poses[key] = record.candidate.mol
                         proposal = {k: row[k] for k in _LINEAGE}
                         if biohop:
                             proposal.update(record.seed_fields())
+                        if exploratory:
+                            proposal.update(record.selection_fields())
                         proposal["generation"] = generation
                         proposal["fep_attempt_ids"] = json.loads(row["fep_attempt_ids"] or "[]")
                         proposal["fep_path"] = json.loads(row["fep_path"] or "[]")
@@ -200,28 +287,20 @@ def publish(
             lineage.write("]}\n")
             if set(final_rows) != set(meta["final_pose_ids"]):
                 raise ValueError("Generation final flags do not match the latest ranking")
-            for rank, decision in enumerate(finals, 1):
-                candidate = decision.candidate
-                row = final_rows[candidate.pose_id]
-                if (
-                    row["structure_id"] != candidate.structure_id
-                    or row["parent_pose_id"] != candidate.parent_pose_id
-                    or row["smiles"] != canonical(candidate.mol)
-                    or decision.seed != fit.contrast(fit.nodes[0], candidate.pose_id)
-                    or decision.parent != fit.contrast(candidate.parent_pose_id, candidate.pose_id)
-                    or decision.final_failures
-                    or any(
-                        row[f"ddg_vs_{name}"] != ("" if diff.ddg is None else str(diff.ddg))
-                        or row[f"se_vs_{name}"] != ("" if diff.se is None else str(diff.se))
-                        or row[f"{name}_qc"] != diff.status
-                        for name, diff in (("seed", decision.seed), ("parent", decision.parent))
-                    )
-                ):
-                    raise ValueError("Final identity or RBFE evidence mismatch")
-                row.update(rank=rank, seed_bound_kcal_mol=decision.seed_bound)
-                selected.writerow(row)
-                _write_pose(sdf, poses, row)
-        _check_sdf(directory / "final.sdf", poses, finals)
-        for name in _FILES:
+            if set(recommended_rows) != recommendation_ids:
+                raise ValueError("Missing recommended pose in generation exports")
+        _ranked(directory, "final", columns, finals, final_rows, fit, poses, {})
+        if exploratory:
+            _ranked(
+                directory,
+                "recommended",
+                columns,
+                recommended,
+                recommended_rows,
+                fit,
+                poses,
+                docking_poses,
+            )
+        for name in exports:
             (directory / name).replace(out / name)
-    return {name: name for name in _FILES}
+    return {name: name for name in exports}

@@ -220,6 +220,17 @@ def _check_ledger(out, prior):
         raise ValueError("Regressed compute counts in state.sqlite")
 
 
+def _best(top):
+    return {
+        "structure_id": top.candidate.structure_id,
+        "pose_id": top.candidate.pose_id,
+        "smiles": canonical(top.candidate.mol),
+        "ddg_vs_seed": top.seed.ddg,
+        "se_vs_seed": top.seed.se,
+        "unit": "kcal/mol",
+    }
+
+
 def _run(args, summary):
     extra = args.analysis_extra_hours
     if extra is not None and (
@@ -227,6 +238,8 @@ def _run(args, summary):
     ):
         raise ValueError("--analysis-extra-hours requires --resume and a finite positive value")
     cfg = load_config(args.config)
+    if cfg.schema_version == 2:
+        summary.update(n_recommended=0, best_recommended=None)
     out = args.out.resolve()
     if args.resume and not (out / "inputs.json").is_file():
         raise ValueError("No checkpoint to resume")
@@ -369,19 +382,32 @@ def _run(args, summary):
             if search.result:
                 summary["n_final"] = len(search.result.finals)
                 if search.result.finals:
-                    top = search.result.finals[0]
-                    summary["best"] = {
-                        "structure_id": top.candidate.structure_id,
-                        "pose_id": top.candidate.pose_id,
-                        "smiles": canonical(top.candidate.mol),
-                        "ddg_vs_seed": top.seed.ddg,
-                        "se_vs_seed": top.seed.se,
-                        "unit": "kcal/mol",
-                    }
+                    summary["best"] = _best(search.result.finals[0])
+                if cfg.schema_version == 2:
+                    summary["n_recommended"] = len(search.result.recommended)
+                    if search.result.recommended:
+                        from leadopt.selection import selection_reason
+
+                        top = search.result.recommended[0]
+                        summary["best_recommended"] = {
+                            **_best(top),
+                            "recommendation_reason": selection_reason(top.seed),
+                            "is_final": any(
+                                d.candidate.pose_id == top.candidate.pose_id
+                                for d in search.result.finals
+                            ),
+                        }
         # A retry may run out of time or fail diagnostics before reaching the
         # pending job. Keep the saved scientific results and all prior charges.
         if data and (search is None or search.result is None or runtime.replaying):
-            for name in ("generations", "generations_completed", "n_final", "best"):
+            for name in (
+                "generations",
+                "generations_completed",
+                "n_final",
+                "best",
+                "n_recommended",
+                "best_recommended",
+            ):
                 if name in data:
                     summary[name] = data[name]
             summary["artifacts"].update(data["artifacts"])

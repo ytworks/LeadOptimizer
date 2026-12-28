@@ -1,12 +1,13 @@
-"""Separate the parent-relative promotion gate from the all-generation final list."""
+"""Rank exploratory poses separately from quality-checked evidence of improvement."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
-from math import fsum, ulp
-from typing import Literal, get_args
+from math import fsum, isfinite, ulp
+from typing import TYPE_CHECKING, Literal, get_args
 
+import numpy as np
 from rdkit import Chem, DataStructs
 from rdkit.Chem import rdFingerprintGenerator
 
@@ -21,7 +22,11 @@ from leadopt.chemistry.screening import pains_catalog
 from leadopt.config import Config, PropertyName
 from leadopt.network import Contrast, NetworkFit
 
+if TYPE_CHECKING:
+    from leadopt.generation_csv import GenerationRecord
+
 _NAMES = get_args(PropertyName)
+_MORGAN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048, includeChirality=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +123,7 @@ def score_molecule(molecule, rules: ChemicalRules) -> MolecularData:
 class _ChemistryCache:
     rules: ChemicalRules | None = None
     data: MolecularData | None = None
+    fingerprint: DataStructs.ExplicitBitVect | None = None
 
     def store(self, rules, data):
         self.rules, self.data = rules, data
@@ -144,6 +150,11 @@ class Candidate:
             self.chemistry.store(rules, score_molecule(self.mol, rules))
         return self.chemistry.data
 
+    def fingerprint(self):
+        if self.chemistry.fingerprint is None:
+            self.chemistry.fingerprint = _MORGAN.GetFingerprint(Chem.RemoveHs(self.mol))
+        return self.chemistry.fingerprint
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -162,10 +173,13 @@ class Decision:
 def _bound(result: Contrast, multiplier: float) -> float | None:
     if result.status not in ("checked", "unchecked") or result.ddg is None or result.se is None:
         return None
+    if not isfinite(result.ddg) or not isfinite(result.se) or result.se <= 0:
+        return None
     return fsum((result.ddg, multiplier * result.se))
 
 
-def _improved(result: Contrast, multiplier: float, threshold: float) -> bool:
+def improved(result: Contrast, multiplier: float, threshold: float) -> bool:
+    """Test strict evidence of improvement independently of the ranking."""
     bound = _bound(result, multiplier)
     if bound is None:
         return False
@@ -211,9 +225,9 @@ def assess(
     vs_parent, vs_seed = comparison(parent), comparison(seed)
     r = config.rbfe
     k = r.uncertainty_multiplier
-    if not _improved(vs_parent, k, r.min_gain_vs_parent_kcal_mol):
+    if not improved(vs_parent, k, r.min_gain_vs_parent_kcal_mol):
         common.append(f"parent:{vs_parent.status}" if vs_parent.ddg is None else "no_parent_gain")
-    if not _improved(vs_seed, k, r.min_gain_vs_seed_kcal_mol):
+    if not improved(vs_seed, k, r.min_gain_vs_seed_kcal_mol):
         final.append(f"seed:{vs_seed.status}" if vs_seed.ddg is None else "no_seed_gain")
     return Decision(
         candidate,
@@ -270,7 +284,6 @@ def next_templates(batch: Iterable[Candidate], fit: NetworkFit, config: Config) 
     if len({c.generation for c in batch}) > 1:
         raise ValueError("Select parents from one generation at a time")
     pool = {}
-    fp = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048, includeChirality=True)
     fingerprints = {}
     rules = chemical_rules(config)
     for candidate in batch:
@@ -279,7 +292,7 @@ def next_templates(batch: Iterable[Candidate], fit: NetworkFit, config: Config) 
             continue
         key = (candidate.structure_id, candidate.pose_id)
         pool[key] = row
-        fingerprints[key] = fp.GetFingerprint(Chem.RemoveHs(candidate.mol))
+        fingerprints[key] = candidate.fingerprint()
 
     counts = Counter()
     chosen = []
@@ -330,4 +343,146 @@ def next_templates(batch: Iterable[Candidate], fit: NetworkFit, config: Config) 
         chosen.append(winner)
         counts[pool[winner].candidate.lineage] += 1
         pool = {key: row for key, row in pool.items() if key[0] != winner[0]}
+    return selected
+
+
+def percentiles(values: Iterable[float]) -> dict[float, float]:
+    """Fraction of observations strictly better, sharing ranks on ties."""
+    ordered = sorted(values)
+    ranks = {}
+    for i, value in enumerate(ordered):
+        ranks.setdefault(value, i / len(ordered))
+    return ranks
+
+
+def selection_reason(contrast: Contrast) -> str:
+    """The sign is a ranking aid. Only improved can confirm a gain."""
+    value = _bound(contrast, 0.0)
+    if value is None or abs(value) <= 16 * ulp(max(1.0, abs(value))):
+        return "docking_rank"
+    return "rbfe_favorable" if value < 0 else "rbfe_unfavorable"
+
+
+@dataclass(slots=True)
+class _Option:
+    candidate: Candidate
+    reason: str
+    delta: float
+    signal: float
+    final: float
+    target: float
+    similarity: float = 0.0
+
+
+def _options(records, fit, config, recommend):
+    """Keep only scalar scores alongside cached molecules, even for the full history."""
+    rules = chemical_rules(config)
+    grouped = defaultdict(list)
+    seen = set()
+    for row in records:
+        c = row.candidate
+        if (
+            c.role != "candidate"
+            or not c.pose_id
+            or row.filter_reasons
+            or row.docking_reason
+            or row.helper_attempt_ids
+            or row.fep_reason == "invalid_control"
+            or row.docking_score is None
+            or row.control_score is None
+            or not isfinite(row.docking_score - row.control_score)
+            or c.mol.GetNumConformers() != 1
+            or not c.mol.GetConformer().Is3D()
+            or not np.isfinite(c.mol.GetConformer().GetPositions()).all()
+        ):
+            continue
+        if c.pose_id in seen or not c.structure_id or not c.lineage:
+            raise ValueError("Ambiguous pose or missing candidate identity")
+        seen.add(c.pose_id)
+        data = c.molecular_data(rules)
+        if (
+            data.forbidden
+            or data.values[_NAMES.index("formal_charge")] != 0
+            or data.final_total is None
+            or data.target_total is None
+            or not isfinite(data.final_total + data.target_total)
+        ):
+            continue
+        origin = fit.nodes[0] if recommend else c.parent_pose_id
+        contrast = fit.contrast(origin, c.pose_id)
+        reason = selection_reason(contrast)
+        delta = row.docking_score - row.control_score
+        signal = 0.0
+        if reason != "docking_rank":
+            if not (row.fep_attempt_ids or row.fep_reused):
+                raise ValueError("Missing FEP provenance for a ranked pose")
+            signal = _bound(contrast, config.rbfe.uncertainty_multiplier)
+        grouped[c.generation, c.parent_pose_id].append(
+            _Option(c, reason, delta, signal, data.final_total, data.target_total)
+        )
+    if not recommend and len({n for n, _ in grouped}) > 1:
+        raise ValueError("Select parents from one generation at a time")
+    for group in grouped.values():
+        ranks = percentiles(x.delta for x in group)
+        for x in group:
+            if x.reason == "docking_rank":
+                x.signal = ranks[x.delta]
+            yield x
+
+
+def _pick(eligible: list[_Option], first_gain: bool) -> Candidate:
+    signal = percentiles(x.signal for x in eligible)
+    final = percentiles(x.final for x in eligible)
+    target = percentiles(x.target for x in eligible)
+    diversity = percentiles(x.similarity for x in eligible)
+
+    def priority(x):
+        quality = (final[x.final] + target[x.target]) / 2
+        rank = fsum((signal[x.signal], quality, diversity[x.similarity]))
+        return x.signal if first_gain else 0, rank, x.candidate.structure_id, x.candidate.pose_id
+
+    return min(eligible, key=priority).candidate
+
+
+def ranked_candidates(
+    records: Iterable["GenerationRecord"], fit: NetworkFit, config: Config, *, recommend=False
+) -> list[Decision]:
+    """Select parents against their generator, or recommendations against the seed.
+
+    Maintain each pose's nearest selected neighbour in linear memory. The
+    previously selected origin and FEP signal never change during a sweep.
+    """
+    search = config.search
+    limit = search.recommended_count if recommend else search.parents_per_generation
+    pool = list(_options(records, fit, config, recommend))
+    counts = Counter()
+    selected = []
+    for reason in ("rbfe_favorable", "docking_rank", "rbfe_unfavorable"):
+        while pool and len(selected) < limit:
+            eligible = [x for x in pool if x.reason == reason]
+            if not eligible:
+                break
+            if not recommend:
+                primary = [x for x in eligible if not counts[x.candidate.lineage]]
+                eligible = primary or eligible
+            # First take the strongest conservative gain. Later slots
+            # balance binding or docking, property fit and diversity.
+            winner = _pick(eligible, first_gain=not selected and reason == "rbfe_favorable")
+            selected.append(assess(winner, fit, config))
+            if len(selected) == limit:
+                break
+            counts[winner.lineage] += 1
+            sims = DataStructs.BulkTanimotoSimilarity(
+                winner.fingerprint(), [x.candidate.fingerprint() for x in pool]
+            )
+            remaining = []
+            for x, similarity in zip(pool, sims, strict=True):
+                x.similarity = max(x.similarity, similarity)
+                if (
+                    x.candidate.structure_id != winner.structure_id
+                    and x.similarity <= config.generation.max_tanimoto_between_templates
+                    and (recommend or counts[x.candidate.lineage] < search.max_children_per_lineage)
+                ):
+                    remaining.append(x)
+            pool = remaining
     return selected

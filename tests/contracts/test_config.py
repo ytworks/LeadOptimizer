@@ -83,7 +83,13 @@ def test_off_is_a_string_and_scientific_notation_is_numeric(tmp_path):
         "seed: 1\n---\nseed: 2",
         "unsupported: 2",
         "search: {generations: 2}",
-        "schema_version: 2",
+        "schema_version: 3",
+        "schema_version: 2\nsearch: {recommended_count: 0}",
+        "schema_version: 2\nrbfe: {endpoints_per_parent: true}",
+        "schema_version: 2\nrbfe: {initial_edges: 0}",
+        "schema_version: 2\nrbfe: {edges_per_parent: 0}",
+        "schema_version: 2\nbudget: {max_rbfe_edges_total: 0}",
+        "schema_version: 1\nbudget: {max_rbfe_edges_total: auto}",
         "schema_version: true",
         "seed: 0.0",
         "seed: '42'",
@@ -91,7 +97,7 @@ def test_off_is_a_string_and_scientific_notation_is_numeric(tmp_path):
         "rbfe: {require_sufficient_samples: !!bool yes}",
         "seed: -1",
         "seed: 2147483648",
-        "search: {parents_per_generation: 4}",
+        "search: {parents_per_generation: 0}",
         "search: {max_resamples_without_promotion: 2}",
         "search: {target_vs_seed_kcal_mol: 0.1}",
         "generation: {provider: rdkit}",
@@ -173,3 +179,18 @@ def test_documented_settings_and_bounds_are_generated_from_schema():
 
     spec = runpy.run_path(str(EXAMPLE.parents[1] / "scripts/config_reference.py"))
     assert spec["DOCUMENT"].read_text().endswith(spec["tables"]())
+
+
+def test_version_two_defaults_and_larger_parent_pool(tmp_path):
+    cfg = parse(tmp_path, "schema_version: 2")
+    assert cfg.search.parents_per_generation == cfg.search.recommended_count == 10
+    assert cfg.search.max_children_per_lineage == 2
+    assert cfg.rbfe.max_new_endpoints_per_generation == "auto"
+    larger = parse(
+        tmp_path,
+        "schema_version: 2\nsearch: {parents_per_generation: 30, "
+        "max_children_per_lineage: 5, recommended_count: 4}",
+    )
+    assert larger.search.parents_per_generation == 30
+    assert larger.search.max_children_per_lineage == 5
+    assert larger.search.recommended_count == 4

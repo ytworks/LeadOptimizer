@@ -711,3 +711,18 @@ def test_mixed_plan_distinguishes_unfunded_repairs_from_rejections(
         "namespace",
     )
     assert result[2] == {"D": expected}
+
+
+def test_same_fep_anchor_does_not_share_docking_between_distinct_templates(inputs):
+    def dock(_name, mol):
+        return posed(Chem.MolToSmiles(mol))
+
+    args = dict(inputs, max_edges=2, intermediate_pose=dock)
+    first = native.plan(**args, docking_parent_id="unmeasured_A")
+    second = native.plan(
+        **dict(args, work=inputs["work"].parent / "other"),
+        docking_parent_id="unmeasured_B",
+    )
+    assert first.paths["C"][1] != second.paths["C"][1]
+    with pytest.raises(ValueError, match="inputs changed"):
+        native.plan(**args, docking_parent_id="unmeasured_B")

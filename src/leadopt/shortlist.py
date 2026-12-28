@@ -11,6 +11,7 @@ from rdkit.Chem import rdFingerprintGenerator
 
 from leadopt.config import Config
 from leadopt.generation_csv import GenerationRecord, prepare_chemistry
+from leadopt.selection import percentiles
 
 
 @dataclass(frozen=True)
@@ -56,9 +57,7 @@ def _diversify(rows: list[_Pose], config: Config) -> list[_Pose]:
     front = _front(rows)
     # Equal deltas get the same parent-local percentile. Penalties already
     # use the user's scales and weights; no raw score crosses batch boundaries.
-    ranks = {}
-    for i, row in enumerate(sorted(rows, key=attrgetter("delta"))):
-        ranks.setdefault(row.delta, i / len(rows))
+    ranks = percentiles(row.delta for row in rows)
 
     def priority(row):
         return (
@@ -154,8 +153,7 @@ def shortlist(
         rules = prepare_chemistry((r.candidate for _, _, r in best.values()), config)
     for delta, pose, record in best.values():
         candidate = record.candidate
-        mol = Chem.RemoveHs(candidate.mol)
-        if Chem.GetFormalCharge(mol):
+        if Chem.GetFormalCharge(candidate.mol):
             continue
         final = target = 0.0
         if rules is not None:
@@ -163,7 +161,7 @@ def shortlist(
             final, target = data.final_total, data.target_total
         if final is None or target is None or not isfinite(final + target):
             continue
-        fp = generator.GetFingerprint(mol)
+        fp = candidate.fingerprint()
         rows.append(
             _Pose(
                 candidate.structure_id,

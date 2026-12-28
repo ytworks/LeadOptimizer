@@ -163,7 +163,7 @@ def test_stage_estimate_is_derived_only_from_the_same_run_after_resume(tmp_path,
 
 
 def test_residual_limits_include_reserved_docking_and_charged_edges(tmp_path):
-    config = Config()
+    config = Config(schema_version=1)
     db = tmp_path / "state.sqlite"
     assert remaining_work(db, 1, config) == {}
     assert not db.exists()

@@ -23,7 +23,7 @@ from leadopt.adapters.history import (
 )
 from leadopt.adapters.replan import failed_mappings, recorded_rejection, surviving_endpoints
 from leadopt.adapters.results import QCReport
-from leadopt.allocation import DockingBatch, fep_limits, reserve_generation
+from leadopt.allocation import DockingBatch, fep_limits, reserve_generation, total_edge_limit
 from leadopt.artifacts import publish
 from leadopt.chemistry import docking_core
 from leadopt.chemistry.generate import canonical, generate
@@ -36,7 +36,7 @@ from leadopt.generation_csv import GenerationRecord, outside_neighborhood, write
 from leadopt.generation_seeds import SeedPool, write_seed_ledger
 from leadopt.network import fit_network
 from leadopt.runtime import BudgetStop, PendingExecution
-from leadopt.selection import Candidate, final_candidates, next_templates
+from leadopt.selection import Candidate, final_candidates, next_templates, ranked_candidates
 from leadopt.shortlist import shortlist
 from leadopt.state import State, digest, key
 
@@ -131,6 +131,7 @@ class Search:
         self.seen = {canonical(seed)}
         self.other_origins = set()
         self.seed_pools = {}
+        self.allocations = {}
         self.audit = audit
         self.errors = []
         self.result = None
@@ -156,6 +157,7 @@ class Search:
             stats.append(
                 {
                     "generation": generation,
+                    **self.allocations.get(generation, {}),
                     "completed": generation in self.history,
                     "generated": len(rows),
                     "predock_filtered": sum(bool(r.filter_reasons) for r in rows),
@@ -496,6 +498,7 @@ class Search:
                     records[name],
                     candidate=candidate,
                     docking_score=row.get("score"),
+                    control_score=controls.get(batch.batch_id),
                     docking_reason=row.get("reason", ""),
                     raw_docking=tuple(DockingScore(**score) for score in row.get("raw", [])),
                     fep_reason="not_shortlisted" if "score" in control else "invalid_control",
@@ -532,6 +535,12 @@ class Search:
                 for calc, (a, b) in job.calculations.items()
             )
 
+    def _route_base(self, parent_id, fit):
+        """Dock against the generating parent, but measure from a connected node."""
+        if self.config.schema_version == 2 and parent_id not in fit.estimates:
+            return "seed"
+        return parent_id
+
     def _check_anchors(self, job, records):
         limit = self.config.docking.max_pose_transfer_rmsd_A
         known = {**self.poses, "seed": self.seed.mol}
@@ -555,9 +564,13 @@ class Search:
                     > self.config.generation.max_fixed_core_rmsd_A
                 ):
                     raise ValueError(f"Transferred fixed core displaced from the seed: {name}")
+        fit = self._fit()
         for target, route in job.paths.items():
             parent = records[target].candidate.parent_pose_id
-            if parent != route[0] and not prefix(parent, route[0], self._fit(), self.observations):
+            base = self._route_base(parent, fit)
+            if base != route[0] and not prefix(base, route[0], fit, self.observations):
+                if base != parent:
+                    raise ValueError("An exploratory parent's child needs a seed-connected route")
                 raise ValueError("No validated prefix to the proposed extension")
 
     def _compute(self, job, generation, records):
@@ -675,6 +688,7 @@ class Search:
                 row.update(asdict(passed[calc]))
             self.edges[calc] = row
         for target, path in job.paths.items():
+            origin = path[0]
             ids = tuple(by_pair[frozenset(pair)] for pair in pairwise(path))
             # Some bridges have proposal rows of their own. Show only the
             # admitted prefix to each, never downstream attempts or failures.
@@ -689,11 +703,12 @@ class Search:
                     row,
                     helper_attempt_ids=ids[:i],
                     fep_path=tuple(path[: i + 1]),
+                    fep_origin=origin,
                     fep_reason=",".join(causes) or "intermediate_only",
                 )
             reasons = [reason for i in ids for reason in report.rejected.get(i, ())]
             record = records[target]
-            source = record.candidate.parent_pose_id
+            source = self._route_base(record.candidate.parent_pose_id, before)
             reused = ()
             if source != path[0]:
                 existing = prefix(source, path[0], before, prior)
@@ -710,6 +725,7 @@ class Search:
                 candidate=candidate,
                 fep_attempt_ids=ids,
                 fep_path=tuple(path),
+                fep_origin=origin,
                 fep_reused=bool(reused),
                 reused_ids=reused,
                 fep_reason=",".join(reasons),
@@ -721,6 +737,17 @@ class Search:
         retry = {}
         deferred = {}
         redistributing = False
+        exploratory = self.config.schema_version == 2
+        order = sorted(parents)
+        if exploratory and order:
+            # Rotate priority when an explicit cap cannot cover every parent.
+            offset = max(n - 2, 0) % len(order)
+            order = order[offset:] + order[:offset]
+        served = Counter(
+            r.candidate.parent_pose_id
+            for r in records.values()
+            if exploratory and r.fep_attempt_ids
+        )
         while endpoints > 0 and edges > 0:
             if not any(queues.values()):
                 # A parent's fair share may have been too small for a complete
@@ -736,7 +763,9 @@ class Search:
                 if not any(queues.values()):
                     break
                 redistributing = True
-            active = [pid for pid in sorted(parents) if queues[pid]]
+            active = [pid for pid in order if queues[pid]]
+            if exploratory:
+                active.sort(key=lambda pid: served[pid])
             for i, pid in enumerate(active):
                 if not endpoints or not edges:
                     return
@@ -750,6 +779,8 @@ class Search:
                 count = len(active) - i
                 share = edges if redistributing else ceil(edges / count)
                 limit = min(ceil(endpoints / count), share)
+                if exploratory and len(active) > 1 and not served[pid]:
+                    limit = 1
                 work = self.out / "networks" / f"g{n:04d}-{wave}-{round_no:03d}-{pid}"
                 # A failed multi-edge preflight can still identify complete paths.
                 # Rebuild those once in isolation, with no optional new closures.
@@ -757,22 +788,26 @@ class Search:
                 targets = recovering or tuple(queue)
                 if recovering:
                     limit = min(limit, len(recovering))
-                origin, pose = pid, p.mol
+                fit = self._fit() if exploratory or self.observations else None
+                base = self._route_base(pid, fit)
+                source_pose = self.seed.mol if base != pid else p.mol
+                origin, pose = base, source_pose
+                if base != pid:
+                    self.runtime.emit("seed_anchor", parent=pid, generation=n, origin=base)
                 blocked = self.audit.blocked if self.audit else set()
                 prefer_history = False
                 if not recovering and self.observations:
-                    fit = self._fit()
-                    anchors = {k: self.poses[k] for k in fit.nodes if k != pid and k in self.poses}
-                    if pid in fit.nodes and anchors:
+                    anchors = {k: self.poses[k] for k in fit.nodes if k != base and k in self.poses}
+                    if base in fit.nodes and anchors:
                         prefer_history = self.audit is not None
                         for index, target in enumerate(targets):
                             via = extension(
-                                p.mol,
+                                source_pose,
                                 records[target].candidate.mol,
                                 available_anchors(anchors, target, blocked),
                                 self.receptor,
                                 self.config,
-                                direct_blocked=frozenset((pid, target)) in blocked,
+                                direct_blocked=frozenset((base, target)) in blocked,
                             )
                             if not via:
                                 continue
@@ -787,11 +822,12 @@ class Search:
                                     "reuse_prefix", parent=pid, via=via, target=target
                                 )
                             break
-                edge_cap = 1 if origin != pid else share
+                edge_cap = 1 if origin != base else share
                 job = native.plan(
                     work,
                     receptor=self.receptor,
                     parent_id=origin,
+                    docking_parent_id=pid if exploratory else None,
                     parent=pose,
                     candidates={k: records[k].candidate.mol for k in (*targets, *helpers)},
                     helper_only=frozenset(helpers),
@@ -810,7 +846,7 @@ class Search:
                         continue
                     if (
                         not recovering
-                        and origin == pid
+                        and origin == base
                         and share < edges
                         and (self.config.mapping.intermediates != "off" or len(targets) > 1)
                         and share <= self.config.mapping.max_intermediates_per_path
@@ -846,7 +882,7 @@ class Search:
                     continue
                 # Only a surviving plan establishes a meaningful per-target
                 # allowance. A discarded plan would leave stale retry entries.
-                if not redistributing and not recovering and origin == pid:
+                if not redistributing and not recovering and origin == base:
                     for k, available in _underfunded_paths(targets, job, edge_cap):
                         if available < edges:
                             deferred.setdefault(pid, {})[k] = available
@@ -854,6 +890,7 @@ class Search:
                     # Only a committed route consumes a shortlisted bridge.
                     queue[:] = [k for k in queue if job.rejected.get(k) != "intermediate_only"]
                     endpoints -= len(job.endpoints)
+                    served[pid] += len(job.endpoints)
                     edges -= len(job.edges)
                     overhead = len(job.edges) - len(job.endpoints)
                     self.repair_remaining = max(0, self.repair_remaining - overhead)
@@ -870,7 +907,7 @@ class Search:
         spare = min(
             self.repair_remaining,
             edge_limit - spent,
-            self.config.budget.max_rbfe_edges_total - len(self.edges),
+            total_edge_limit(self.config) - len(self.edges),
         )
         if spare <= 0:
             return
@@ -884,7 +921,7 @@ class Search:
                 old.candidate.generation != n
                 or (n, target) in self._verification_attempts
                 or target not in self.poses
-                or parent not in fit.estimates
+                or self._route_base(parent, fit) not in fit.estimates
                 or fit.contrast("seed", target).status != "pending"
             ):
                 continue
@@ -976,7 +1013,17 @@ class Search:
         self.offsets = self.attempts.copy()
         self.cores = {}
         cfg = self.config
-        limits = fep_limits(cfg, remaining_edges=cfg.budget.max_rbfe_edges_total - len(self.edges))
+        if cfg.schema_version == 2:
+            limits = self.db.start_generation(n, sorted(parents))
+            self.allocations[n] = {
+                "parent_count": len(parents),
+                "parent_ids": sorted(parents),
+                "fep_endpoint_limit": limits.endpoints,
+                "rbfe_edge_limit": limits.edges,
+                "repair_priority": limits.repair_priority,
+            }
+        else:
+            limits = fep_limits(cfg, remaining_edges=total_edge_limit(cfg) - len(self.edges))
         self.repair_remaining = limits.repair_priority
         self.runtime.emit("generation", generation=n, parents=list(parents), limits=asdict(limits))
         queues = self._generate(n, parents, False, records)
@@ -993,7 +1040,7 @@ class Search:
             spent = sum(e["generation"] == n for e in self.edges.values())
             slots = sum(bool(r.fep_attempt_ids) for r in records.values())
             left = limits.initial_edges + limits.held_edge - spent
-            if left and slots < cfg.rbfe.max_new_endpoints_per_generation:
+            if left and slots < limits.endpoints:
                 q = self._generate(n, parents, True, records)
                 self._evaluate(
                     n,
@@ -1001,7 +1048,7 @@ class Search:
                     records,
                     q,
                     "resample",
-                    cfg.rbfe.max_new_endpoints_per_generation - slots,
+                    limits.endpoints - slots,
                     left,
                 )
         self._verify_cycles(n, records, limits.initial_edges + limits.held_edge)
@@ -1016,6 +1063,7 @@ class Search:
             poses=self.poses,
             other_origins=sorted(self.other_origins),
             biohop=self.config.biohop.enabled,
+            schema_version=self.config.schema_version,
         )
         self.files["generations"] = "generations"
         if self.audit:
@@ -1045,7 +1093,18 @@ class Search:
             )
             for i, group in history.items()
         }
-        self.result = GenerationResult(rows, (), finals, files)
+        recommendations = ()
+        if self.config.schema_version == 2:
+            # An interrupted generation cannot overturn a committed recommendation.
+            recommendations = tuple(
+                ranked_candidates(
+                    (r for group in self.history.values() for r in group),
+                    fit,
+                    self.config,
+                    recommend=True,
+                )
+            )
+        self.result = GenerationResult(rows, (), finals, files, recommendations)
         self._publish(fit)
 
     def generation(self, n, parents):
@@ -1090,11 +1149,13 @@ class Search:
             n_final=len(self.result.finals),
             usage=self.usage(),
         )
-        return {
-            c.pose_id: Parent(c.pose_id, self.poses[c.pose_id], self.cores[c.pose_id], c.lineage)
-            for row in self.result.templates
-            for c in (row.candidate,)
-        }
+        selected = {}
+        for row in self.result.templates:
+            c = row.candidate
+            # _record binds FEP endpoints to their validated RBFE input.
+            # An unmeasured template retains its accepted docking conformer.
+            selected[c.pose_id] = Parent(c.pose_id, c.mol, self.cores[c.pose_id], c.lineage)
+        return selected
 
     def _docking_exhausted(self, next_generation):
         if self.budget.counts().started + 2 <= self.config.budget.max_docking_evaluations:
@@ -1141,10 +1202,10 @@ class Search:
                 return "all_filtered"
             if n == cfg.max_generations:
                 return "max_generations"
-            if len(self.edges) >= self.config.budget.max_rbfe_edges_total:
+            if len(self.edges) >= total_edge_limit(self.config):
                 return "max_rbfe_edges_total"
             if self._docking_exhausted(n + 1):
                 return "max_docking_evaluations"
             if not parents:
-                return "no_promotion"
+                return "no_eligible_poses" if self.config.schema_version == 2 else "no_promotion"
         return "max_generations"

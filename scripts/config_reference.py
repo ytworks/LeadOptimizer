@@ -70,7 +70,7 @@ def unit(name):
         return "Å"
     if name.endswith("_kcal_mol"):
         return "kcal/mol"
-    if name.endswith("_edges_total") or "edges_per_generation" in name:
+    if name.endswith(("_edges_total", "_edges", "edges_per_parent", "edges_per_generation")):
         return "辺"
     if name.endswith("_gpu_limit") or name == "gpu_count":
         return "枚"
@@ -91,6 +91,9 @@ def unit(name):
         "flowr_batch_size",
         "num_conformers",
         "parents_per_generation",
+        "recommended_count",
+        "initial_endpoints",
+        "endpoints_per_parent",
         "cpu_workers",
         "reserved_repair_edges_per_generation",
     }:

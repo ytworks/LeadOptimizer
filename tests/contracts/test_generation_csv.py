@@ -31,7 +31,12 @@ def record(name, *, parent="P", structure=None, smiles="CCO", score=-7.5, **kwar
 
 def export(out, records, fit, finals=(), generation=1):
     return write_generation_csv(
-        out, generation, records, fit=fit, config=Config(properties={}), final_pose_ids=set(finals)
+        out,
+        generation,
+        records,
+        fit=fit,
+        config=Config(schema_version=1, properties={}),
+        final_pose_ids=set(finals),
     )
 
 

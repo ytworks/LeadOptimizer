@@ -16,7 +16,9 @@ seeds. Keep the generation's original parent for docking and RBFE.
 
 [Continuous search](docs/plans/2026-12-28-continuous-search.md) is in progress.
 All three large TYK2 runs stopped at generation one without a confirmed gain.
-The new defaults target ten parents and scale MD limits with active parents.
+Version 2 ranks up to ten exploratory parents, scales MD limits with active
+parents and publishes recommendations separately. Version 1 keeps strict
+promotion and fixed caps. CPU tests passed. Historical and GPU checks remain.
 
 [Preflight recovery](docs/plans/2026-12-27-preflight-helpers.md) preserves
 the priority of unused bridges and the roles of retried endpoints.
@@ -38,12 +40,8 @@ with six skips. Docker passed 105 focused and 11 historical replay tests.
 No large run or second production network was started.
 
 [BioHop integration](docs/plans/2026-12-27-biohop.md) supports fixed cores,
-direct products and descendants. The original one-edge pilot exposed
-four element mismatches. Image 0c7b4c5 passed fixed-core preview and replay.
-Its hybrid build ran FLOWR.ROOT on CUDA for the template and two replacements,
-docked 16 proposals plus a control and stopped before MD at the wall budget.
-The inventory check verified 14 license and notice files. BioHop has no
-full-scale or multi-generation production run yet.
+direct products and descendants. Trials covered fixed-core preview, four element
+mismatches and hybrid FLOWR.ROOT generation on CUDA.
 
 [Follow-up fixes](docs/plans/2026-12-27-review-recovery.md) recover pending
 CPU analysis after GPU exhaustion, reconsider paths when their actual edge
@@ -94,6 +92,12 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Rank exploratory templates and allocate FEP per active parent
+
+[Version 2](docs/plans/2026-12-28-continuous-search.md) preserves the docking
+parent and records a connected FEP origin for children of unmeasured parents.
+The 5-generation CPU replay produced recommendations with no confirmed hits.
 
 ### 2026-12-28 — Start continuous search
 

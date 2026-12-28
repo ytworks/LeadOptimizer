@@ -22,7 +22,10 @@ def _rows(path):
         return list(csv.DictReader(handle))
 
 
-def test_seed_identity_reaches_each_view_and_does_not_become_the_comparison_parent(tmp_path):
+@pytest.mark.parametrize("schema_version", [1, 2])
+def test_seed_identity_reaches_each_view_and_does_not_become_the_comparison_parent(
+    tmp_path, schema_version
+):
     sdf = Path(__file__).parents[1] / "fixtures/tyk2/ligands.sdf"
     pose = Chem.SDMolSupplier(str(sdf), removeHs=False)[1]
     direct = GenerationRecord(
@@ -31,6 +34,7 @@ def test_seed_identity_reaches_each_view_and_does_not_become_the_comparison_pare
         "batch",
         -7.2,
         fep_attempt_ids=("PA",),
+        control_score=-6.1,
         generation_seed_id="B1",
         generation_seed_smiles=Chem.MolToSmiles(Chem.RemoveHs(pose)),
         generation_seed_type="biohop",
@@ -59,7 +63,7 @@ def test_seed_identity_reaches_each_view_and_does_not_become_the_comparison_pare
         [direct, child],
         previous={},
         fit=fit,
-        config=Config(properties={}, biohop={"enabled": True}),
+        config=Config(schema_version=schema_version, properties={}, biohop={"enabled": True}),
     )
     run = {
         "result": result,
@@ -69,6 +73,7 @@ def test_seed_identity_reaches_each_view_and_does_not_become_the_comparison_pare
         "edges": [],
         "other_origins": [("sB", 1, "P", "0:1", "B2")],
         "biohop": True,
+        "schema_version": schema_version,
     }
     publish(tmp_path, **run)
     files = result.files[1]
@@ -88,6 +93,12 @@ def test_seed_identity_reaches_each_view_and_does_not_become_the_comparison_pare
     )
     (final,) = _rows(tmp_path / "final.csv")
     assert {k: final[k] for k in active} == active
+    if schema_version == 2:
+        (rec,) = _rows(tmp_path / "recommended.csv")
+        assert {k: rec[k] for k in active} == active
+        assert rec["selection_reason"] == rec["recommendation_reason"] == "rbfe_favorable"
+    else:
+        assert "selection_reason" not in active and not (tmp_path / "recommended.csv").exists()
     assert Chem.SDMolSupplier(str(tmp_path / "final.sdf"))[0].GetProp("generation_seed_id") == "B1"
     lineage = json.loads((tmp_path / "lineage.json").read_text())
     assert lineage["other_origins"][0]["generation_seed_id"] == "B2"

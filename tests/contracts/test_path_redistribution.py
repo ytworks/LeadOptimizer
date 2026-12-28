@@ -16,7 +16,7 @@ def _two_parents(tmp_path):
     controller = object.__new__(search.Search)
     controller.out = tmp_path
     controller.receptor = None
-    controller.config = Config()
+    controller.config = Config(schema_version=1)
     controller.repair_remaining = 2
     controller.runtime = SimpleNamespace(emit=lambda *a, **k: None)
     controller.observations = []

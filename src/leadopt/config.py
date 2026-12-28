@@ -1,4 +1,4 @@
-"""Strict, offline validation for the leadopt v1 YAML contract."""
+"""Strict, offline validation for fixed (v1) and parent-scaled (v2) runs."""
 
 import re
 from pathlib import Path
@@ -78,8 +78,9 @@ Interval = Annotated[list[int | float | None], Field(min_length=2, max_length=2)
 
 class Search(_Section):
     max_generations: PositiveInt = 6
-    parents_per_generation: int = Field(3, ge=1, le=3)
-    max_children_per_lineage: int = Field(2, ge=1, le=3)
+    parents_per_generation: PositiveInt = 10
+    max_children_per_lineage: PositiveInt = 2
+    recommended_count: PositiveInt = 10
     max_resamples_without_promotion: int = Field(1, ge=0, le=1)
     stop_after_stale_generations: PositiveInt = 2
     min_best_gain_kcal_mol: NonNegativeFloat = 0.20
@@ -245,8 +246,12 @@ class RBFE(_Section):
     uncertainty_multiplier: NonNegativeFloat = 1.0
     min_gain_vs_parent_kcal_mol: NonNegativeFloat = 0.0
     min_gain_vs_seed_kcal_mol: NonNegativeFloat = 0.0
-    max_new_endpoints_per_generation: PositiveInt = 6
-    reserved_repair_edges_per_generation: NonNegativeInt = 2
+    initial_endpoints: PositiveInt = 6
+    initial_edges: PositiveInt = 8
+    endpoints_per_parent: PositiveInt = 2
+    edges_per_parent: PositiveInt = 3
+    max_new_endpoints_per_generation: PositiveInt | Literal["auto"] = "auto"
+    reserved_repair_edges_per_generation: NonNegativeInt | Literal["auto"] = "auto"
 
     @field_validator("require_reliable", mode="before")
     @classmethod
@@ -259,8 +264,8 @@ class RBFE(_Section):
 
 class Budget(_Section):
     max_docking_evaluations: PositiveInt = 200_000
-    max_rbfe_edges_per_generation: PositiveInt = 8
-    max_rbfe_edges_total: PositiveInt = 48
+    max_rbfe_edges_per_generation: PositiveInt | Literal["auto"] = "auto"
+    max_rbfe_edges_total: PositiveInt | Literal["auto"] = "auto"
     max_gpu_hours: PositiveFloat | None = None
     max_wall_hours: PositiveFloat | None = None
     max_transient_retries: NonNegativeInt = 1
@@ -276,7 +281,7 @@ class Resources(_Section):
 
 
 class Config(_Section):
-    schema_version: int = Field(1, ge=1, le=1)
+    schema_version: int = Field(2, ge=1, le=2)
     seed: int = Field(42, ge=0, le=2**31 - 1)
     search: Search = Search()
     generation: Generation = Generation()
@@ -309,10 +314,46 @@ class Config(_Section):
 
     @model_validator(mode="after")
     def validate_limits(self) -> Self:
-        if (
-            self.rbfe.reserved_repair_edges_per_generation
-            > self.budget.max_rbfe_edges_per_generation
-        ):
+        if self.schema_version == 1:
+            # Preserve v1's fixed defaults without mutating shared section objects
+            # or treating a newly added default as an explicitly requested value.
+            if "parents_per_generation" not in self.search.model_fields_set:
+                self.search = self.search.model_copy(update={"parents_per_generation": 3})
+            for name, defaults in (
+                (
+                    "rbfe",
+                    {
+                        "max_new_endpoints_per_generation": 6,
+                        "reserved_repair_edges_per_generation": 2,
+                    },
+                ),
+                ("budget", {"max_rbfe_edges_per_generation": 8, "max_rbfe_edges_total": 48}),
+            ):
+                section = getattr(self, name)
+                if any(
+                    getattr(section, k) == "auto"
+                    for k in defaults.keys() & section.model_fields_set
+                ):
+                    raise ValueError("Automatic FEP limits require schema_version 2")
+                setattr(
+                    self,
+                    name,
+                    section.model_copy(
+                        update={
+                            k: v for k, v in defaults.items() if k not in section.model_fields_set
+                        }
+                    ),
+                )
+            if (
+                self.rbfe.initial_endpoints,
+                self.rbfe.initial_edges,
+                self.rbfe.endpoints_per_parent,
+                self.rbfe.edges_per_parent,
+            ) != (6, 8, 2, 3):
+                raise ValueError("Parent-based FEP limits require schema_version 2")
+        repair = self.rbfe.reserved_repair_edges_per_generation
+        edges = self.budget.max_rbfe_edges_per_generation
+        if repair != "auto" and edges != "auto" and repair > edges:
             raise ValueError(
                 "reserved_repair_edges_per_generation exceeds max_rbfe_edges_per_generation"
             )
@@ -330,4 +371,7 @@ def load_config(path: Path) -> Config:
         data = yaml.load(path.read_text(encoding="utf-8-sig"), Loader=_Loader)
     except yaml.YAMLError as exc:
         raise ValueError(f"Invalid YAML in {path}: {exc}") from exc
+    # Unversioned files predate v2. Do not silently expand a user's MD budget.
+    if isinstance(data, dict):
+        data.setdefault("schema_version", 1)
     return Config.model_validate(data)

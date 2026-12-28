@@ -28,6 +28,7 @@ from leadopt.adapters.fastmapper import (
 from leadopt.adapters.history import anchor_quality_floor
 from leadopt.adapters.replan import recorded_rejection
 from leadopt.adapters.results import ExpectedEdge, QCReport, read_summary
+from leadopt.allocation import planning_caps
 from leadopt.config import Config
 from leadopt.workers import cpu_workers
 
@@ -138,9 +139,10 @@ def _load(work: Path, request: str, config: Config, *, audited=False) -> NativeP
     closures = []
     verified = set()
     qualities = {pair: e["quality"] for pair, e in zip(edges, manifest["edges"], strict=True)}
-    allowance = min(
-        data.get("repair_allowance", 0), config.rbfe.reserved_repair_edges_per_generation
-    )
+    endpoint_cap, edge_cap, closure_cap = planning_caps(config)
+    if len(paths) > endpoint_cap or len(edges) > edge_cap:
+        raise ValueError("Native plan exceeds configured budget")
+    allowance = min(data.get("repair_allowance", 0), closure_cap)
     limit = _closure_limit(paths, manifest["settings"]["budget"], allowance)
     for row in data.get("closures", []):
         a, b = row["a"], row["b"]
@@ -404,6 +406,7 @@ def plan(
     excluded=(),
     prefer_history=False,
     helper_only: frozenset[str] = frozenset(),
+    docking_parent_id: str | None = None,
 ) -> NativePlan | None:
     """Plan one parent in priority order. max_closures is the remaining repair
     allowance before this job's intermediate overhead. Candidates in helper_only
@@ -422,6 +425,13 @@ def plan(
     settings = config.model_dump(mode="json")
     blocked = {frozenset(e) for e in excluded}
     identity = [receptor_hash, signature, settings]
+    helper_identity = [receptor_hash, signature[0], settings]
+    # Multiple unmeasured templates can share the seed as their FEP anchor.
+    # Their helpers must use independent docking poses and checkpoint IDs.
+    if docking_parent_id is not None and docking_parent_id != parent_id:
+        reference = {"docking_parent_id": docking_parent_id}
+        identity.append(reference)
+        helper_identity.append(reference)
     if helper_only:
         identity.append({"helper_only": sorted(helper_only)})
     if audit is not None:
@@ -441,7 +451,7 @@ def plan(
     with engine_lock(work, "plan"):
         if root.exists():
             return _load(work, request, config, audited=audit is not None)
-        limit = config.rbfe.max_new_endpoints_per_generation
+        limit, edge_cap, allowance = planning_caps(config)
         if max_endpoints is not None:
             limit = min(limit, max_endpoints)
         if not candidates or limit < 1 or not max_edges:
@@ -451,17 +461,12 @@ def plan(
             **config.mapping.model_dump(),
             seed=config.seed,
             workers=cpu_workers(workers, auto_limit=8),
-            budget=min(
-                max_edges,
-                config.budget.max_rbfe_edges_per_generation,
-                config.budget.max_rbfe_edges_total,
-            ),
+            budget=min(max_edges, edge_cap),
         )
         pocket = read_pocket(receptor, _fixed_pose(parent_id, parent))
         # A helper's docking seed and ledger entry depend on its ID. Bind
         # them to the same parent pose even if the shortlist changes.
-        namespace = _key([receptor_hash, signature[0], settings])
-        allowance = config.rbfe.reserved_repair_edges_per_generation
+        namespace = _key(helper_identity)
         if max_closures is not None:
             allowance = min(allowance, max_closures)
         failures = []

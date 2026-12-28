@@ -1,5 +1,5 @@
 # GPU 結合試験用。RBFE は 1 辺に限定し、両脚とも本番の計算時間を維持する。
-schema_version: 1
+schema_version: 2
 seed: 42
 search:
   max_generations: 1

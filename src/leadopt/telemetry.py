@@ -10,7 +10,9 @@ from contextlib import closing, suppress
 from pathlib import Path
 from statistics import median
 
+from leadopt.allocation import total_edge_limit
 from leadopt.config import Config
+from leadopt.state import generation_limits
 
 
 class DeviceActivity:
@@ -175,14 +177,11 @@ def remaining_work(path: Path, generation: int | None, config: Config):
             (endpoints,) = db.execute(
                 "SELECT COUNT(*) FROM endpoints WHERE generation=?", (generation,)
             ).fetchone()
+            limits = generation_limits(db, config, generation)
             remaining = {
-                "rbfe_edges_total": max(0, config.budget.max_rbfe_edges_total - total),
-                "rbfe_edges_generation": max(
-                    0, config.budget.max_rbfe_edges_per_generation - active
-                ),
-                "endpoints_generation": max(
-                    0, config.rbfe.max_new_endpoints_per_generation - endpoints
-                ),
+                "rbfe_edges_total": max(0, total_edge_limit(config) - total),
+                "rbfe_edges_generation": max(0, limits.edges - active),
+                "endpoints_generation": max(0, limits.endpoints - endpoints),
             }
             (reserved,) = db.execute(
                 "SELECT COALESCE(SUM(admitted),0) FROM docking_batches WHERE state IN ('started','reserved')"
@@ -190,6 +189,6 @@ def remaining_work(path: Path, generation: int | None, config: Config):
             remaining["docking_evaluations"] = max(
                 0, config.budget.max_docking_evaluations - reserved
             )
-    except (sqlite3.Error, OSError, TypeError, ValueError):
+    except (sqlite3.Error, OSError, TypeError, ValueError, KeyError):
         pass
     return remaining

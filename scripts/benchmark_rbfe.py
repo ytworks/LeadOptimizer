@@ -18,6 +18,7 @@ from rdkit import Chem
 
 from leadopt.adapters import native
 from leadopt.adapters.cufep import _audit
+from leadopt.allocation import fep_limits, total_edge_limit
 from leadopt.cli import _versions
 from leadopt.config import Config, load_config
 from leadopt.runtime import BudgetStop, Runtime
@@ -322,10 +323,12 @@ def main(argv=None):
     layouts, skipped = _layouts(len(inputs))
     edges = sum(item["edges"] for item in inputs)
     reserved = edges * len(layouts)
+    total = total_edge_limit(cfg)
+    limits = fep_limits(cfg, remaining_edges=total)
     if (
-        reserved > cfg.budget.max_rbfe_edges_total
-        or edges > cfg.budget.max_rbfe_edges_per_generation
-        or sum(item["endpoints"] for item in inputs) > cfg.rbfe.max_new_endpoints_per_generation
+        reserved > total
+        or edges > limits.edges
+        or sum(item["endpoints"] for item in inputs) > limits.endpoints
     ):
         raise ValueError("Benchmark exceeds configured RBFE budget")
     report = {

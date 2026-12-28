@@ -19,8 +19,15 @@ from rdkit import Chem
 
 from leadopt.adapters.ankyra import DockingScore
 from leadopt.config import Config, PropertyName
-from leadopt.network import NetworkFit
-from leadopt.selection import Candidate, assess, chemical_rules, score_molecule
+from leadopt.network import Contrast, NetworkFit
+from leadopt.selection import (
+    Candidate,
+    assess,
+    chemical_rules,
+    improved,
+    score_molecule,
+    selection_reason,
+)
 from leadopt.workers import available_cpus
 
 
@@ -118,10 +125,18 @@ _SEED_COLUMNS = (
     "biohop_reference_ids",
     "parent_tanimoto",
 )
+_SELECTION_COLUMNS = (
+    "control_score",
+    "selection_rank",
+    "selection_reason",
+    "rbfe_improvement_confirmed",
+    "fep_origin",
+)
 
 
-def generation_columns(biohop: bool):
-    return _COLUMNS + _SEED_COLUMNS if biohop else _COLUMNS
+def generation_columns(biohop: bool, schema_version: int = 1):
+    columns = _COLUMNS + _SEED_COLUMNS if biohop else _COLUMNS
+    return columns + _SELECTION_COLUMNS if schema_version == 2 else columns
 
 
 @dataclass(frozen=True)
@@ -162,6 +177,20 @@ class GenerationRecord:
     generator: str = ""
     parent_tanimoto: float | None = None
     helper_attempt_ids: tuple[str, ...] = ()
+    control_score: float | None = None
+    selection_rank: int | None = None
+    selection_reason: str = ""
+    rbfe_improvement_confirmed: bool = False
+    fep_origin: str = ""
+
+    def selection_fields(self):
+        """Keep the selection-time evidence independent of the latest fit."""
+        return {name: getattr(self, name) for name in _SELECTION_COLUMNS}
+
+    def selection_csv(self):
+        fields = self.selection_fields()
+        fields["rbfe_improvement_confirmed"] = int(self.rbfe_improvement_confirmed)
+        return {k: "" if v is None else str(v) for k, v in fields.items()}
 
     def seed_fields(self):
         """Each rule, atom group and reference group at the same index describe one route."""
@@ -187,6 +216,63 @@ def _array(items: tuple) -> str:
     return json.dumps(items, ensure_ascii=False, separators=(",", ":")) if items else ""
 
 
+def _validate_selection(record: GenerationRecord, endpoint: bool, config: Config):
+    if record.control_score is not None and not isfinite(record.control_score):
+        raise ValueError("Non-finite docking control")
+    if record.fep_origin and (
+        not (record.fep_attempt_ids or record.helper_attempt_ids)
+        or len(record.fep_path) < len(record.reused_ids) + 2
+        or record.fep_path[len(record.reused_ids)] != record.fep_origin
+        or record.fep_path[-1] != record.candidate.pose_id
+    ):
+        raise ValueError("Invalid FEP origin for the recorded path")
+    if record.is_template:
+        if record.helper_attempt_ids:
+            raise ValueError("Cannot select a calculation-only intermediate")
+        if (
+            record.docking_score is None
+            or record.docking_reason
+            or record.control_score is None
+            or record.fep_reason == "invalid_control"
+        ):
+            raise ValueError("Template needs a valid docking pose and control")
+        if not record.selection_reason or not record.selection_rank or record.selection_rank < 1:
+            raise ValueError("Missing template selection rank or reason")
+        # Later network revisions may change the comparison. Validate the
+        # original decision only against the evidence retained at selection.
+        ddg, se = record.promotion_ddg, record.promotion_se
+        if ddg is None and se is None:
+            evidence = Contrast(None, None, "pending")
+        elif (
+            endpoint
+            and ddg is not None
+            and se is not None
+            and isfinite(ddg)
+            and isfinite(se)
+            and se > 0
+        ):
+            evidence = Contrast(ddg, se, "unchecked")
+        else:
+            raise ValueError("Invalid historical FEP evidence")
+        rbfe = config.rbfe
+        confirmed = improved(
+            evidence, rbfe.uncertainty_multiplier, rbfe.min_gain_vs_parent_kcal_mol
+        )
+        if (
+            record.selection_reason != selection_reason(evidence)
+            or record.rbfe_improvement_confirmed != confirmed
+        ):
+            raise ValueError("Selection conflicts with historical FEP evidence")
+    elif (
+        record.selection_rank is not None
+        or record.selection_reason
+        or record.rbfe_improvement_confirmed
+        or record.promotion_ddg is not None
+        or record.promotion_se is not None
+    ):
+        raise ValueError("Selection metadata without a template")
+
+
 def _row(
     record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_ids: set[str], rules
 ):
@@ -210,10 +296,12 @@ def _row(
         raise ValueError("Expected a finite docking score and its pose ID")
     if any(not key for key in attempts):
         raise ValueError("Empty FEP attempt ID")
+    if config.schema_version == 2:
+        _validate_selection(record, endpoint, config)
 
     decision = assess(c, fit, config, rules=rules)
     final = c.pose_id in final_pose_ids
-    if (final or record.is_template) and not endpoint:
+    if (final or (record.is_template and config.schema_version == 1)) and not endpoint:
         raise ValueError("Cannot select a proposal without FEP evidence")
     if final and decision.final_failures:
         raise ValueError("Final flag conflicts with the latest network or constraints")
@@ -285,6 +373,7 @@ def _row(
         **{f"{name}_final_penalty": score for name, score in props.final.penalties.items()},
         **{f"{name}_target_penalty": score for name, score in props.target.penalties.items()},
         **(record.seed_csv() if config.biohop.enabled else {}),
+        **(record.selection_csv() if config.schema_version == 2 else {}),
     }
 
 
@@ -354,7 +443,7 @@ def write_generation_csv(
         return r.candidate.parent_pose_id, r.batch_id, r.proposal_id
 
     seen, posed = set(), set()
-    columns = generation_columns(config.biohop.enabled)
+    columns = generation_columns(config.biohop.enabled, config.schema_version)
     with TemporaryDirectory(dir=directory) as tmp:
         with ExitStack() as stack:
             writers = {}

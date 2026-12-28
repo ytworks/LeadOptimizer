@@ -7,7 +7,13 @@ from pathlib import Path
 from leadopt.config import Config
 from leadopt.generation_csv import GenerationRecord, write_generation_csv
 from leadopt.network import NetworkFit
-from leadopt.selection import Decision, final_candidates, next_templates
+from leadopt.selection import (
+    Decision,
+    final_candidates,
+    next_templates,
+    ranked_candidates,
+    selection_reason,
+)
 
 
 @dataclass(frozen=True)
@@ -16,6 +22,7 @@ class GenerationResult:
     templates: tuple[Decision, ...]
     finals: tuple[Decision, ...]
     files: dict[int, dict[str, Path]]
+    recommended: tuple[Decision, ...] = ()
 
 
 def finish_generation(
@@ -45,27 +52,53 @@ def finish_generation(
     def endpoints(rows):
         return (r.candidate for r in rows if r.fep_attempt_ids or r.fep_reused)
 
-    templates = tuple(next_templates(endpoints(current), fit, config))
-    chosen = {row.candidate.pose_id: row.parent for row in templates}
+    exploratory = config.schema_version == 2
+    templates = tuple(
+        ranked_candidates(current, fit, config)
+        if exploratory
+        else next_templates(endpoints(current), fit, config)
+    )
+    chosen = {row.candidate.pose_id: (i, row) for i, row in enumerate(templates, 1)}
 
     def mark(record):
-        evidence = chosen.get(record.candidate.pose_id)
+        selection = chosen.get(record.candidate.pose_id)
+        if selection is None:
+            if record.is_template:
+                return replace(
+                    record,
+                    is_template=False,
+                    promotion_ddg=None,
+                    promotion_se=None,
+                    selection_rank=None,
+                    selection_reason="",
+                    rbfe_improvement_confirmed=False,
+                )
+            return record
+        rank, decision = selection
+        evidence = decision.parent
         return replace(
             record,
-            is_template=evidence is not None,
-            promotion_ddg=evidence.ddg if evidence else None,
-            promotion_se=evidence.se if evidence else None,
+            is_template=True,
+            promotion_ddg=evidence.ddg,
+            promotion_se=evidence.se,
+            selection_rank=rank if exploratory else None,
+            selection_reason=selection_reason(evidence) if exploratory else "",
+            rbfe_improvement_confirmed=exploratory and not decision.promotion_failures,
         )
 
     marked = tuple(mark(r) for r in current)
     history = {**previous, generation: marked}
     eligible = (c for rows in history.values() for c in endpoints(rows))
     finals = tuple(final_candidates(eligible, fit, config))
+    recommended = ()
+    if exploratory:
+        all_rows = (r for rows in history.values() for r in rows)
+        recommended = tuple(ranked_candidates(all_rows, fit, config, recommend=True))
     if not write_csv:
-        return GenerationResult(marked, templates, finals, {})
+        return GenerationResult(marked, templates, finals, {}, recommended)
     final_ids = {row.candidate.pose_id for row in finals}
     files = {
         n: write_generation_csv(out, n, rows, fit=fit, config=config, final_pose_ids=final_ids)
         for n, rows in sorted(history.items())
     }
-    return GenerationResult(marked, templates, finals, files)
+    return GenerationResult(marked, templates, finals, files, recommended)
