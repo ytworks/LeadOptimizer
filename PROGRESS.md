@@ -4,8 +4,8 @@
 
 Build a single-run GPU CLI for lead optimization from a receptor PDB, one posed
 ligand SDF and a constraints YAML. Use RDKit, ankyra, FastMapper and cuFEP.
-Require parent-relative RBFE improvement for promotion and seed-relative
-improvement plus all final constraints for the cross-generation shortlist.
+Rank exploratory parents separately from confirmed RBFE gains. Require
+seed-relative improvement and all final constraints for confirmed hits.
 Screen generated proposals before docking and dock only survivors. Stop
 generation at the global evaluation budget. Write all, selected and
 FEP-executed CSVs per generation, retaining every screened proposal and reason.
@@ -14,9 +14,9 @@ seeds. Keep the generation's original parent for docking and RBFE.
 
 ## Current Status
 
-[Retry budget checks](docs/plans/2026-12-27-retry-budget.md) now restrict
-recovery to queued endpoints and their bridges after redistribution.
-Both stereo modes passed 870 tests each with six opt-in checks skipped.
+[Continuous search](docs/plans/2026-12-28-continuous-search.md) is in progress.
+All three large TYK2 runs stopped at generation one without a confirmed gain.
+The new defaults target ten parents and scale MD limits with active parents.
 
 [Preflight recovery](docs/plans/2026-12-27-preflight-helpers.md) preserves
 the priority of unused bridges and the roles of retried endpoints.
@@ -94,6 +94,11 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Start continuous search
+
+Separate exploratory picks from confirmed hits and plan parent-based budgets.
+See the [implementation plan](docs/plans/2026-12-28-continuous-search.md).
 
 ### 2026-12-27 — Recheck prepared routes against the remaining budget
 
