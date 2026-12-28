@@ -19,8 +19,9 @@ the actual FEP origin if only another anchor is connected to the seed.
 Use local MSAs and rank 24 shortlisted poses per parent to send up to 12 to
 mapping. Preserve exploratory selection and require RBFE for final hits.
 Both stereo modes passed 1,118 tests. Image 4038bba ran offline TYK2
-predictions on one and two GPUs with a small local MSA. Full database
-screening and production RBFE verification are pending.
+predictions on one and two GPUs with a small local MSA. The full local
+databases produced a shared MSA in 26.6 minutes. All 24 predictions on
+eight GPUs succeeded and 12 advanced. Production RBFE is in progress.
 
 [Seed-relative ranking](docs/plans/2026-12-28-seed-ranking.md) keeps the
 generating parent's direction and ranks measured candidates within each tier
