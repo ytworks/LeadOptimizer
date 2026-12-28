@@ -46,6 +46,13 @@ def test_development_default_never_inherits_a_full_production_generation(bench):
     assert bench._config(small, 1, None, None).generation.proposals_per_generation == 12
 
 
+def test_docking_benchmark_excludes_affinity_inference_from_the_timed_stage(bench):
+    base = Config(boltz2={"enabled": True}, resources={"boltz2_gpu_limit": 8})
+    trial = bench._config(base, 1, None, None)
+    assert not trial.boltz2.enabled and trial.resources.boltz2_gpu_limit == 1
+    assert base.boltz2.enabled and base.resources.boltz2_gpu_limit == 8
+
+
 def test_device_sampling_excludes_other_gpus(monkeypatch, bench):
     def query(*args, **kwargs):
         return SimpleNamespace(stdout="GPU-x, 90, 0\nGPU-y, 120, 0\nGPU-z, 8000, 100\n")

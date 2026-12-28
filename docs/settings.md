@@ -42,6 +42,22 @@
   区分判定の比較元に対する改善を確認できたら次点へ、確認できなければ再生成に回す。
   どちらも初回と閉路検証の後に残った終点・辺を使う。再開時にも同じ世代枠を守る。
 
+## Boltz-2 を使う FEP 候補の選別
+
+通常探索の設定例は `schema_version: 2` で `boltz2.enabled: true` とする。節を省略した
+既存の YAML と従来の小規模試験例では無効。設定 v1 では有効化できない。
+
+- 同じ親について全バッチの有効ポーズを集める。親対照との差、物性、構造の多様性で
+  `boltz2.candidates_per_parent` 件まで選ぶ。初回と再生成の各回で既定は 24 件。
+- `boltz2.msa_database_dir` にコンテナ内のローカル配列 DB の絶対パスを指定する。
+  同一受容体の MSA は世代をまたいで共有する。`resources.boltz2_gpu_limit` の
+  既定は 1 枚、通常探索の設定例では 8 枚。割り当てる GPU 数は `gpu_count` 以下とする。
+- 親ごとに予測親和性の値が小さい順に `docking.shortlist_per_parent` 件までを
+  マッピングに渡す。同点では一次選別の順を使う。この上限は一次選別件数以下とし、
+  既定は 12 件。実際の FEP 終点数と辺数は世代・全体の残予算によって決まる。
+- Boltz-2 の結果は FEP の優先順位に使う。FEP へは検査済みのドッキング座標を渡す。
+  予測対象外の分子も探索の親と推薦に残せる。改善の確認には引き続き RBFE を使う。
+
 ## 項目間の条件
 
 - `properties` を省略すると全既定値を使う。マップを明示した場合は書いた物性だけを
@@ -203,6 +219,9 @@ D は [rdMolDescriptors](https://www.rdkit.org/docs/source/rdkit.Chem.rdMolDescr
 | `docking.min_core_atoms` | 整数 >0 / null | 重原子 | `null` |
 | `docking.max_pose_transfer_rmsd_A` | 実数 ≥0 | Å | `1.0` |
 | `docking.max_parent_core_rmsd_A` | 実数 ≥0 | Å | `1.0` |
+| `boltz2.enabled` | 真偽値 | — | `false` |
+| `boltz2.candidates_per_parent` | 整数 >0 | 件 | `24` |
+| `boltz2.msa_database_dir` | 文字列 | — | `"/data/colabfold"` |
 | `mapping.backend` | "cpu" | — | `"cpu"` |
 | `mapping.intermediates` | "off" / "bridge" / "auto" | — | `"auto"` |
 | `mapping.max_intermediates_per_path` | 整数 ≥1 ≤2 | 件 | `2` |
@@ -231,6 +250,7 @@ D は [rdMolDescriptors](https://www.rdkit.org/docs/source/rdkit.Chem.rdMolDescr
 | `resources.scheduling` | "stage_exclusive" | — | `"stage_exclusive"` |
 | `resources.generation_gpu_limit` | 整数 ≥0 | 枚 | `1` |
 | `resources.docking_gpu_limit` | 整数 >0 | 枚 | `2` |
+| `resources.boltz2_gpu_limit` | 整数 >0 | 枚 | `1` |
 | `resources.rbfe_gpu_limit` | 整数 >0 | 枚 | `8` |
 | `resources.cpu_workers` | "auto" / 整数 ≥1 ≤1024 | 件 | `"auto"` |
 

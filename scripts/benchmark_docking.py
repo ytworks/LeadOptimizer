@@ -38,8 +38,14 @@ def _config(base: Config, count: int, proposals: int | None, batch_size: int | N
     if count > base.resources.gpu_count:
         raise ValueError("GPU count exceeds configured inventory")
     settings = base.model_dump()
+    # Measure only docking even when the source example enables the full pipeline.
+    settings["boltz2"]["enabled"] = False
     settings["resources"].update(
-        gpu_count=count, docking_gpu_limit=count, rbfe_gpu_limit=1, generation_gpu_limit=0
+        gpu_count=count,
+        docking_gpu_limit=count,
+        rbfe_gpu_limit=1,
+        generation_gpu_limit=0,
+        boltz2_gpu_limit=1,
     )
     limit = min(base.generation.proposals_per_generation, base.generation.proposals_per_parent)
     if proposals is None:

@@ -1,4 +1,4 @@
-"""Parent-local priorities for mapping; no docking result is evidence for promotion."""
+"""Parent-local priorities for Boltz-2 or mapping, independent of promotion."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -176,7 +176,12 @@ def shortlist(
             )
         )
     ranked = _diversify(rows, config)
-    chosen = ranked[: config.docking.shortlist_per_parent]
+    limit = (
+        config.boltz2.candidates_per_parent
+        if config.boltz2.enabled
+        else config.docking.shortlist_per_parent
+    )
+    chosen = ranked[:limit]
     # A negative delta makes a violation worth exploring. Never use that
     # heuristic in the independent RBFE promotion or final-candidate gates.
     if len(chosen) > 1 and not any(r.final > 0 and r.delta < 0 for r in chosen):
