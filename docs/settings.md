@@ -15,6 +15,11 @@
 既定値 10 のみ受け付ける。件数を変更する場合は `schema_version: 2` を指定する。
 旧実行の再開には元の設定と同じソフトウェアを使う。
 
+- `search.stop_after_stale_generations` は v2 で既定 6 世代、版省略と v1 では既定
+  2 世代。明示した値を優先する。最終候補が初めて得られた世代から、シード比に保守幅を
+  加えた最良値を記録する。前回の記録から `min_best_gain_kcal_mol` 以上改善すると
+  記録を更新して停滞数を 0 に戻す。物性未達の親だけが改善しても停滞数は増える。
+  既定の 6 世代は停滞だけでは途中終了しない。目標達成や予算などの終了条件は引き続き有効。
 - `search.parents_per_generation` は各世代から選ぶ次の親の上限、`recommended_count`
   は全世代を通した推薦数の上限。各 10 件が既定。初代の子ごとに独立した系列を作り、
   その子孫から次の親に選ぶ数は 1 系列につき `max_children_per_lineage` 件まで（既定 2）。
@@ -147,7 +152,7 @@ D は [rdMolDescriptors](https://www.rdkit.org/docs/source/rdkit.Chem.rdMolDescr
 | `search.max_children_per_lineage` | 整数 >0 | 件 | `2` |
 | `search.recommended_count` | 整数 >0 | 件 | `10` |
 | `search.max_resamples_without_promotion` | 整数 ≥0 ≤1 | 件 | `1` |
-| `search.stop_after_stale_generations` | 整数 >0 | 世代 | `2` |
+| `search.stop_after_stale_generations` | 整数 >0 | 世代 | `6` |
 | `search.min_best_gain_kcal_mol` | 実数 ≥0 | kcal/mol | `0.2` |
 | `search.target_vs_seed_kcal_mol` | 実数 ≤0 / null | kcal/mol | `null` |
 | `generation.provider` | "rdkit_local" / "flowr_root" / "hybrid" | — | `"rdkit_local"` |

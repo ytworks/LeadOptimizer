@@ -82,7 +82,7 @@ class Search(_Section):
     max_children_per_lineage: PositiveInt = 2
     recommended_count: PositiveInt = 10
     max_resamples_without_promotion: int = Field(1, ge=0, le=1)
-    stop_after_stale_generations: PositiveInt = 2
+    stop_after_stale_generations: PositiveInt = 6
     min_best_gain_kcal_mol: NonNegativeFloat = 0.20
     target_vs_seed_kcal_mol: float | None = Field(None, le=0)
 
@@ -319,9 +319,8 @@ class Config(_Section):
                 raise ValueError("Changing search.recommended_count requires schema_version 2")
             # Preserve v1's fixed defaults without mutating shared section objects
             # or treating a newly added default as an explicitly requested value.
-            if "parents_per_generation" not in self.search.model_fields_set:
-                self.search = self.search.model_copy(update={"parents_per_generation": 3})
             for name, defaults in (
+                ("search", {"parents_per_generation": 3, "stop_after_stale_generations": 2}),
                 (
                     "rbfe",
                     {

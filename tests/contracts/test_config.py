@@ -196,6 +196,21 @@ def test_version_two_defaults_and_larger_parent_pool(tmp_path):
     assert larger.search.recommended_count == 4
 
 
+@pytest.mark.parametrize(
+    "prefix,default", [("", 2), ("schema_version: 1\n", 2), ("schema_version: 2\n", 6)]
+)
+def test_stopping_window_depends_on_yaml_version_only_when_omitted(tmp_path, prefix, default):
+    for settings, expected in (
+        ("seed: 1", default),
+        ("search: {parents_per_generation: 4}", default),
+        ("search: {stop_after_stale_generations: 2}", 2),
+        ("search: {stop_after_stale_generations: 6}", 6),
+    ):
+        cfg = parse(tmp_path, prefix + settings)
+        assert cfg.search.stop_after_stale_generations == expected
+        assert Config.model_validate_json(cfg.model_dump_json()) == cfg
+
+
 @pytest.mark.parametrize("prefix", ["", "schema_version: 1\n"])
 def test_legacy_settings_reject_changes_to_v2_recommendations(tmp_path, prefix):
     with pytest.raises(ValueError, match="recommended_count.*schema_version"):

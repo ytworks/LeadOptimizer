@@ -14,7 +14,8 @@ search:
   max_children_per_lineage: 2
   recommended_count: 10
   max_resamples_without_promotion: 1
-  stop_after_stale_generations: 2
+  # 初適合後、最良の最終候補が下記の幅以上改善しない世代が続いたら終了
+  stop_after_stale_generations: 6
   min_best_gain_kcal_mol: 0.20
   target_vs_seed_kcal_mol: null
 
