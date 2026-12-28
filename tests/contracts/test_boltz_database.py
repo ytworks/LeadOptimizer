@@ -14,7 +14,7 @@ import pytest
 
 @pytest.fixture
 def setup_db(monkeypatch):
-    path = Path(__file__).resolve().parents[2] / "docker/boltz2/database.py"
+    path = Path(__file__).resolve().parents[2] / "src/leadopt/adapters/boltz_database.py"
     spec = importlib.util.spec_from_file_location("setup_db", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

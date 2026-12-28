@@ -243,7 +243,7 @@ def checked_db(tmp_path, monkeypatch):
             for ext in ("", ".index", ".dbtype"):
                 name = prefix + suffix + ext
                 files[name] = (tmp_path / name).write_bytes(b"db")
-    metadata = {"files": files}
+    metadata = {"files": files, "version": boltz.boltz_database.VERSION}
     write_json(tmp_path / "LEADOPT_DB.json", metadata)
     return metadata
 
@@ -260,4 +260,11 @@ def test_diagnosis_binds_the_local_database_to_the_checked_gpu_model(args, check
 def test_diagnosis_rejects_wrong_worker_or_model(args, checked_db, override):
     args["runtime"].report.update(override)
     with pytest.raises(DiagnosticError, match="model or CUDA"):
+        boltz.diagnose(args["runtime"])
+
+
+def test_diagnosis_rejects_wrong_local_database_version(args, checked_db):
+    checked_db["version"] = {"colabfold": "wrong"}
+    write_json(args["runtime"].out / "LEADOPT_DB.json", checked_db)
+    with pytest.raises(DiagnosticError, match="database version"):
         boltz.diagnose(args["runtime"])

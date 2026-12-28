@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from leadopt.adapters import boltz_database
 from leadopt.adapters.boltz_msa import prepare_msa
 from leadopt.adapters.boltz_worker import ASSETS, VERSION
 from leadopt.chemistry.generate import canonical
@@ -30,14 +31,10 @@ def diagnose(runtime):
         if not shutil.which(program):
             raise DiagnosticError(f"Boltz-2 image required: missing {program}")
     root = Path(runtime.config.boltz2.msa_database_dir)
-    metadata = json.loads((root / "LEADOPT_DB.json").read_bytes())
-    files = metadata["files"]
-    for prefix in ("uniref30_2302_db", "colabfold_envdb_202108_db"):
-        for component in ("", "_seq", "_aln"):
-            for ext in ("", ".index", ".dbtype"):
-                name = prefix + component + ext
-                if not files[name] or (root / name).stat().st_size != files[name]:
-                    raise DiagnosticError(f"Damaged MSA database: {name}")
+    try:
+        metadata = boltz_database.verify(root)
+    except (OSError, ValueError) as exc:
+        raise DiagnosticError(f"Damaged MSA database: {exc}") from exc
     check = runtime(["leadopt-boltz2", "--check"], cwd=runtime.out, stage="boltz2_check", gpus=1)
     report = json.loads(check.stdout)
     if report["boltz"] != VERSION or report["sha256"] != ASSETS or report["cuda"] is not True:

@@ -119,14 +119,19 @@ def _check_space(root):
         raise OSError("Insufficient storage for local MSA databases")
 
 
+def verify(root):
+    saved = json.loads((root / MANIFEST).read_text())
+    if not isinstance(saved, dict) or saved.get("version") != VERSION:
+        raise ValueError("Use a separate volume for a different database version")
+    if saved.get("files") != _files(root):
+        raise ValueError("Local database components differ from the manifest")
+    return saved
+
+
 def setup(root):
     manifest = root / MANIFEST
     if manifest.is_file():
-        saved = json.loads(manifest.read_text())
-        if not isinstance(saved, dict) or saved.get("version") != VERSION:
-            raise ValueError("Use a separate volume for a different database version")
-        if saved.get("files") != _files(root):
-            raise ValueError("Local database components differ from the manifest")
+        verify(root)
         return
     _check_space(root)
     # Download independent archives concurrently. Extract in order because

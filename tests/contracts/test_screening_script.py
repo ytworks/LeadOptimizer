@@ -1,0 +1,145 @@
+"""Exercise the screening launcher without contacting a Docker daemon or a registry."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def launch(tmp_path, monkeypatch):
+    # The launcher can invoke two builds. Replace both builders and the daemon.
+    script = tmp_path / "scripts/run-screening.sh"
+    script.parent.mkdir()
+    shutil.copy2(ROOT / "scripts/run-screening.sh", script)
+    for builder in ("scripts/build-docker.sh", "docker/boltz2/build.sh"):
+        path = tmp_path / builder
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\ndocker build "$IMAGE" "${BASE_IMAGE:-$TARGET}"\n')
+        path.chmod(0o755)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    git = tools / "git"
+    git.write_text("#!/bin/sh\necho 001122334455\n")
+    git.chmod(0o755)
+    docker = tools / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        r"""
+import json, os, sys
+args = sys.argv[1:]
+with open("calls.jsonl", "a") as calls:
+    print(json.dumps(args), file=calls)
+if args[:2] == ["image", "inspect"]:
+    sys.exit(int(os.environ["BUILD"]))
+if args[0] == "run" and "-c" in args:
+    if "/input/constraints.yaml" in args[-1]:
+        print(os.environ["MOUNT"])
+    else:
+        sys.exit(int(os.environ["PROBE"]))
+if "--protein" in args:
+    print('{"status":"completed"}')
+"""
+    )
+    docker.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.delenv("LEADOPT_GPU_IMAGE", raising=False)
+    monkeypatch.delenv("BASE_IMAGE", raising=False)
+    monkeypatch.setenv("LEADOPT_DB_VOLUME", "screening-db")
+    inputs = ["target.pdb", "seed.sdf", "settings.yaml"]
+    for name in inputs:
+        Path(name).touch()
+
+    def invoke(*options, mount="/data/custom", probe=0, build=False):
+        result = subprocess.run(
+            ["bash", str(script), *inputs, "results/run 01", *options],
+            check=False,
+            env=dict(os.environ, MOUNT=mount, PROBE=str(probe), BUILD=str(int(build))),
+            text=True,
+            capture_output=True,
+        )
+        calls = Path("calls.jsonl")
+        return result, [json.loads(s) for s in calls.read_text().splitlines()]
+
+    return invoke
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ("--dry-run",),
+        ("--resume", "--analysis-extra-hours", "0.25"),
+        ("--resume", "--analysis-extra-hours=0.25"),
+    ],
+)
+def test_cpu_only_uses_neither_gpu_nor_database(launch, options):
+    result, calls = launch(*options)
+    assert result.returncode == 0, result.stderr
+    assert calls[-1][-len(options) :] == list(options)
+    for args in calls:
+        assert "--gpus" not in args and "screening-db" not in " ".join(args)
+        if args[0] == "run":
+            assert "--network=none" in args
+
+
+def test_first_launch_builds_locally_and_only_provisions_database_online(launch):
+    result, calls = launch(build=True, probe=42)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"status": "completed"}
+    assert [args[1:] for args in calls if args[0] == "build"] == [
+        ["leadopt:base-001122334455", "gpu"],
+        ["leadopt:screening-001122334455", "leadopt:base-001122334455"],
+    ]
+    (setup,) = [args for args in calls if args[0] == "run" and "--network=none" not in args]
+    assert "screening-db:/db" in setup and "--gpus" not in setup
+    assert setup[-2:] == ["/opt/leadopt/src/leadopt/adapters/boltz_database.py", "/db"]
+    assert not any(":/input/" in arg or ":/results/" in arg for arg in setup)
+    assert "screening-db:/data/custom:ro" in calls[-1]
+    assert "--gpus" in calls[-1] and "--network=none" in calls[-1]
+
+
+def test_existing_database_is_reused_offline(launch):
+    result, calls = launch("--resume", mount="/data/custom DB")
+    assert result.returncode == 0, result.stderr
+    assert all("--network=none" in args for args in calls if args[0] == "run")
+    assert any("screening-db:/db:ro" in args for args in calls)
+    assert "screening-db:/data/custom DB:ro" in calls[-1]
+    assert calls[-1][-1] == "--resume"
+
+
+def test_disabled_boltz2_needs_only_the_offline_gpu_image(launch):
+    result, calls = launch(mount="")
+    assert result.returncode == 0, result.stderr
+    assert "--gpus" in calls[-1] and "--network=none" in calls[-1]
+    assert not any("screening-db" in " ".join(args) for args in calls)
+
+
+def test_database_volume_cannot_be_a_host_directory(launch, monkeypatch):
+    monkeypatch.setenv("LEADOPT_DB_VOLUME", "/home/user")
+    result, calls = launch()
+    assert result.returncode == 2
+    assert not any(args[0] == "volume" or "--protein" in args for args in calls)
+
+
+def test_failed_probe_does_not_trigger_network_access_or_screening(launch):
+    result, calls = launch(probe=125)
+    assert result.returncode == 125
+    assert all("--network=none" in args for args in calls if args[0] == "run")
+    assert not any("--protein" in args for args in calls)
+
+
+@pytest.mark.parametrize(
+    "mount",
+    ["/", "/input", "/data/../results", "/results/run01", "/opt/leadopt", "/db:rw", "/db\nx"],
+)
+def test_unsafe_database_mount_is_rejected_before_provisioning(launch, mount):
+    result, calls = launch(mount=mount)
+    assert result.returncode == 2, result.stderr
+    assert not any(args[0] == "volume" or "--protein" in args for args in calls)
