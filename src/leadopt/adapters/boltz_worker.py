@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -16,7 +17,10 @@ from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+logger = logging.getLogger(__name__)
+
 VERSION = "2.2.1"
+STANDARDIZATION_CHANGED = "standardization_changed"
 CACHE = Path("/opt/boltz-cache")
 ASSETS = {
     "boltz2_conf.ckpt": "090e82ac8c92f5e943fa1b39e7410a44027bea7243c0bbb3caa67a77fc1428e1",
@@ -156,6 +160,15 @@ def _result(root, job, protein_ids):
     return result
 
 
+def _publish(output, result):
+    # A stopped worker must leave either a complete record or a retryable gap.
+    with TemporaryDirectory(dir=output.parent) as scratch:
+        name = result["id"] + ".json"
+        path = Path(scratch) / name
+        path.write_text(json.dumps(result, allow_nan=False))
+        path.replace(output / name)
+
+
 def _batch(request, device, jobs, output):
     # A new directory per attempt prevents cached structures from crossing inputs.
     with TemporaryDirectory(dir=output.parent) as scratch:
@@ -192,6 +205,7 @@ def _batch(request, device, jobs, output):
             env=dict(os.environ, CUDA_VISIBLE_DEVICES=device),
             cwd=work,
             stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
         )
         print(proc.stdout, file=sys.stderr)
@@ -206,9 +220,7 @@ def _batch(request, device, jobs, output):
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 print(f"Missing Boltz-2 result for {job['id']}: {exc}", file=sys.stderr)
                 continue
-            name = job["id"] + ".json"
-            (work / name).write_text(json.dumps(result, allow_nan=False))
-            (work / name).replace(output / name)
+            _publish(output, result)
         proc.check_returncode()
 
 
@@ -221,12 +233,18 @@ def predict(request):
         if (output / (job["id"] + ".json")).exists():
             raise ValueError("Stale Boltz-2 result")
         try:
-            if not _same_molecule(job["smiles"]):
-                raise ValueError("Standardization changed the ligand")
-        except (ValueError, RuntimeError, TypeError) as exc:
-            print(f"Rejected Boltz-2 job {job['id']}: {exc}", file=sys.stderr)
+            same = _same_molecule(job["smiles"])
+        except Exception:
+            # Third-party standardization failures do not prove a changed molecule.
+            logger.exception("Cannot standardize Boltz-2 job %s", job["id"])
             continue
-        valid.append(job)
+        if same is False:
+            _publish(
+                output,
+                {"id": job["id"], "smiles": job["smiles"], "rejected": STANDARDIZATION_CHANGED},
+            )
+        elif same is True:
+            valid.append(job)
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
         futures = [
             pool.submit(_batch, request, device, valid[i :: len(devices)], output)

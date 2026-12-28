@@ -131,9 +131,11 @@ def _alignments(folder: Path, queries: dict[str, Path]) -> None:
     for c, pairs in zip(chains, paired, strict=True):
         query = c["sequence"]
         hits = _rows(c["unpairedMsa"], query)
-        # Match Boltz-2's server conversion, including skipped gap-only partners.
-        rows = [(i, hit) for i, hit in enumerate(pairs[:8192]) if hit.strip("-")]
-        rows.extend((-1, hit) for hit in hits[1 if rows else 0 :])
+        # Chain queries always pair at key 0, even when no homologs pair.
+        # Skip gap-only partners without renumbering subsequent pairs.
+        rows = [(0, hits[0])]
+        rows.extend((i, hit) for i, hit in enumerate(pairs[1:8192], 1) if hit.strip("-"))
+        rows.extend((-1, hit) for hit in hits[1:])
         rows = rows[:16384]
         _check_depth([hit for _, hit in rows], query)
         queries[query].write_text("key,sequence\n" + "".join(f"{k},{s}\n" for k, s in rows))

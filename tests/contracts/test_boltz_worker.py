@@ -1,6 +1,7 @@
 """Run the actual worker boundary against simulated Boltz-2 CLI output."""
 
 import json
+import sys
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -13,7 +14,7 @@ from leadopt.adapters import boltz_worker as worker
 def batch(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-a,GPU-c")
-    monkeypatch.setattr(worker, "_same_molecule", lambda smiles: smiles != "CCC")
+    monkeypatch.setattr(worker, "_same_molecule", lambda smiles: True)
     template = tmp_path / "template.pdb"
     template.touch()
     msa = tmp_path / "0.a3m"
@@ -22,8 +23,7 @@ def batch(tmp_path, monkeypatch):
         "template": str(template),
         "proteins": [{"id": "A", "sequence": "AR", "msa": str(msa)}],
         "jobs": [
-            {"id": f"p{i}", "smiles": smiles}
-            for i, smiles in enumerate(["CCO", "CCN", "CCF", "CCC"])
+            {"id": f"p{i}", "smiles": smiles} for i, smiles in enumerate(["CCO", "CCN", "CCF"])
         ],
         "gpus": 2,
         "threads": 4,
@@ -82,7 +82,7 @@ def test_worker_shards_verified_ligands_and_shares_local_protein_inputs(batch, m
     monkeypatch.setattr(worker.subprocess, "run", run)
     worker.predict(batch)
     assert seen == {"GPU-a": ["p0", "p2"], "GPU-c": ["p1"]}
-    # p1 skipped by upstream, p3 changed during standardization.
+    # p1 skipped by upstream.
     assert sorted(p.stem for p in Path("results").iterdir()) == ["p0", "p2"]
     assert json.loads(Path("results/p2.json").read_text()) == {
         "id": "p2",
@@ -94,6 +94,34 @@ def test_worker_shards_verified_ligands_and_shares_local_protein_inputs(batch, m
     }
     with pytest.raises(ValueError, match="Stale"):
         worker.predict(batch)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, OSError, KeyError])
+def test_only_confirmed_standardization_changes_are_published_as_rejections(
+    batch, monkeypatch, error
+):
+    batch["jobs"].append({"id": "p3", "smiles": "CCC"})
+
+    def same_molecule(smiles):
+        if smiles == "CCN":
+            raise error("Standardization unavailable")
+        return {"CCO": False, "CCF": None, "CCC": True}[smiles]
+
+    def run(command, *, cwd, **kwargs):
+        assert [p.stem for p in Path(command[2]).glob("*.yaml")] == ["p3"]
+        _write(cwd, "p3")
+        return CompletedProcess(command, 0, stdout="")
+
+    monkeypatch.setattr(worker, "_same_molecule", same_molecule)
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    worker.predict(batch)
+    assert sorted(p.name for p in Path("results").iterdir()) == ["p0.json", "p3.json"]
+    assert json.loads(Path("results/p0.json").read_text()) == {
+        "id": "p0",
+        "smiles": "CCO",
+        "rejected": "standardization_changed",
+    }
+    assert json.loads(Path("results/p3.json").read_text())["affinity_pred_value"] == -1.5
 
 
 @pytest.mark.parametrize("override", [{"record_id": "other"}, {"value": float("nan")}])
@@ -143,6 +171,28 @@ def test_upstream_dummy_alignment_warning_invalidates_the_batch(batch, monkeypat
     with pytest.raises(ValueError, match="dummy MSA"):
         worker.predict(batch)
     assert not list(Path("results").iterdir())
+
+
+def test_dummy_msa_on_stderr_invalidates_only_the_affected_device_batch(batch, monkeypatch):
+    real_run = worker.subprocess.run
+
+    def run(command, *, env, cwd, **kwargs):
+        for path in Path(command[2]).glob("*.yaml"):
+            _write(cwd, path.stem)
+        if env["CUDA_VISIBLE_DEVICES"] == "GPU-c":
+            return CompletedProcess(command, 0, stdout="")
+        warning = "Warning: MSA does not match input sequence, creating dummy."
+        return real_run(
+            [sys.executable, "-c", f"import sys; print({warning!r}, file=sys.stderr)"],
+            cwd=cwd,
+            env=env,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    with pytest.raises(ValueError, match="dummy MSA"):
+        worker.predict(batch)
+    assert [p.stem for p in Path("results").iterdir()] == ["p1"]
 
 
 @pytest.mark.parametrize("name", ["p1", "../outside"])

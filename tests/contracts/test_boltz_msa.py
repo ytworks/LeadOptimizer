@@ -174,3 +174,29 @@ def test_paired_hits_keep_matching_keys_across_gap_only_partners(args):
     a, b = prepare_msa(**args, runtime=run)["proteins"]
     assert Path(a["msa"]).read_text() == "key,sequence\n0,AH\n2,AL\n-1,CC\n"
     assert Path(b["msa"]).read_text() == "key,sequence\n0,CE\n1,CA\n2,DaE\n-1,CC\n"
+
+
+@pytest.mark.parametrize("paired", ["", None, ">q\n{query}\n>gap\n--\n"])
+def test_multimer_query_keeps_shared_key_without_paired_hits(args, paired):
+    with args["receptor"].open("a") as stream:
+        stream.write("TER\n" + _atom(6, "CYX", 1) + _atom(7, "GLH", 2))
+
+    def run(argv, **kwargs):
+        folder = Path(argv[3])
+        folder.mkdir()
+        entries = [
+            {
+                "protein": {
+                    "sequence": query,
+                    "pairedMsa": paired.format(query=query) if paired else paired,
+                    "unpairedMsa": f">query\n{query}\n>a\nAR\n>b\nC-a\n",
+                }
+            }
+            for query in ("AH", "CE")
+        ]
+        (folder / "receptor.json").write_text(json.dumps({"sequences": entries}))
+
+    for protein in prepare_msa(**args, runtime=run)["proteins"]:
+        assert Path(protein["msa"]).read_text() == (
+            f"key,sequence\n0,{protein['sequence']}\n-1,AR\n-1,C-a\n"
+        )
