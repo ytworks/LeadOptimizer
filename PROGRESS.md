@@ -15,9 +15,10 @@ the actual FEP origin if only another anchor is connected to the seed.
 
 ## Current Status
 
-[Continuous search review](docs/plans/2026-12-28-continuous-review.md) is in
-progress. The unconnected parent of A5 hid a seed-relative loss in the
-five-generation pilot. Recheck the selection and unused path budget offline.
+[Continuous search review](docs/plans/2026-12-28-continuous-review.md) fixed
+seed-based ranking for disconnected parents, unused FEP capacity and legacy
+configuration checks. Image 0650502 passed 277 offline tests. Reranking
+changed only the second pick in generation five. No new MD ran.
 
 [Continuous search](docs/plans/2026-12-28-continuous-search.md) supports
 ten exploratory templates, variable MD limits and separate recommendations.
@@ -89,6 +90,13 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Verify ranking evidence and deferred routes
+
+The [review replay](docs/plans/2026-12-28-continuous-review.md) kept all ten
+recommendations and no confirmed hits. Both stereo modes passed 997 tests
+each with seven skips. A simulated bridge used two remaining edges within
+the three-edge limit, including on ledger replay.
 
 ### 2026-12-28 — Revisit evidence and held FEP capacity
 
