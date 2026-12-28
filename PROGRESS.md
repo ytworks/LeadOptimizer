@@ -15,19 +15,15 @@ the actual FEP origin if only another anchor is connected to the seed.
 
 ## Current Status
 
-[Continuous search](docs/plans/2026-12-28-continuous-search.md) is complete.
-Version 2 ranks up to ten exploratory parents, scales MD limits with active
-parents and publishes recommendations separately. Version 1 keeps strict
-promotion and fixed caps. Across 89,643 archived proposals, each of the three
-trials now selects ten parents and ten recommendations, with zero confirmed
-final hits. Image e2f86e5 completed a separate five-generation, eight-GPU
-BioHop pilot with two parents per generation, ten recommendations and no
-confirmed gains. The one-edge test cap prevented routes in generations 2–4.
-Two edges ran. The first failed QC and the last was unfavorable. Resume
-preserved stdout and the ledger. Full five-generation allocation (128 edges)
-was verified only in the ledger, without starting those calculations.
-Replanning generation two with six edges found one audited two-edge route
-without new MD. Both stereo modes passed 963 tests each, with seven skips.
+[Continuous search review](docs/plans/2026-12-28-continuous-review.md) is in
+progress. The unconnected parent of A5 hid a seed-relative loss in the
+five-generation pilot. Recheck the selection and unused path budget offline.
+
+[Continuous search](docs/plans/2026-12-28-continuous-search.md) supports
+ten exploratory templates, variable MD limits and separate recommendations.
+Image e2f86e5 completed a five-generation pilot with two parents per generation,
+ten recommendations and no confirmed gains. Two edges ran. Resume preserved
+stdout and the ledger. The 128-edge test exercised reservations only.
 
 [Preflight recovery](docs/plans/2026-12-27-preflight-helpers.md) preserves
 the priority of unused bridges and the roles of retried endpoints.
@@ -93,6 +89,11 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Revisit evidence and held FEP capacity
+
+[Review fixes](docs/plans/2026-12-28-continuous-review.md) cover three
+PR comments and loss of deferred candidates between evaluation waves.
 
 ### 2026-12-28 — Verify five generations on eight GPUs
 
