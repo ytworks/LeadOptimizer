@@ -13,6 +13,8 @@ FastMapper、cuFEP の各 HEAD に差分はなかった。下記の組合せで�
 | [FastMapper](https://github.com/ytworks/FastMapper/tree/8aa244f228a5b3fa1554ddca71122afa368fbba2) | `8aa244f228a5b3fa1554ddca71122afa368fbba2` | `planner._assess`、`intermediates.suggest/choose`、`output.export`、`fep.load_bundle`、`fastmapper-fep prepare` | 位置決め済みの重原子ビューを与え、実行する経路と補修辺を限定。失敗した束の一部分をそのまま起動しない |
 | [cuFEP](https://github.com/ytworks/cuFEP/tree/d2fe912b2a01f69135640e07753b3e1c7ebd88b8) | `d2fe912b2a01f69135640e07753b3e1c7ebd88b8` | `prep.protein.prepare_protein`、`rbfe.prep.prepared_edge`、`cufep rbfe run`、生成された `analyze.sh` | 準備済みの両脚を照合し、暗黙の代替を禁止。各辺の品質を検査して世代をまたぐ推定を再計算 |
 | [FLOWR.ROOT](https://github.com/jule-c/flowr_root/tree/739a33c2aab74d074dd24605b9a2e34dc809ae9c) | `739a33c2aab74d074dd24605b9a2e34dc809ae9c` | `flowr.scriptutil.load_model`、`flowr.gen.utils.load_data_from_pdb`、`flowr.gen.generate.generate_ligands_per_target` | [推論環境](flowr.md)、重みの検証、変更原子、出力の再検査、混合生成 |
+| [Boltz-2](https://github.com/jwohlwend/boltz/tree/v2.2.1) | [2.2.1](../docker/boltz2/boltz.lock) | `boltz predict` | [構造と親和性の予測](boltz2.md)、固定した重みと分子辞書、各候補の結果と順位 |
+| [ColabFold](https://github.com/sokrypton/ColabFold) | [1.6.3](../docker/boltz2/msa.lock) + [MMseqs2 18-8cc5c](https://github.com/soedinglab/MMseqs2/releases/tag/18-8cc5c) | `colabfold_search` | UniRef30 と環境配列 DB、受容体配列と MSA の一致、再開時の照合 |
 
 ## どのイメージで何を確認したか
 
