@@ -28,7 +28,6 @@ COPY --link --from=boltz-runtime /opt/boltz-python /opt/boltz-python
 COPY --link --from=boltz-runtime /opt/boltz /opt/boltz
 COPY --link --from=boltz-weights /opt/boltz-cache /opt/boltz-cache
 COPY --chmod=755 docker/boltz2/entrypoint.sh /usr/local/bin/leadopt-boltz2
-RUN /opt/boltz/bin/boltz --help && leadopt-boltz2 --verify-install
 # MMseqs2 Release 18, matching the prebuilt ColabFold databases. Keep the
 # search-only environment separate from both Boltz and LeadOptimizer.
 ADD --checksum=sha256:bd9b0234da5949ad528d5b5f9ea4cda9c1e23dce14b46c0791d4d919a76e61ce https://github.com/soedinglab/MMseqs2/releases/download/18-8cc5c/mmseqs-linux-avx2.tar.gz /tmp/mmseqs.tar.gz
@@ -41,3 +40,6 @@ RUN tar -xzf /tmp/mmseqs.tar.gz -C /usr/local/bin --strip-components=2 mmseqs/bi
  && colabfold_search --help
 WORKDIR /work
 USER 1000:1000
+# Exercise Numba's import-time cache as a non-root user. Do not bake a cache
+# owned by the build UID into the image used by other numerical UIDs.
+RUN --mount=type=tmpfs,target=/tmp /opt/boltz/bin/boltz --help && leadopt-boltz2 --verify-install
