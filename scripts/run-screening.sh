@@ -52,14 +52,20 @@ from leadopt.config import load_config
 from pathlib import Path
 try:
     cfg = load_config(Path("/input/constraints.yaml"))
+    if cfg.boltz2.enabled:
+        # Reject Docker volume syntax, traversal and shadowing inputs or runtime directories.
+        raw = cfg.boltz2.msa_database_dir
+        path = Path(raw)
+        reserved = "input results opt usr proc sys dev etc bin sbin lib lib64 work home root run var tmp"
+        if (
+            not raw.isprintable() or ":" in raw or path.anchor != "/" or len(path.parts) == 1
+            or ".." in path.parts or path.parts[1] in reserved.split()
+        ):
+            raise ValueError("Invalid container database directory (boltz2.msa_database_dir)")
+        print(path)
 except (OSError, ValueError, ImportError) as exc:
     from leadopt.cli import report_error
-    raise SystemExit(report_error("run", exc, compact=True))
-if cfg.boltz2.enabled:
-    path = cfg.boltz2.msa_database_dir
-    if not path.isprintable():
-        raise SystemExit(2)
-    print(Path(path))') || {
+    raise SystemExit(report_error("run", exc, compact=True))') || {
     code=$?
     # A config error printed its JSON into the substitution. Preserve Docker errors too.
     if [[ -n $mount ]]; then
@@ -72,13 +78,6 @@ if [[ -n $mount ]]; then
   volume=${LEADOPT_DB_VOLUME:-leadopt-colabfold-v1}
   if [[ ! $volume =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$ ]]; then
     echo 'LEADOPT_DB_VOLUME must be a named Docker volume' >&2
-    exit 2
-  fi
-  # Reject Docker volume syntax, path traversal and shadowing the application or inputs.
-  if [[ $mount != /* || $mount == *:* || $mount == *[[:cntrl:]]* ||
-        $mount/ == *//* || $mount/ == */../* || $mount/ == */./* ||
-        $mount/ =~ ^/(input|results|opt|usr|proc|sys|dev|etc|bin|sbin|lib|lib64|work|home|root|run|var|tmp)/ ]]; then
-    echo 'Invalid container database directory' >&2
     exit 2
   fi
   docker volume create "$volume" >/dev/null

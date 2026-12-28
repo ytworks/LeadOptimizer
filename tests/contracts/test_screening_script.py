@@ -193,11 +193,18 @@ def test_failed_probe_does_not_trigger_network_access_or_screening(launch):
         "/opt/leadopt",
         "/db:rw",
         "/db\nx",
+        "/db\tx",
         "/tmp",
         "/tmp/leadopt-cache",
     ],
 )
 def test_unsafe_database_mount_is_rejected_before_provisioning(launch, mount):
-    result, calls = launch(mount=mount)
+    Path("settings.yaml").write_text(
+        "schema_version: 2\nboltz2:\n  enabled: true\n  msa_database_dir: " + json.dumps(mount)
+    )
+    result, calls = launch()
     assert result.returncode == 2, result.stderr
+    error = json.loads(result.stdout)
+    assert error["status"] == error["stop_reason"] == "invalid_input"
+    assert error["run_id"] is None and error["generations_completed"] == 0
     assert not any(args[0] == "volume" or "--protein" in args for args in calls)
