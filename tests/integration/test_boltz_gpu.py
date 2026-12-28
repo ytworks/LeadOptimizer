@@ -87,35 +87,29 @@ def _verify(out):
     return summary
 
 
-@pytest.mark.skipif(
-    os.getenv("LEADOPT_TEST_BOLTZ_GPU") != "1" and not os.getenv("LEADOPT_BOLTZ_RESULT"),
-    reason="Requires an opt-in Boltz-2 GPU run or a stored screening result",
-)
-def test_offline_boltz2_screening_to_analyzed_tyk2_edge(tmp_path):
-    out = Path(os.getenv("LEADOPT_BOLTZ_RESULT") or tmp_path / "run01").resolve()
-    if os.getenv("LEADOPT_TEST_BOLTZ_GPU") != "1":
-        _verify(out)
-        return
+_NO_ROUTE = """
+from unittest.mock import patch
+from leadopt.cli import main
+with patch("leadopt.adapters.native.plan", return_value=None) as planner:
+    result = main()
+    if result == 0 and not planner.called:
+        raise AssertionError("Expected an attempted mapping")
+    raise SystemExit(result)
+"""
 
-    count = int(os.getenv("LEADOPT_BOLTZ_GPU_COUNT", "8"))
-    assert 1 <= count <= 8
+
+def _docker_command(inputs, out, count, *, no_route=False):
     devices = os.getenv("CUDA_VISIBLE_DEVICES")
     if devices:
         assert len(devices.split(",")) == count
     volume = os.getenv("LEADOPT_DB_VOLUME", "leadopt-colabfold-v1")
-    inputs = tmp_path / "input"
-    _inputs(inputs, _read(ROOT / "docker/dependencies.lock.json"))
-    cfg = yaml.safe_load((ROOT / "examples/leadopt.boltz2.smoke.yaml").read_text())
-    cfg["resources"].update(
-        gpu_count=count,
-        boltz2_gpu_limit=count,
-        rbfe_gpu_limit=count,
-        docking_gpu_limit=min(2, count),
-    )
-    (inputs / "constraints.yaml").write_text(yaml.safe_dump(cfg))
-    out.mkdir(parents=True, exist_ok=True)
-    assert not any(out.iterdir()), "Select a new result directory or unset LEADOPT_TEST_BOLTZ_GPU"
-    command = [
+    image = os.environ["LEADOPT_GPU_IMAGE"]
+    entry = [image]
+    if no_route:
+        # hard_quality governs optional repairs. It cannot forbid direct
+        # mappings. Simulate an empty plan only in the resampling test.
+        entry = ["--entrypoint", "/opt/leadopt/env/bin/python", image, "-I", "-c", _NO_ROUTE]
+    return [
         "docker",
         "run",
         "--rm",
@@ -133,7 +127,7 @@ def test_offline_boltz2_screening_to_analyzed_tyk2_edge(tmp_path):
         f"{volume}:/data/colabfold:ro",
         "-v",
         f"{out}:/results/run01",
-        os.environ["LEADOPT_GPU_IMAGE"],
+        *entry,
         "run",
         "--protein",
         "/input/target.pdb",
@@ -145,6 +139,33 @@ def test_offline_boltz2_screening_to_analyzed_tyk2_edge(tmp_path):
         "/results/run01",
         "--json",
     ]
+
+
+@pytest.mark.skipif(
+    os.getenv("LEADOPT_TEST_BOLTZ_GPU") != "1" and not os.getenv("LEADOPT_BOLTZ_RESULT"),
+    reason="Requires an opt-in Boltz-2 GPU run or a stored screening result",
+)
+def test_offline_boltz2_screening_to_analyzed_tyk2_edge(tmp_path):
+    out = Path(os.getenv("LEADOPT_BOLTZ_RESULT") or tmp_path / "run01").resolve()
+    if os.getenv("LEADOPT_TEST_BOLTZ_GPU") != "1":
+        _verify(out)
+        return
+
+    count = int(os.getenv("LEADOPT_BOLTZ_GPU_COUNT", "8"))
+    assert 1 <= count <= 8
+    inputs = tmp_path / "input"
+    _inputs(inputs, _read(ROOT / "docker/dependencies.lock.json"))
+    cfg = yaml.safe_load((ROOT / "examples/leadopt.boltz2.smoke.yaml").read_text())
+    cfg["resources"].update(
+        gpu_count=count,
+        boltz2_gpu_limit=count,
+        rbfe_gpu_limit=count,
+        docking_gpu_limit=min(2, count),
+    )
+    (inputs / "constraints.yaml").write_text(yaml.safe_dump(cfg))
+    out.mkdir(parents=True, exist_ok=True)
+    assert not any(out.iterdir()), "Select a new result directory or unset LEADOPT_TEST_BOLTZ_GPU"
+    command = _docker_command(inputs, out, count)
 
     def invoke(*args):
         result = subprocess.run(
@@ -168,11 +189,15 @@ def test_offline_boltz2_screening_to_analyzed_tyk2_edge(tmp_path):
 
 
 @pytest.mark.skipif(
-    os.getenv("LEADOPT_TEST_BOLTZ_RESAMPLE") != "1",
-    reason="Requires an opt-in GPU run through the screening launcher",
+    os.getenv("LEADOPT_TEST_BOLTZ_RESAMPLE") != "1" and not os.getenv("LEADOPT_RESAMPLE_RESULT"),
+    reason="Needs the GPU resampling test or its stored results",
 )
 def test_two_generations_resample_after_ineligible_mappings(tmp_path):
-    """Exercise the launcher, unmeasured parents and the two independent ranking passes."""
+    """Use real docking and prediction with an unavailable FEP route."""
+    out = Path(os.getenv("LEADOPT_RESAMPLE_RESULT") or tmp_path / "run02").resolve()
+    if os.getenv("LEADOPT_TEST_BOLTZ_RESAMPLE") != "1":
+        _verify_resample(out)
+        return
     inputs = tmp_path / "input"
     _inputs(inputs, _read(ROOT / "docker/dependencies.lock.json"))
     cfg = yaml.safe_load((ROOT / "examples/leadopt.boltz2.smoke.yaml").read_text())
@@ -182,30 +207,30 @@ def test_two_generations_resample_after_ineligible_mappings(tmp_path):
     cfg["generation"].update(proposals_per_generation=64, proposals_per_parent=64)
     cfg["boltz2"]["candidates_per_parent"] = 4
     cfg["docking"]["shortlist_per_parent"] = 2
-    # Keep real docking, prediction and mapping, with a strict negative control
-    # for MD. The separate production test above must still complete both legs.
-    cfg["mapping"] = {"hard_quality": 1.0, "intermediates": "off"}
     cfg["resources"].update(gpu_count=4, boltz2_gpu_limit=4, rbfe_gpu_limit=4)
     config = inputs / "constraints.yaml"
     config.write_text(yaml.safe_dump(cfg))
-    out = Path(os.getenv("LEADOPT_RESAMPLE_RESULT") or tmp_path / "run02").resolve()
-    assert not out.exists() or not any(out.iterdir())
-    command = [
-        ROOT / "scripts/run-screening.sh",
-        inputs / "target.pdb",
-        inputs / "seed.sdf",
-        config,
-        out,
-    ]
+    out.mkdir(parents=True, exist_ok=True)
+    assert not any(out.iterdir())
+    command = _docker_command(inputs, out, 4, no_route=True)
     result = subprocess.run(command, check=False, capture_output=True, text=True)
     assert result.returncode == 0, (result.stdout, result.stderr[-4000:])
-    summary = json.loads(result.stdout)
-    assert summary == _read(out / "summary.json")
+    assert json.loads(result.stdout) == _read(out / "summary.json")
+    _verify_resample(out)
+
+
+def _verify_resample(out):
+    summary = _read(out / "summary.json")
+    for name, checksum in summary["output_sha256"].items():
+        assert _digest(out / name) == checksum, name
     assert summary["status"] == "completed" and summary["generations_completed"] == 2
     assert summary["budget_used"]["rbfe_edges"] == 0
     events = [json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()]
     assert sum(e["stage"] == "boltz2_msa" and e.get("status") == "completed" for e in events) == 1
+    assert not any(e["stage"] == "rbfe" for e in events)
+    assert sum(e["stage"] == "boltz2" and e.get("status") == "completed" for e in events) == 4
     ranked = [e for e in events if e["stage"] == "boltz2_ranked"]
+    assert all(e["scored"] == 4 and e["shortlisted"] == 2 for e in ranked)
     assert [(e["generation"], e["resample"]) for e in ranked] == [
         (1, False),
         (1, True),

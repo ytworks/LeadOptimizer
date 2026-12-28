@@ -23,7 +23,8 @@ predictions on one and two GPUs with a small local MSA. The full local
 databases produced a shared MSA in 26.6 minutes. All 24 predictions on
 eight GPUs succeeded and 12 advanced. One production edge passed both
 legs and QC. The compound missed the fraction_csp3 condition. Resume
-preserved stdout, the ledger and reports. Two-generation testing is pending.
+preserved stdout, the ledger and reports. The two-generation GPU test
+simulates an unavailable mapping since hard_quality permits direct routes.
 
 [Seed-relative ranking](docs/plans/2026-12-28-seed-ranking.md) keeps the
 generating parent's direction and ranks measured candidates within each tier

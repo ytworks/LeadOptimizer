@@ -96,8 +96,10 @@ LEADOPT_TEST_BOLTZ_GPU=1 python3 -m pytest -q tests/integration/test_boltz_gpu.p
 
 再生成の試験には、同じ専用イメージと入力元を指定した状態で次を実行します。
 4 GPU で 2 世代を探索し、各世代の初回と再生成でそれぞれ 4 件を予測して
-2 件を選びます。マッピング品質の下限を 1.0 に上げ、FEP に進めない場合にも
+2 件を選びます。候補生成、ドッキング、MSA と推論を実行し、この試験だけは
+マッピング計画の応答を「経路なし」に固定します。FEP に進めない場合にも
 次世代の親を選べること、MSA 検索が 1 回で済むことを検査します。
+実際のマッピングと MD は上の 1 辺の試験で確認します。
 
 ```bash
 LEADOPT_TEST_BOLTZ_RESAMPLE=1 LEADOPT_RESAMPLE_RESULT="$PWD/results/tyk2-resample" \
