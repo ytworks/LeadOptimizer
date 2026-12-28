@@ -18,14 +18,14 @@ without changing the rules for exploratory parents or final hits.
 ## Current Status
 
 [Boltz-2 review fixes](docs/plans/2026-12-28-boltz2-review.md) are in progress.
-Both stereo modes passed 1,167 tests. New GPU validation is pending. In the original
-[screening run](docs/plans/2026-12-28-boltz2-screening.md), all 24 predictions on
-eight GPUs succeeded and 12 advanced. One production edge passed both
+Both stereo modes passed 1,168 tests. Image 85aff2d verified the 36 files
+of the legacy database and ran a fresh TYK2 screen. All 24 predictions
+on eight GPUs succeeded and 12 advanced. One production edge passed both
 legs and QC. The compound missed the fraction_csp3 condition. Resume
-preserved stdout, the ledger and reports. A four-GPU test with simulated
-unavailable mapping ran 16 predictions over two generations, with one
-MSA and a separate resample in each generation. Multi-generation MD and
-the combined FLOWR.ROOT image remain untested with this screening step.
+preserved stdout, the ledger and reports. The two-generation rejection
+test is running. The [original test](docs/plans/2026-12-28-boltz2-screening.md)
+also covered unavailable mappings. Multi-generation MD and the combined
+FLOWR.ROOT image remain untested with this screening step.
 
 [Seed-relative ranking](docs/plans/2026-12-28-seed-ranking.md) keeps the
 generating parent's direction and ranks measured candidates within each tier
@@ -96,6 +96,14 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Revalidate the production TYK2 edge
+
+The [revised screening](docs/plans/2026-12-28-boltz2-review.md) selected
+the same endpoint, ranked ninth before prediction. Its RBFE estimate
+was −0.605 kcal/mol relative to the seed (SE 0.056). Both resume and
+the stored-result check passed. The launcher also returned structured
+errors for unsafe database directories in a standalone Docker test.
 
 ### 2026-12-28 — Verify the eight review fixes on CPU
 
