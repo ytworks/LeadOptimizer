@@ -17,10 +17,9 @@ without changing the rules for exploratory parents or final hits.
 
 ## Current Status
 
-[Boltz-2 screening](docs/plans/2026-12-28-boltz2-screening.md) is complete.
-Both stereo modes passed 1,118 tests. Image 4038bba ran offline TYK2
-predictions on one and two GPUs with a small local MSA. The full local
-databases produced a shared MSA in 26.6 minutes. All 24 predictions on
+[Boltz-2 review fixes](docs/plans/2026-12-28-boltz2-review.md) are in progress.
+CPU and GPU validation of these changes is pending. In the original
+[screening run](docs/plans/2026-12-28-boltz2-screening.md), all 24 predictions on
 eight GPUs succeeded and 12 advanced. One production edge passed both
 legs and QC. The compound missed the fraction_csp3 condition. Resume
 preserved stdout, the ledger and reports. A four-GPU test with simulated
@@ -97,6 +96,12 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Address Boltz-2 review findings
+
+The [review plan](docs/plans/2026-12-28-boltz2-review.md) covers database
+recovery, launcher errors, MSA integrity and persistent ligand rejections.
+An entirely rejected batch will skip FEP and continue within budget.
 
 ### 2026-12-28 — Verify Boltz-2 screening on TYK2
 

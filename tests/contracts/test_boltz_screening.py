@@ -237,12 +237,10 @@ def test_empty_pool_needs_neither_alignment_nor_prediction(args, monkeypatch):
 @pytest.fixture
 def checked_db(tmp_path, monkeypatch):
     monkeypatch.setattr(boltz.shutil, "which", lambda program: program)
-    files = {}
-    for prefix in ("uniref30_2302_db", "colabfold_envdb_202108_db"):
-        for suffix in ("", "_seq", "_aln"):
-            for ext in ("", ".index", ".dbtype"):
-                name = prefix + suffix + ext
-                files[name] = (tmp_path / name).write_bytes(b"db")
+    files = {name: 2 if size else 0 for name, size in boltz.boltz_database.COMPONENTS.items()}
+    monkeypatch.setattr(boltz.boltz_database, "COMPONENTS", files)
+    for name, size in files.items():
+        (tmp_path / name).write_bytes(b"db"[:size])
     metadata = {"files": files, "version": boltz.boltz_database.VERSION}
     write_json(tmp_path / "LEADOPT_DB.json", metadata)
     return metadata

@@ -46,17 +46,48 @@ def test_space_check_counts_durable_bytes_but_not_sparse_holes(setup_db, monkeyp
         setup_db._check_space(tmp_path)
 
 
+def test_resume_counts_only_allocated_database_and_transfer_blocks(setup_db, monkeypatch, tmp_path):
+    parts = tmp_path / "uniref30_2302.db.parts"
+    parts.mkdir()
+    paths = [parts / "0", tmp_path / "uniref30_2302_db_taxonomy", tmp_path / "uniref30_2302_db_h"]
+    for path in paths:
+        path.write_bytes(b"x" * 65536)
+    (tmp_path / "other").write_bytes(b"y" * 65536)
+    (tmp_path / "uniref30_2302_db_seq").symlink_to(tmp_path / "other")
+    (tmp_path / "uniref30_2302_db_mapping").hardlink_to(paths[1])
+    needed = 940 * 10**9 - sum(p.stat().st_blocks * 512 for p in [parts, *paths])
+    monkeypatch.setattr(setup_db.shutil, "disk_usage", lambda _: SimpleNamespace(free=needed))
+    setup_db._check_space(tmp_path)
+    needed -= 1
+    with pytest.raises(OSError, match="Insufficient storage"):
+        setup_db._check_space(tmp_path)
+
+
 @pytest.fixture
 def installed(setup_db, monkeypatch, tmp_path):
+    sizes = {}
+    for prefix in ("uniref30_2302_db", "colabfold_envdb_202108_db"):
+        for suffix in ("", "_seq", "_aln", "_h", "_seq_h"):
+            for extension in ("", ".index", ".dbtype"):
+                sizes[prefix + suffix + extension] = 4
+        sizes[prefix + ".lookup"] = 4
+        sizes[prefix + ".GPU_READY"] = 0
+    sizes.update(uniref30_2302_db_mapping=4, uniref30_2302_db_taxonomy=4)
+    assert set(setup_db.COMPONENTS) == set(sizes)
+    monkeypatch.setattr(setup_db, "COMPONENTS", sizes)
+
     def archive(root, name):
         path = root / f"{name}.tar.gz"
         with tarfile.open(path, "w:gz") as tar:
-            if name.endswith(".db"):
-                for suffix in ("", "_seq", "_aln"):
-                    for extension in ("", ".index", ".dbtype"):
-                        info = tarfile.TarInfo(name[:-3] + "_db" + suffix + extension)
-                        info.size = 4
-                        tar.addfile(info, io.BytesIO(b"data"))
+            for component, size in sizes.items():
+                source = component.split("_db")[0] + ".db"
+                if component.endswith(("_mapping", "_taxonomy")):
+                    source = "uniref30_2302_newtaxonomy"
+                if source == name:
+                    info = tarfile.TarInfo(component)
+                    info.size = size
+                    info.mode = 0o600
+                    tar.addfile(info, io.BytesIO(b"data"))
         return path
 
     monkeypatch.setattr(setup_db.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**12))
@@ -72,7 +103,9 @@ def test_manifest_allows_offline_reuse_only_at_the_same_version(setup_db, instal
     setup_db.setup(installed.parent)
     assert installed.read_bytes() == content
     data = json.loads(content)
-    assert len(data["files"]) == 18
+    assert len(data["files"]) == 36
+    assert data["files"]["uniref30_2302_db.GPU_READY"] == 0
+    assert all((installed.parent / name).stat().st_mode & 0o004 for name in data["files"])
     data["version"]["mmseqs"] = "different"
     installed.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="different database version"):
@@ -89,6 +122,40 @@ def test_incomplete_local_install_cannot_appear_ready(setup_db, installed, compo
         installed.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="database components"):
         setup_db.setup(installed.parent)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "uniref30_2302_db_taxonomy",
+        "uniref30_2302_db_mapping",
+        "uniref30_2302_db_h",
+        "colabfold_envdb_202108_db_seq_h.index",
+        "colabfold_envdb_202108_db.lookup",
+        "colabfold_envdb_202108_db.GPU_READY",
+    ],
+)
+def test_verify_checks_all_files_even_with_legacy_manifest(setup_db, installed, name, legacy):
+    saved = json.loads(installed.read_text())
+    if legacy:
+        saved["files"] = {
+            prefix + suffix + ext: 4
+            for prefix in ("uniref30_2302_db", "colabfold_envdb_202108_db")
+            for suffix in ("", "_seq", "_aln")
+            for ext in ("", ".index", ".dbtype")
+        }
+        installed.write_text(json.dumps(saved))
+    before = installed.read_bytes()
+    assert setup_db.verify(installed.parent) == saved
+    assert installed.read_bytes() == before
+    path = installed.parent / name
+    path.write_bytes(b"!")
+    with pytest.raises(ValueError, match="database components"):
+        setup_db.verify(installed.parent)
+    path.unlink()
+    with pytest.raises(ValueError, match="database components"):
+        setup_db.verify(installed.parent)
 
 
 def _md5(data):

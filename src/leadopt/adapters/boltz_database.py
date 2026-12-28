@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import tarfile
 import time
@@ -24,7 +25,47 @@ ASSETS = {
 }
 VERSION = {"archives": ASSETS, "mmseqs": "18-8cc5c", "colabfold": "1.6.3"}
 MANIFEST = "LEADOPT_DB.json"
-COMPONENTS = tuple(
+# Expected extracted sizes for exactly the multipart archive revisions above.
+# The taxonomy update replaces UniRef's mapping and taxonomy files.
+COMPONENTS = {
+    "uniref30_2302_db": 8737721556,
+    "uniref30_2302_db.index": 833527570,
+    "uniref30_2302_db.dbtype": 4,
+    "uniref30_2302_db_aln": 27652568723,
+    "uniref30_2302_db_aln.index": 833745236,
+    "uniref30_2302_db_aln.dbtype": 4,
+    "uniref30_2302_db_h": 4400678360,
+    "uniref30_2302_db_h.index": 849484835,
+    "uniref30_2302_db_h.dbtype": 4,
+    "uniref30_2302_db_seq": 134187960766,
+    "uniref30_2302_db_seq.index": 9067667758,
+    "uniref30_2302_db_seq.dbtype": 4,
+    "uniref30_2302_db_seq_h": 43200163261,
+    "uniref30_2302_db_seq_h.index": 8910693488,
+    "uniref30_2302_db_seq_h.dbtype": 4,
+    "uniref30_2302_db.lookup": 1439030968,
+    "uniref30_2302_db.GPU_READY": 0,
+    "uniref30_2302_db_mapping": 5820218761,
+    "uniref30_2302_db_taxonomy": 685624453,
+    "colabfold_envdb_202108_db": 38269691744,
+    "colabfold_envdb_202108_db.index": 5123470946,
+    "colabfold_envdb_202108_db.dbtype": 4,
+    "colabfold_envdb_202108_db_aln": 48167910209,
+    "colabfold_envdb_202108_db_aln.index": 5082428674,
+    "colabfold_envdb_202108_db_aln.dbtype": 4,
+    "colabfold_envdb_202108_db_h": 9584855450,
+    "colabfold_envdb_202108_db_h.index": 4898131461,
+    "colabfold_envdb_202108_db_h.dbtype": 4,
+    "colabfold_envdb_202108_db_seq": 130858705931,
+    "colabfold_envdb_202108_db_seq.index": 19118858828,
+    "colabfold_envdb_202108_db_seq.dbtype": 4,
+    "colabfold_envdb_202108_db_seq_h": 25108896515,
+    "colabfold_envdb_202108_db_seq_h.index": 18036930897,
+    "colabfold_envdb_202108_db_seq_h.dbtype": 4,
+    "colabfold_envdb_202108_db.lookup": 8201100965,
+    "colabfold_envdb_202108_db.GPU_READY": 0,
+}
+LEGACY_COMPONENTS = tuple(
     prefix + suffix + extension
     for prefix in ("uniref30_2302_db", "colabfold_envdb_202108_db")
     for suffix in ("", "_seq", "_aln")
@@ -98,23 +139,41 @@ def download(root, name):
 
 def _files(root):
     files = {}
-    for name in COMPONENTS:
-        path = root / name
-        if not path.is_file() or not (size := path.stat().st_size):
-            raise ValueError(f"Missing or empty database component {name}")
-        files[name] = size
+    for name, size in COMPONENTS.items():
+        try:
+            info = (root / name).lstat()
+        except FileNotFoundError as exc:
+            raise ValueError(f"Missing database components: {name}") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError(f"Invalid database components: {name}")
+        files[name] = info.st_size
     return files
+
+
+def _setup_paths(root):
+    for name in COMPONENTS:
+        yield root / name
+    for name in ASSETS:
+        yield root / f"{name}.tar.gz"
+        yield root / f".{name}.ready"
+        parts = root / f"{name}.parts"
+        if not parts.is_symlink() and parts.is_dir():
+            yield parts
+            yield from (p for p in parts.iterdir() if p.name.isdecimal())
 
 
 def _check_space(root):
     # A partial archive is sparse. Only its allocated blocks, and the files
     # already extracted into this volume, count toward the original estimate.
-    names = [*COMPONENTS, *(f"{name}.tar.gz" for name in ASSETS)]
-    used = sum(
-        path.stat().st_blocks * 512
-        for name in names
-        if (path := root / name).is_file() and not path.is_symlink()
-    )
+    allocated = {}
+    for path in _setup_paths(root):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode):
+            allocated[info.st_dev, info.st_ino] = info.st_blocks * 512
+    used = sum(allocated.values())
     if shutil.disk_usage(root).free + used < 940 * 10**9:
         raise OSError("Insufficient storage for local MSA databases")
 
@@ -123,7 +182,11 @@ def verify(root):
     saved = json.loads((root / MANIFEST).read_text())
     if not isinstance(saved, dict) or saved.get("version") != VERSION:
         raise ValueError("Use a separate volume for a different database version")
-    if saved.get("files") != _files(root):
+    # Preserve the fingerprint of a read-only v1 volume after checking *all*
+    # its components against the same pinned release.
+    files = _files(root)
+    legacy = {name: files[name] for name in LEGACY_COMPONENTS}
+    if saved.get("files") not in (files, legacy):
         raise ValueError("Local database components differ from the manifest")
     return saved
 
@@ -153,8 +216,12 @@ def setup(root):
             (root / f".{name}.ready").touch()
             path.unlink()
     files = _files(root)
+    # The archives can carry restrictive modes. Screening runs as the caller.
+    for name in files:
+        (root / name).chmod(0o644)
     temp = root / f"{MANIFEST}.tmp"
     temp.write_text(json.dumps({"version": VERSION, "files": files}, sort_keys=True))
+    temp.chmod(0o644)
     temp.replace(manifest)
 
 
@@ -167,6 +234,7 @@ def _reader(path):
 
 
 if __name__ == "__main__":
+    os.umask(0o022)
     directory = Path(sys.argv[1])
     with (directory / ".setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
