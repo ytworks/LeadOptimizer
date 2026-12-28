@@ -11,6 +11,8 @@
 同梱例は `schema_version: 2`。旧 YAML（版の省略または `1`）は、親比の改善を
 確認できたときだけ親を更新し、固定の FEP 予算を使う。旧設定から移行する際は
 版を変更し、固定値で残したい上限以外は下記の `auto` を指定する。
+旧 YAML では全世代の推薦を出力しない。`search.recommended_count` は省略または
+既定値 10 のみ受け付ける。件数を変更する場合は `schema_version: 2` を指定する。
 旧実行の再開には元の設定と同じソフトウェアを使う。
 
 - `search.parents_per_generation` は各世代から選ぶ次の親の上限、`recommended_count`

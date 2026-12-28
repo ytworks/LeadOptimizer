@@ -194,3 +194,15 @@ def test_version_two_defaults_and_larger_parent_pool(tmp_path):
     assert larger.search.parents_per_generation == 30
     assert larger.search.max_children_per_lineage == 5
     assert larger.search.recommended_count == 4
+
+
+@pytest.mark.parametrize("prefix", ["", "schema_version: 1\n"])
+def test_legacy_settings_reject_changes_to_v2_recommendations(tmp_path, prefix):
+    with pytest.raises(ValueError, match="recommended_count.*schema_version"):
+        parse(tmp_path, prefix + "search: {recommended_count: 5}")
+    original = parse(tmp_path, prefix + "seed: 1")
+    explicit = parse(tmp_path, prefix + "seed: 1\nsearch: {recommended_count: 10}")
+    assert original == explicit
+    assert Config.model_validate_json(explicit.model_dump_json()) == original
+    current = parse(tmp_path, "schema_version: 2\nsearch: {recommended_count: 5}")
+    assert current.search.recommended_count == 5

@@ -315,6 +315,8 @@ class Config(_Section):
     @model_validator(mode="after")
     def validate_limits(self) -> Self:
         if self.schema_version == 1:
+            if self.search.recommended_count != Search.model_fields["recommended_count"].default:
+                raise ValueError("Changing search.recommended_count requires schema_version 2")
             # Preserve v1's fixed defaults without mutating shared section objects
             # or treating a newly added default as an explicitly requested value.
             if "parents_per_generation" not in self.search.model_fields_set:
