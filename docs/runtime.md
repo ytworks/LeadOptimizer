@@ -73,8 +73,12 @@ v2 では、生成親比（親が未接続ならシード比）で改善方向�
 - `templates.csv` の `selection_rank` と `selection_reason` は採用時の順位と区分を示す。
   `selection_evidence_origin` が `parent` または `seed` なら、その比較に使った
   ΔΔG と SE を `selection_ddg` と `selection_se` に保存する。`docking` のときは両方空欄にする。
-  `rbfe_improvement_confirmed=1` は当時の親比が `ΔΔG + k × SE < −δ親` を満たした記録。
-  その後にネットワークの推定値が変わっても当時の記録は維持する。
+  RBFE の両区分で結合順位に使う値は `selection_seed_bound_kcal_mol` で、
+  `selection_seed_ddg` と `selection_seed_se` から求める。親比がほぼ 0 でドッキング
+  区分に入った場合、シード比の測定値は残し、結合順位の値は空欄にする。
+  `parent_improvement_confirmed` と `seed_improvement_confirmed` は採用時にそれぞれの
+  改善条件を満たしたかを示す。`rbfe_improvement_confirmed` は従来どおり親比を示す。
+  後続の計算で最新値が変わっても当時の記録は維持する。
 - `recommended.csv` と `recommended.sdf` は完了した全世代の候補を最新のシード比で
   再選抜する。推薦基準は `recommendation_reason`、候補数は `n_recommended` に残る。
   初期シード比を評価できなかった候補の `seed_bound_kcal_mol` は空欄になる。

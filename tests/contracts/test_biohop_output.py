@@ -93,22 +93,40 @@ def test_seed_identity_reaches_each_view_and_does_not_become_the_comparison_pare
     )
     (final,) = _rows(tmp_path / "final.csv")
     assert {k: final[k] for k in active} == active
-    evidence = {"selection_evidence_origin", "selection_ddg", "selection_se"}
+    evidence = {
+        "selection_evidence_origin",
+        "selection_ddg",
+        "selection_se",
+        "selection_seed_ddg",
+        "selection_seed_se",
+        "selection_seed_bound_kcal_mol",
+    }
+    flags = {
+        "rbfe_improvement_confirmed",
+        "parent_improvement_confirmed",
+        "seed_improvement_confirmed",
+    }
     if schema_version == 2:
         (rec,) = _rows(tmp_path / "recommended.csv")
         assert {k: rec[k] for k in active} == active
         assert rec["selection_reason"] == rec["recommendation_reason"] == "rbfe_favorable"
         assert rec["selection_evidence_origin"] == "parent"
         assert all(filtered[key] == "" for key in evidence)
+        assert all(filtered[key] == "0" and rec[key] == "1" for key in flags)
     else:
         assert "selection_reason" not in active and not (tmp_path / "recommended.csv").exists()
-        assert evidence.isdisjoint(active)
-    assert Chem.SDMolSupplier(str(tmp_path / "final.sdf"))[0].GetProp("generation_seed_id") == "B1"
+        assert (evidence | flags).isdisjoint(active)
+    saved = Chem.SDMolSupplier(str(tmp_path / "final.sdf"))[0]
+    assert saved.GetProp("generation_seed_id") == "B1"
+    if schema_version == 2:
+        assert all(saved.GetProp(key) == active[key] for key in evidence | flags)
+    else:
+        assert (evidence | flags).isdisjoint(saved.GetPropNames())
     lineage = json.loads((tmp_path / "lineage.json").read_text())
     assert lineage["other_origins"][0]["generation_seed_id"] == "B2"
     first, second = lineage["proposals"]
     if schema_version == 1:
-        assert evidence.isdisjoint(first)
+        assert (evidence | flags).isdisjoint(first)
     assert first["is_biohop_product"] is True and second["is_biohop_product"] is False
     assert second["biohop_rule_ids"] == ["R1", "R1"]
     assert second["biohop_reference_ids"] == [["X", "Y"], ["X", "Y"]]

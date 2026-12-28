@@ -24,6 +24,7 @@ from leadopt.selection import (
     Candidate,
     assess,
     chemical_rules,
+    conservative_bound,
     improved,
     score_molecule,
     selection_reason,
@@ -134,6 +135,11 @@ _SELECTION_COLUMNS = (
     "selection_se",
     "rbfe_improvement_confirmed",
     "fep_origin",
+    "selection_seed_ddg",
+    "selection_seed_se",
+    "selection_seed_bound_kcal_mol",
+    "parent_improvement_confirmed",
+    "seed_improvement_confirmed",
 )
 
 
@@ -188,15 +194,25 @@ class GenerationRecord:
     selection_evidence_origin: str = ""
     selection_ddg: float | None = None
     selection_se: float | None = None
+    selection_seed_ddg: float | None = None
+    selection_seed_se: float | None = None
+    selection_seed_bound_kcal_mol: float | None = None
+    seed_improvement_confirmed: bool = False
+
+    @property
+    def parent_improvement_confirmed(self) -> bool:
+        """The original improvement flag always refers to the generating parent."""
+        return self.rbfe_improvement_confirmed
 
     def selection_fields(self):
         """Keep the selection-time evidence independent of the latest fit."""
         return {name: getattr(self, name) for name in _SELECTION_COLUMNS}
 
     def selection_csv(self):
-        fields = self.selection_fields()
-        fields["rbfe_improvement_confirmed"] = int(self.rbfe_improvement_confirmed)
-        return {k: "" if v is None else str(v) for k, v in fields.items()}
+        return {
+            k: "" if v is None else str(int(v) if isinstance(v, bool) else v)
+            for k, v in self.selection_fields().items()
+        }
 
     def seed_fields(self):
         """Each rule, atom group and reference group at the same index describe one route."""
@@ -263,23 +279,31 @@ def _validate_selection(record: GenerationRecord, endpoint: bool, config: Config
         # original decision only against the evidence retained at selection.
         parent = _historical_contrast(record.promotion_ddg, record.promotion_se, endpoint)
         evidence = _historical_contrast(record.selection_ddg, record.selection_se, endpoint)
-        reason = selection_reason(evidence)
-        if selection_reason(parent) != "docking_rank":
-            valid = record.selection_evidence_origin == "parent" and evidence == parent
-        elif reason != "docking_rank":
-            valid = (
-                record.selection_evidence_origin == "seed"
-                and record.candidate.parent_pose_id != seed
-                and parent.ddg is None
-            )
-        else:
+        vs_seed = _historical_contrast(
+            record.selection_seed_ddg, record.selection_seed_se, endpoint
+        )
+        # A measured zero against a connected parent still determines the tier.
+        # Reconstruct the tier independently of the label being validated.
+        origin, basis = ("parent", parent) if parent.ddg is not None else ("seed", vs_seed)
+        reason = selection_reason(basis)
+        if reason == "docking_rank":
             valid = record.selection_evidence_origin == "docking" and evidence.ddg is None
+        else:
+            valid = record.selection_evidence_origin == origin and evidence == basis
         rbfe = config.rbfe
-        confirmed = improved(parent, rbfe.uncertainty_multiplier, rbfe.min_gain_vs_parent_kcal_mol)
+        k = rbfe.uncertainty_multiplier
+        ranked = reason != "docking_rank"
+        bound = conservative_bound(vs_seed, k) if ranked else None
+        parent_gain = improved(parent, k, rbfe.min_gain_vs_parent_kcal_mol)
+        seed_gain = improved(vs_seed, k, rbfe.min_gain_vs_seed_kcal_mol)
         if (
             not valid
             or record.selection_reason != reason
-            or record.rbfe_improvement_confirmed != confirmed
+            or (record.candidate.parent_pose_id == seed and vs_seed != parent)
+            or (ranked and bound is None)
+            or record.selection_seed_bound_kcal_mol != bound
+            or record.parent_improvement_confirmed != parent_gain
+            or record.seed_improvement_confirmed != seed_gain
         ):
             raise ValueError("Selection conflicts with historical FEP evidence")
     elif (
@@ -288,6 +312,10 @@ def _validate_selection(record: GenerationRecord, endpoint: bool, config: Config
         or record.selection_evidence_origin
         or record.selection_ddg is not None
         or record.selection_se is not None
+        or record.selection_seed_ddg is not None
+        or record.selection_seed_se is not None
+        or record.selection_seed_bound_kcal_mol is not None
+        or record.seed_improvement_confirmed
         or record.rbfe_improvement_confirmed
         or record.promotion_ddg is not None
         or record.promotion_se is not None

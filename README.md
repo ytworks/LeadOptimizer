@@ -308,16 +308,24 @@ QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_al
 
 `selected` は `is_template` と `is_final` の論理和です。推薦だけでは 1 になりません。
 v2 の `selection_rank` は親に採用した時点の 1 始まりの順位です。
-`selection_evidence_origin` に比較元（`parent`、`seed`、`docking`）を残します。
-`selection_ddg` と `selection_se` はその時点で使った ΔΔG と SE（kcal/mol）です。
-ドッキング順位を使った場合は両方とも空欄です。採用されなかった候補は比較元も空欄です。
-シード比だけで改善を確認しても親比の改善フラグは付きません。
-`rbfe_improvement_confirmed=1` は、採用時に親比が品質条件を満たし、
-`ΔΔG + k × SE < −min_gain_vs_parent_kcal_mol` を満たしたことを示します。
-例えば既定の `k = 1`、改善幅 0 で `−0.05 ± 0.10 kcal/mol` なら、選択理由は
-`rbfe_favorable` でも、判定値が +0.05 のため `rbfe_improvement_confirmed=0` です。
-当時の親比は `promotion_ddg_vs_parent` と `promotion_se_vs_parent` に残します。
-再評価時も採用履歴は維持し、最終候補フラグと比較値を更新します。
+以下の欄は採用時の記録です。後続世代でネットワークが変わっても維持します。
+
+| 欄 | 読み方 |
+|---|---|
+| `selection_evidence_origin` | 区分を決めた比較元。`parent`、`seed`、`docking` のいずれか |
+| `selection_ddg`、`selection_se` | 区分に用いた ΔΔG と SE。ドッキング区分では空欄 |
+| `promotion_ddg_vs_parent`、`promotion_se_vs_parent` | 当時の生成親比。親が未接続なら空欄 |
+| `selection_seed_ddg`、`selection_seed_se` | 当時のシード比。比較できた場合に保存 |
+| `selection_seed_bound_kcal_mol` | 結合順位に使ったシード比の ΔΔG + k × SE。ドッキング区分では空欄 |
+| `parent_improvement_confirmed` | 生成親比が改善条件を満たすと 1。従来の `rbfe_improvement_confirmed` と同じ値 |
+| `seed_improvement_confirmed` | シード比が改善条件を満たすと 1。物性条件は別に判定 |
+
+両方の改善確認には品質検査と `ΔΔG + k × SE < −min_gain` を使います。改善幅は
+親比とシード比で個別に設定できます。例えば親が未接続でシード比が −3.0 ± 0.1 kcal/mol
+なら、既定設定で親比の改善確認は 0、シード比の改善確認は 1 です。親に選ばれなかった
+候補は上表の数値と比較元が空欄、確認フラグは 0 です。最新の判定には `ddg_vs_seed`、
+`se_vs_seed` と、物性や構造の条件も含めた `is_final` を参照してください。
+
 `fep_executed` と `fep_reused` で新規実行と再利用を区別します。
 `fep_reason` の `not_shortlisted` は親内での絞り込みで落ちた候補、
 `shortlisted_not_run` は絞り込みを通過し、予算枠などにより未実行の候補です。

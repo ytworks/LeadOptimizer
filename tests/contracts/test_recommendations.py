@@ -68,6 +68,9 @@ def test_docking_only_template_is_recommended_but_never_an_rbfe_result(tmp_path,
     assert template["selection_ddg"] == template["selection_se"] == ""
     assert float(template["control_score"]) == -7
     assert template["rbfe_improvement_confirmed"] == template["fep_executed"] == "0"
+    assert template["parent_improvement_confirmed"] == template["seed_improvement_confirmed"] == "0"
+    assert template["selection_seed_ddg"] == template["selection_seed_se"] == ""
+    assert template["selection_seed_bound_kcal_mol"] == ""
     assert template["ddg_vs_seed"] == template["promotion_se_vs_parent"] == ""
     (rec,) = _rows(tmp_path / "recommended.csv")
     assert rec["rank"] == "1" and rec["seed_bound_kcal_mol"] == ""
@@ -117,6 +120,11 @@ def test_seed_evidence_survives_later_parent_connection(tmp_path, docking_only, 
     assert float(row["selection_se"]) == pytest.approx(0.1)
     assert row["promotion_ddg_vs_parent"] == row["promotion_se_vs_parent"] == ""
     assert row["rbfe_improvement_confirmed"] == "0"
+    assert row["parent_improvement_confirmed"] == "0"
+    assert row["seed_improvement_confirmed"] == row["is_final"] == str(int(ddg < 0))
+    assert row["selection_seed_ddg"] == row["selection_ddg"]
+    assert row["selection_seed_se"] == row["selection_se"]
+    assert float(row["selection_seed_bound_kcal_mol"]) == pytest.approx(ddg + 0.1)
 
     history[2] = result.records
     observations.append(Observation("other", "seed", "unmeasured", 2 * ddg, 0.1, "p"))
@@ -142,10 +150,102 @@ def test_seed_evidence_survives_later_parent_connection(tmp_path, docking_only, 
     assert proposal["selection_evidence_origin"] == "seed"
     assert proposal["selection_ddg"] == pytest.approx(ddg)
     assert proposal["selection_se"] == pytest.approx(0.1)
+    assert proposal["parent_improvement_confirmed"] is False
+    assert proposal["seed_improvement_confirmed"] is (ddg < 0)
+    assert proposal["selection_seed_bound_kcal_mol"] == pytest.approx(ddg + 0.1)
     (mol,) = Chem.SDMolSupplier(str(tmp_path / "recommended.sdf"), removeHs=False)
     assert mol.GetProp("selection_evidence_origin") == "seed"
     assert float(mol.GetProp("selection_ddg")) == pytest.approx(ddg)
     assert not mol.HasProp("promotion_ddg_vs_parent")
+    assert mol.GetProp("seed_improvement_confirmed") == row["seed_improvement_confirmed"]
+    assert mol.GetProp("selection_seed_bound_kcal_mol") == row["selection_seed_bound_kcal_mol"]
+
+
+@pytest.mark.parametrize(
+    "parent_ddg,step,origin,parent_pass,seed_pass",
+    [
+        (-2.5, 0.15, "parent", False, True),
+        (-2.5, 0.0, "docking", False, True),
+        (2.0, -0.8, "parent", True, False),
+        (-0.5, -0.4, "parent", False, False),
+    ],
+)
+def test_seed_rank_and_flags_retain_their_own_reference(
+    tmp_path, docking_only, parent_ddg, step, origin, parent_pass, seed_pass
+):
+    child = replace(
+        docking_only,
+        candidate=replace(docking_only.candidate, parent_pose_id="B", generation=2),
+        fep_attempt_ids=("new",),
+        fep_reason="",
+    )
+    fit = fit_network(
+        "seed",
+        [
+            Observation("paid", "seed", "B", parent_ddg, 0.06, "p"),
+            Observation("new", "B", "A", step, 0.08, "p"),
+        ],
+        protocol="p",
+    )
+    config = Config(
+        properties={},
+        rbfe={
+            "uncertainty_multiplier": 2,
+            "min_gain_vs_parent_kcal_mol": 0.24,
+            "min_gain_vs_seed_kcal_mol": 0.7,
+        },
+    )
+    result = finish_generation(tmp_path, 2, [child], previous={1: ()}, fit=fit, config=config)
+    (row,) = _rows(result.files[2]["selected"])
+    assert row["selection_evidence_origin"] == origin
+    assert row["parent_improvement_confirmed"] == row["rbfe_improvement_confirmed"]
+    assert row["parent_improvement_confirmed"] == str(int(parent_pass))
+    assert row["seed_improvement_confirmed"] == str(int(seed_pass))
+    assert float(row["selection_seed_ddg"]) == pytest.approx(parent_ddg + step)
+    assert float(row["selection_seed_se"]) == pytest.approx(0.1)
+    if origin == "docking":
+        assert row["selection_seed_bound_kcal_mol"] == row["selection_ddg"] == ""
+    else:
+        assert float(row["selection_ddg"]) == pytest.approx(step)
+        assert float(row["selection_seed_bound_kcal_mol"]) == pytest.approx(parent_ddg + step + 0.2)
+
+
+def test_measured_seed_loss_cannot_be_relabelled_as_docking(tmp_path, docking_only):
+    child = replace(
+        docking_only,
+        candidate=replace(docking_only.candidate, parent_pose_id="open", generation=2),
+        fep_attempt_ids=("edge",),
+        fep_reason="",
+    )
+    fit = fit_network("seed", [Observation("edge", "seed", "A", 7.56, 0.17, "p")], protocol="p")
+    config = Config(properties={})
+    result = finish_generation(tmp_path, 2, [child], previous={1: ()}, fit=fit, config=config)
+    edited = replace(
+        result.records[0],
+        selection_reason="docking_rank",
+        selection_evidence_origin="docking",
+        selection_ddg=None,
+        selection_se=None,
+        selection_seed_bound_kcal_mol=None,
+    )
+    with pytest.raises(ValueError, match="evidence"):
+        write_generation_csv(tmp_path, 2, [edited], fit=fit, config=config, final_pose_ids=set())
+
+
+def test_seed_gain_does_not_depend_on_property_compliance_or_parent_threshold(
+    tmp_path, docking_only
+):
+    child = replace(docking_only, fep_attempt_ids=("edge",), fep_reason="")
+    fit = fit_network("seed", [Observation("edge", "seed", "A", -0.8, 0.2, "p")], protocol="p")
+    config = Config(
+        rbfe={"min_gain_vs_parent_kcal_mol": 1.0},
+        properties={"mw": {"final": [0, 300], "target": [0, 300], "weight": 1, "scale": 50}},
+    )
+    result = finish_generation(tmp_path, 1, [child], previous={}, fit=fit, config=config)
+    (row,) = _rows(result.files[1]["fep"])
+    assert "property:mw" in json.loads(row["final_failures"])
+    assert row["is_final"] == row["parent_improvement_confirmed"] == "0"
+    assert row["seed_improvement_confirmed"] == "1"
 
 
 @pytest.mark.parametrize("ddg,origin", [(0.0, "docking"), (1.0, "parent")])
@@ -159,6 +259,7 @@ def test_rerank_clears_selection_and_preserves_zero_parent_measurement(
     (selected,) = result.records
     assert selected.selection_evidence_origin == origin
     assert selected.promotion_ddg == ddg
+    assert selected.selection_seed_ddg == ddg
     if ddg == 0.0:
         assert selected.selection_ddg is selected.selection_se is None
     reranked = finish_generation(
@@ -212,6 +313,11 @@ def test_invalid_exploratory_provenance_cannot_be_selected(
         {"selection_se": 0.0},
         {"selection_se": None},
         {"selection_se": 0.5},
+        {"selection_seed_ddg": None},
+        {"selection_seed_se": 0.0},
+        {"selection_seed_bound_kcal_mol": -0.8},
+        {"selection_seed_bound_kcal_mol": None},
+        {"seed_improvement_confirmed": False},
     ],
 )
 def test_selection_snapshot_must_match_available_parent(tmp_path, docking_only, changes):
@@ -320,7 +426,16 @@ def test_altered_generation_route_cannot_enter_cross_generation_outputs(
 
 @pytest.mark.parametrize(
     "column,value",
-    [("selection_evidence_origin", "seed"), ("selection_ddg", "-1"), ("selection_se", "0.1")],
+    [
+        ("selection_evidence_origin", "seed"),
+        ("selection_ddg", "-1"),
+        ("selection_se", "0.1"),
+        ("selection_seed_ddg", "-1"),
+        ("selection_seed_se", "0.1"),
+        ("selection_seed_bound_kcal_mol", "-0.9"),
+        ("parent_improvement_confirmed", "1"),
+        ("seed_improvement_confirmed", "1"),
+    ],
 )
 def test_altered_selection_cannot_be_published(tmp_path, docking_only, column, value):
     run = _publish(
@@ -378,6 +493,10 @@ def test_recommendation_tracks_latest_evidence_while_selection_stays_historical(
     assert rec["fep_origin"] == "bridge" and rec["parent_pose_id"] == "seed"
     assert rec["selection_reason"] == "rbfe_favorable" and rec["rbfe_improvement_confirmed"] == "1"
     assert float(rec["promotion_ddg_vs_parent"]) == pytest.approx(-0.7)
+    assert rec["parent_improvement_confirmed"] == rec["seed_improvement_confirmed"] == "1"
+    assert float(rec["selection_seed_ddg"]) == pytest.approx(-0.7)
+    assert float(rec["selection_seed_bound_kcal_mol"]) == pytest.approx(-0.7 + 0.02**0.5)
+    assert rec["seed_bound_kcal_mol"] == ""
     assert rec["recommendation_reason"] == "docking_rank" and rec["ddg_vs_seed"] == ""
     assert rec["seed_qc"] == "pending" and rec["is_final"] == "0"
     assert not _rows(tmp_path / "final.csv")

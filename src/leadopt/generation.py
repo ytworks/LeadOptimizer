@@ -10,6 +10,7 @@ from leadopt.network import NetworkFit
 from leadopt.selection import (
     Decision,
     final_candidates,
+    improved,
     next_templates,
     ranked_candidates,
     selection_evidence,
@@ -75,11 +76,16 @@ def finish_generation(
                     selection_evidence_origin="",
                     selection_ddg=None,
                     selection_se=None,
+                    selection_seed_ddg=None,
+                    selection_seed_se=None,
+                    selection_seed_bound_kcal_mol=None,
                     rbfe_improvement_confirmed=False,
+                    seed_improvement_confirmed=False,
                 )
             return record
         rank, decision = selection
         origin, evidence = selection_evidence(decision, fit) if exploratory else ("", None)
+        rbfe = config.rbfe
         return replace(
             record,
             is_template=True,
@@ -90,7 +96,16 @@ def finish_generation(
             selection_evidence_origin=origin,
             selection_ddg=evidence.ddg if evidence else None,
             selection_se=evidence.se if evidence else None,
+            selection_seed_ddg=decision.seed.ddg if exploratory else None,
+            selection_seed_se=decision.seed.se if exploratory else None,
+            selection_seed_bound_kcal_mol=(
+                decision.seed_bound if origin in {"parent", "seed"} else None
+            ),
             rbfe_improvement_confirmed=exploratory and not decision.promotion_failures,
+            seed_improvement_confirmed=exploratory
+            and improved(
+                decision.seed, rbfe.uncertainty_multiplier, rbfe.min_gain_vs_seed_kcal_mol
+            ),
         )
 
     marked = tuple(mark(r) for r in current)
