@@ -85,7 +85,7 @@ def test_last_repair_edge_can_reconnect_an_endpoint_after_the_second_wave(held, 
     search._generate = lambda *args: {}
     search._admissible = lambda _: wave == "next"
 
-    def evaluate(n, parents, rows, queues, stage, endpoints, edges):
+    def evaluate(n, parents, rows, queues, stage, endpoints, edges, *, prior=None):
         # The first pass has six charges including one repair. The seventh
         # spends the held edge and leaves exactly one independent recheck.
         if stage == "first":
@@ -93,12 +93,14 @@ def test_last_repair_edge_can_reconnect_an_endpoint_after_the_second_wave(held, 
             search.repair_remaining -= 1
         else:
             assert stage == wave
+            assert edges == 2
             rows.update(pending)
         job = SimpleNamespace(
             calculations={stage: ("seed", stage)}, endpoints=(stage,), manifest_sha256=stage
         )
         search.db.reserve(n, job, "v")
         search.edges[stage] = {"generation": n, "a": "seed", "b": stage}
+        return {}
 
     def execute(job, *, reserve, **kwargs):
         reserve(job)

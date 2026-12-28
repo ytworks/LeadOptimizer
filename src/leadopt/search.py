@@ -101,6 +101,14 @@ def _unattempted(record):
     return not (record.fep_attempt_ids or record.helper_attempt_ids or record.fep_reused)
 
 
+def _next_queues(original, queues, records, underfunded, edges):
+    """Merge untouched and budget-deferred targets in the original shortlist order."""
+    eligible = {k for k, previous in underfunded.items() if edges > previous}
+    for pid, order in original.items():
+        pending = set(queues[pid]) | eligible
+        queues[pid] = [k for k in order if k in pending and _unattempted(records[k])]
+
+
 def _requeue(queue, targets, records):
     """Undo only provisional decisions. Keep the original mapping diagnostics."""
     pending = tuple(k for k in targets if _unattempted(records[k]))
@@ -740,11 +748,15 @@ class Search:
                 fep_reason=",".join(reasons),
             )
 
-    def _evaluate(self, n, parents, records, queues, wave, endpoints, edges):
-        """Redistribute spare slots, keeping the parent of each proposal fixed."""
+    def _evaluate(self, n, parents, records, queues, wave, endpoints, edges, *, prior=None):
+        """Redistribute spare slots and return the last budget-only refusals."""
         round_no = 0
         retry = {}
         deferred = {}
+        prior = dict(prior or {})
+        # A parent can exhaust its local redistribution queue before the
+        # generation releases the resample hold. Preserve that evidence.
+        underfunded = {}
         redistributing = False
         exploratory = self.config.schema_version == 2
         order = sorted(parents)
@@ -795,7 +807,7 @@ class Search:
                 active.sort(key=lambda pid: served[pid])
             for i, pid in enumerate(active):
                 if not endpoints or not edges:
-                    return
+                    return underfunded
                 p = parents[pid]
                 queue = queues[pid]
                 if redistributing:
@@ -805,6 +817,15 @@ class Search:
                         continue
                 count = len(active) - i
                 share = edges if redistributing else ceil(edges / count)
+                if prior:
+                    # The generation balance may have grown while this
+                    # parent's share is unchanged or has already shrunk.
+                    for k in tuple(queue):
+                        if prior.get(k, 0) >= share:
+                            deferred.setdefault(pid, {})[k] = prior[k]
+                            queue.remove(k)
+                    if not queue:
+                        continue
                 limit = min(ceil(endpoints / count), share)
                 if exploratory and len(parents) > 1 and not served[pid]:
                     limit = 1
@@ -850,6 +871,9 @@ class Search:
                                 )
                             break
                 edge_cap = 1 if origin != base else share
+                for k in targets:
+                    underfunded.pop(k, None)
+                    prior.pop(k, None)
                 job = native.plan(
                     work,
                     receptor=self.receptor,
@@ -874,14 +898,22 @@ class Search:
                 if job is None:
                     if prefer_history and "retry_with_history" in reasons.values():
                         continue
-                    if (
-                        not recovering
-                        and origin == base
-                        and share < edges
-                        and (self.config.mapping.intermediates != "off" or len(targets) > 1)
-                        and share <= self.config.mapping.max_intermediates_per_path
-                    ):
-                        deferred.setdefault(pid, {}).update(dict.fromkeys(targets, share))
+                    if not recovering and origin == base:
+                        # Without diagnostics keep the old in-wave estimate,
+                        # but only explicit budget refusals cross the barrier.
+                        mapping = self.config.mapping
+                        possible = (
+                            not self.audit
+                            and (mapping.intermediates != "off" or len(targets) > 1)
+                            and share <= mapping.max_intermediates_per_path
+                        )
+                        for k in targets:
+                            if reasons.get(k) == "insufficient_path_budget":
+                                underfunded[k] = share
+                            elif not possible:
+                                continue
+                            if share < edges:
+                                deferred.setdefault(pid, {})[k] = share
                     for k in targets:
                         records[k] = replace(
                             records[k], fep_reason=reasons.get(k, "no_feasible_path")
@@ -914,9 +946,10 @@ class Search:
                     continue
                 # Only a surviving plan establishes a meaningful per-target
                 # allowance. A discarded plan would leave stale retry entries.
-                if not redistributing and not recovering and origin == base:
+                if not recovering and origin == base:
                     for k, available in _underfunded_paths(targets, job, edge_cap):
-                        if available < edges:
+                        underfunded[k] = available
+                        if not redistributing and available < edges:
                             deferred.setdefault(pid, {})[k] = available
                 if admitted:
                     # Only a committed route consumes a shortlisted bridge.
@@ -932,6 +965,7 @@ class Search:
                         retry[pid] = {k: job.paths[k] for k in pending}
                         self.runtime.emit("preparation_replan", endpoints=pending, parent=pid)
             round_no += 1
+        return underfunded
 
     def _verify_cycles(self, n, records, edge_limit):
         """Reconnect current held endpoints through one unused direct edge each."""
@@ -1061,31 +1095,26 @@ class Search:
         self.repair_remaining = limits.repair_priority
         self.runtime.emit("generation", generation=n, parents=list(parents), limits=asdict(limits))
         queues = self._generate(n, parents, False, records)
-        self._evaluate(
+        original = {pid: tuple(queue) for pid, queue in queues.items()}
+        underfunded = self._evaluate(
             n, parents, records, queues, "first", limits.initial_endpoints, limits.initial_edges
         )
         self._verify_cycles(n, records, limits.initial_edges)
-        if self._admissible(records):
-            self._evaluate(
-                n, parents, records, queues, "next", limits.held_endpoint, limits.held_edge
-            )
-        elif cfg.search.max_resamples_without_promotion:
-            # Use the unspent balance of this generation only. Never top up the limits.
-            spent = sum(e["generation"] == n for e in self.edges.values())
-            slots = sum(bool(r.fep_attempt_ids) for r in records.values())
-            left = limits.initial_edges + limits.held_edge - spent
-            if left and slots < limits.endpoints:
+        # On resume the database may already include later waves. Count only
+        # replayed attempts through this barrier, including cycle verification.
+        edges = limits.edges - sum(e["generation"] == n for e in self.edges.values())
+        endpoints = limits.endpoints - sum(bool(r.fep_attempt_ids) for r in records.values())
+        if edges > 0 and endpoints > 0:
+            if self._admissible(records):
+                if limits.held_endpoint:
+                    _next_queues(original, queues, records, underfunded, edges)
+                    self._evaluate(
+                        n, parents, records, queues, "next", endpoints, edges, prior=underfunded
+                    )
+            elif cfg.search.max_resamples_without_promotion:
                 q = self._generate(n, parents, True, records)
-                self._evaluate(
-                    n,
-                    parents,
-                    records,
-                    q,
-                    "resample",
-                    limits.endpoints - slots,
-                    left,
-                )
-        self._verify_cycles(n, records, limits.initial_edges + limits.held_edge)
+                self._evaluate(n, parents, records, q, "resample", endpoints, edges)
+        self._verify_cycles(n, records, limits.edges)
 
     def _publish(self, fit):
         self.files = publish(
