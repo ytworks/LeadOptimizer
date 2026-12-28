@@ -18,7 +18,9 @@ seeds. Keep the generation's original parent for docking and RBFE.
 All three large TYK2 runs stopped at generation one without a confirmed gain.
 Version 2 ranks up to ten exploratory parents, scales MD limits with active
 parents and publishes recommendations separately. Version 1 keeps strict
-promotion and fixed caps. CPU tests passed. Historical and GPU checks remain.
+promotion and fixed caps. Across 89,643 archived proposals, each of the three
+trials now selects ten parents and ten recommendations, with zero confirmed
+final hits. The GPU verification is pending.
 
 [Preflight recovery](docs/plans/2026-12-27-preflight-helpers.md) preserves
 the priority of unused bridges and the roles of retried endpoints.
@@ -93,6 +95,13 @@ unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
 
+### 2026-12-28 — Honor first choices and verify ranking evidence
+
+The [replay](docs/plans/2026-12-28-continuous-search.md) verified 22,980
+accepted poses. A three-edge route gets a second chance before another
+parent's second endpoint. Validate output coordinates and FEP provenance,
+retain rejection reasons and cap replay telemetry at the run-wide balance.
+
 ### 2026-12-28 — Rank exploratory templates and allocate FEP per active parent
 
 [Version 2](docs/plans/2026-12-28-continuous-search.md) preserves the docking
@@ -114,43 +123,3 @@ to two. No stale target was submitted. The tests used simulated admissions.
 
 The [retry plan](docs/plans/2026-12-27-retry-budget.md) covers the case
 where the queue shrinks after another parent spends the shared budget.
-
-### 2026-12-27 — Recover prepared routes with their shortlisted bridges
-
-[Recovery tests](docs/plans/2026-12-27-preflight-helpers.md) verified
-the three-edge shared route, retry failures, CSV roles and ledger replay.
-Saved TYK2 results reproduced seven QC passes and all four output tables.
-No new MD or image build was performed.
-
-### 2026-12-27 — Preserve shortlisted bridges after preparation failures
-
-[Recovery plan](docs/plans/2026-12-27-preflight-helpers.md) covers two
-cases from the review of 6fbf724 and the separate roles of endpoints
-and bridge candidates during a retry.
-
-### 2026-12-27 — Verify rescue retries and analysis recovery
-
-[Five follow-up fixes](docs/plans/2026-12-27-rescue-followup.md) prevent
-duplicate submissions, false partial results and stranded analysis.
-The three generation exports and edge table match the previous replay
-byte for byte. The CLI recovery regression used simulated MD.
-
-### 2026-12-27 — Start rescue follow-up
-
-[PR #2 follow-up](docs/plans/2026-12-27-rescue-followup.md) covers stale
-routing decisions, CPU analysis recovery, screening counts and helper poses.
-
-### 2026-12-27 — Complete the four-candidate GPU rescue
-
-[Seven shared edges](docs/plans/2026-12-27-mapping-rescue.md) resolved the
-four direct element mismatches within the eight-edge cap. Independent signed
-path sums and uncertainties agreed with all six endpoint contrasts. A
-three-input run and its resume verified the rebuilt CLI separately.
-
-### 2026-12-27 — Verify alternative mappings and preserve FEP roles
-
-[Mapping rescue](docs/plans/2026-12-27-mapping-rescue.md) now checks
-Kartograf before MD, tries paid prefixes and accepted poses before docking
-virtual intermediates, and records bridge-only participation separately.
-Review fixes cover core thresholds, BioHop selection, stereochemistry,
-provenance, and build integrity. The previous CSV format still replays.

@@ -185,3 +185,30 @@ def test_failed_probe_retains_its_own_manifest_when_no_network_survives(probe):
     log = folder.parent / "mapping_diagnostics.jsonl"
     issues = [json.loads(line) for line in log.read_text().splitlines()]
     assert [issue["manifest"] for issue in issues] == [report["manifest"]] * 2
+
+
+@pytest.mark.parametrize("source", ["probe", "preparation"])
+@pytest.mark.parametrize(
+    "route_base,expected",
+    [
+        ("seed", "element_mismatch"),  # P is unmeasured. The direct attempt starts at seed.
+        ("P", ""),  # P is measured. A paid P-to-seed prefix makes this an indirect attempt.
+    ],
+)
+def test_seed_edge_rejection_depends_on_the_direct_route_base(
+    tmp_path, source, route_base, expected
+):
+    audit = MappingAudit(None)
+    child = Candidate("S", "C", "P", 2, "L", None)
+    records = {"C": GenerationRecord(child, "C", "batch", -8)}
+    failures = [{"a": "seed", "b": "C", "reason": "element_mismatch"}]
+    if source == "probe":
+        plan = {"parent": "seed", "mapping_failures": failures, "paths": {}, "rejected": {}}
+        (tmp_path / "map").mkdir()
+        (tmp_path / "map/leadopt-plan.json").write_text(json.dumps(plan))
+        audit.collect(tmp_path, records, route_base=route_base)
+    else:
+        audit.record_rejections(tmp_path, "seed", records, failures, route_base=route_base)
+    assert records["C"].direct_mapping_reason == expected
+    assert records["C"].candidate.parent_pose_id == "P"
+    assert audit.blocked == {frozenset(("seed", "C"))}

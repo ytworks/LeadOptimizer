@@ -178,9 +178,11 @@ def remaining_work(path: Path, generation: int | None, config: Config):
                 "SELECT COUNT(*) FROM endpoints WHERE generation=?", (generation,)
             ).fetchone()
             limits = generation_limits(db, config, generation)
+            # During replay, later generations can already have spent the balance.
+            available = max(0, total_edge_limit(config) - total)
             remaining = {
-                "rbfe_edges_total": max(0, total_edge_limit(config) - total),
-                "rbfe_edges_generation": max(0, limits.edges - active),
+                "rbfe_edges_total": available,
+                "rbfe_edges_generation": max(0, min(available, limits.edges - active)),
                 "endpoints_generation": max(0, limits.endpoints - endpoints),
             }
             (reserved,) = db.execute(

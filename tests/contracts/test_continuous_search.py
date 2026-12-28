@@ -174,3 +174,52 @@ def test_each_parent_gets_first_choice_before_second_and_resampling(tmp_path, mo
     s._evaluate(2, parents, records, queues, "first", 7, 11)
     assert sorted(order[:4]) == list("ABCD")
     assert len(order) == 7
+
+
+def test_recheck_unserved_parent_before_granting_second_endpoint(tmp_path, monkeypatch):
+    s = _search(tmp_path)
+    parents = {p: Parent(p, pose("Cc1ccccc1", 0), (), p) for p in "ABC"}
+    queues = {p: [f"{p}{i}" for i in range(3)] for p in parents}
+    records = {
+        k: GenerationRecord(Candidate(k, k, p, 2, p, pose("Clc1ccccc1", 0)), k, "b", -7.0)
+        for p in parents
+        for k in queues[p]
+    }
+    s.repair_remaining = 0
+    launched = []
+
+    def plan(work, *, candidates, docking_parent_id, max_edges, max_endpoints, **kwargs):
+        picks = tuple(candidates)[:max_endpoints]
+        cost = len(picks) + (2 if docking_parent_id == "A" else 0)
+        if cost > max_edges:
+            return None
+        return SimpleNamespace(endpoints=picks, edges=range(cost), rejected={})
+
+    monkeypatch.setattr(native, "plan", plan)
+    s._compute = lambda job, *a: launched.extend(job.endpoints) or True
+    s._evaluate(2, parents, records, queues, "first", 5, 5)
+    assert launched == ["B0", "C0", "A0"]
+
+
+def test_connected_anchor_is_preserved_for_unmeasured_generators(tmp_path):
+    s = _search(tmp_path)
+    original = pose("Cc1ccccc1", 0)
+    s.poses["A"] = original
+    s.observations.append(Observation("paid", "seed", "A", -0.4, 0.2, "v"))
+    c = Candidate("S", "C", "unmeasured", 2, "L", pose("Clc1ccccc1", 0))
+    rows = {"C": GenerationRecord(c, "C", "batch", -8.0, control_score=-6.0)}
+    job = SimpleNamespace(
+        poses={"A": pose("Cc1ccccc1", 0.00004), "C": c.mol},
+        paths={"C": ("A", "C")},
+        calculations={"new": ("A", "C")},
+    )
+    s._check_anchors(job, rows)
+    s._record(job, 2, rows, QCReport((Observation("new", "A", "C", -0.3, 0.1, "v"),), {}))
+    assert rows["C"].fep_path == ("seed", "A", "C")
+    assert rows["C"].fep_origin == "A"
+    assert rows["C"].reused_ids == ("paid",)
+    assert rows["C"].fep_attempt_ids == ("new",)
+    assert s._fit().contrast("unmeasured", "C").ddg is None
+    assert s._fit().contrast("seed", "C").ddg == pytest.approx(-0.7)
+    # Preserve the verified pose across round trips at SDF precision.
+    assert s.poses["A"] is original

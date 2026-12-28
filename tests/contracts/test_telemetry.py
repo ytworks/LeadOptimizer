@@ -191,6 +191,25 @@ def test_residual_limits_include_reserved_docking_and_charged_edges(tmp_path):
     assert docking.counts().reserved == 3 and state.count() == 2
 
 
+@pytest.mark.parametrize("cap", [3, 4])
+def test_replayed_generation_cannot_report_edges_spent_by_later_generations(tmp_path, cap):
+    cfg = Config(schema_version=2, budget={"max_rbfe_edges_total": cap})
+    db = tmp_path / "state.sqlite"
+    state = State(db, cfg)
+    DockingBudget(db, cfg.budget.max_docking_evaluations)
+    for n, origin, target, edges in (
+        (1, "seed", "A", {"m1": ("seed", "A")}),
+        (2, "A", "B", {"m2": ("A", "I"), "m3": ("I", "B")}),
+    ):
+        state.start_generation(n, [origin])
+        job = SimpleNamespace(calculations=edges, manifest_sha256="map", endpoints=[target])
+        state.reserve(n, job, "test")
+    resumed = State(db, cfg)
+    assert resumed.start_generation(1, ["seed"]).edges == cap
+    balance = remaining_work(db, 1, cfg)
+    assert balance["rbfe_edges_generation"] == balance["rbfe_edges_total"] == cap - 3
+
+
 def test_cold_receptor_preparation_cannot_distort_warm_batch_estimates(tmp_path):
     folder = tmp_path / "docking/batch/ankyra"
     folder.mkdir(parents=True)

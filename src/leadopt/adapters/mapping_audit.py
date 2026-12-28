@@ -45,13 +45,15 @@ class MappingAudit:
             failures.append({**issue, "manifest": report["manifest"]})
         return failures
 
-    def collect(self, work, records):
+    def collect(self, work, records, *, route_base=None):
         """Rebuild diagnostics in planner order, including unadmitted paths on resume."""
         plan = work / "map/leadopt-plan.json"
         if not plan.exists():
             return {}
         data = json.loads(plan.read_text())
-        self.record_rejections(work, data["parent"], records, data["mapping_failures"])
+        self.record_rejections(
+            work, data["parent"], records, data["mapping_failures"], route_base=route_base
+        )
         for target, route in data["paths"].items():
             self.events.append(
                 {
@@ -64,15 +66,21 @@ class MappingAudit:
             )
         return data["rejected"]
 
-    def record_rejections(self, work, parent, records, failures):
+    def record_rejections(self, work, parent, records, failures, *, route_base=None):
         from dataclasses import replace
 
         for reason in failures:
             a, b = reason["a"], reason["b"]
             self.blocked.add(frozenset((a, b)))
             self.events.append({"network": work.name, **reason})
-            if a == parent and b in records and records[b].candidate.parent_pose_id == a:
-                records[b] = replace(records[b], direct_mapping_reason=reason["reason"])
+            if a != parent or b not in records:
+                continue
+            # The seed is direct for an unmeasured template, but can also be
+            # a paid anchor reached from a different, connected route base.
+            row = records[b]
+            direct = row.candidate.parent_pose_id if route_base is None else route_base
+            if a == direct:
+                records[b] = replace(row, direct_mapping_reason=reason["reason"])
 
     def publish(self, out):
         if not self.events:

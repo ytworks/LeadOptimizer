@@ -12,6 +12,7 @@ from leadopt.adapters import native
 from leadopt.adapters.mapping_audit import MappingAudit
 from leadopt.adapters.results import QCReport
 from leadopt.config import Config
+from leadopt.generation import finish_generation
 from leadopt.generation_csv import GenerationRecord
 from leadopt.network import Observation
 from leadopt.search import Parent, Search
@@ -96,6 +97,46 @@ def test_strong_direct_fails_native_check_but_one_paid_link_is_enough(
     assert records["C"].reused_ids == ("prior",)
     assert search._fit().contrast("P", "C").ddg == pytest.approx(-0.5)
     assert audit.probed == probes + [frozenset(("seed", "C"))]
+
+
+def test_unmeasured_parent_preserves_rejected_seed_edge_after_paid_anchor_rescue(
+    tmp_path, inputs, monkeypatch
+):
+    direct = frozenset(("seed", "C"))
+    audit = Audit({direct})
+    runner = SimpleNamespace(emit=lambda *a, **k: None, check_rbfe=lambda *a, **k: None, usage=dict)
+    config = Config(schema_version=2, properties={}, mapping={"hard_quality": 0.4})
+    search = Search(
+        tmp_path, config, runner, inputs["parent"], (), None, inputs["receptor"], "v", audit=audit
+    )
+    parent = Parent("P", posed("Cc1ccc(F)cc1"), (), "L")
+    child = Candidate("S", "C", "P", 2, "L", inputs["candidates"]["C"])
+    records = {"C": GenerationRecord(child, "C", "batch", -8.0, control_score=-7.0)}
+    search.poses = {"seed": search.seed.mol, "A": posed("Fc1ccc(Cl)cc1")}
+    search.observations = [Observation("prior", "seed", "A", -0.8, 0.2, "v")]
+    search.repair_remaining = 0
+
+    def execute(job, *, reserve, **kwargs):
+        assert job.paths == {"C": ("A", "C")}
+        reserve(job)
+        (calc,) = job.calculations
+        return QCReport((Observation(calc, "A", "C", -0.5, 0.1, "v"),), {})
+
+    monkeypatch.setattr(native, "execute", execute)
+    search._evaluate(2, {"P": parent}, records, {"P": ["C"]}, "first", 1, 1)
+    assert audit.probed == [direct, frozenset(("A", "C"))]
+    assert search.db.count() == 1
+    assert records["C"].fep_path == ("seed", "A", "C")
+    assert records["C"].direct_mapping_reason == "element_mismatch"
+    result = finish_generation(
+        tmp_path, 2, records.values(), previous={1: ()}, fit=search._fit(), config=config
+    )
+    from test_generation_csv import rows
+
+    (row,) = rows(result.files[2]["fep"])
+    assert row["parent_pose_id"] == "P" and row["fep_origin"] == "A"
+    assert row["mapping_rescued"] == "0" and row["ddg_vs_parent"] == ""
+    assert float(row["ddg_vs_seed"]) == pytest.approx(-1.3)
 
 
 @pytest.mark.parametrize("blocked", [False, True])

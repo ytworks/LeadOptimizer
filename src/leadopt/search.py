@@ -670,7 +670,10 @@ class Search:
     def _record(self, job, generation, records, report):
         before = self._fit()
         prior = tuple(self.observations)
-        self.poses.update(job.poses)
+        # Keep the first checked input as the coordinate reference. Repeated
+        # transfers may each differ by a fraction of an SDF rounding unit.
+        for name, pose in job.poses.items():
+            self.poses.setdefault(name, pose)
         self.observations.extend(report.observations)
         passed = {obs.calculation_id: obs for obs in report.observations}
         by_pair = {}
@@ -716,7 +719,7 @@ class Search:
                     raise ValueError("Disconnected path prefix")
                 via, reused = existing
                 path = (*via[:-1], *path)
-            candidate = replace(record.candidate, mol=job.poses[target])
+            candidate = replace(record.candidate, mol=self.poses[target])
             cached = record.candidate.chemistry
             if cached.data is not None and canonical(candidate.mol) == cached.data.smiles:
                 candidate.chemistry.store(cached.rules, cached.data)
@@ -749,6 +752,24 @@ class Search:
             if exploratory and r.fep_attempt_ids
         )
         while endpoints > 0 and edges > 0:
+            first = []
+            if exploratory and not redistributing:
+                first = [pid for pid in order if queues[pid] and not served[pid]]
+                # Exhaust first choices before spending on seconds. A deferred
+                # multi-edge path may fit once other parents used only one edge.
+                if not first:
+                    for pid in order:
+                        if served[pid] or pid not in deferred:
+                            continue
+                        entries = deferred.pop(pid)
+                        queues[pid].extend(
+                            k
+                            for k, previous in entries.items()
+                            if edges > previous and _unattempted(records[k])
+                        )
+                        if queues[pid]:
+                            first = [pid]
+                            break
             if not any(queues.values()):
                 # A parent's fair share may have been too small for a complete
                 # bridge. Revisit only where the *remaining* allowance grew.
@@ -763,7 +784,7 @@ class Search:
                 if not any(queues.values()):
                     break
                 redistributing = True
-            active = [pid for pid in order if queues[pid]]
+            active = first or [pid for pid in order if queues[pid]]
             if exploratory:
                 active.sort(key=lambda pid: served[pid])
             for i, pid in enumerate(active):
@@ -779,7 +800,7 @@ class Search:
                 count = len(active) - i
                 share = edges if redistributing else ceil(edges / count)
                 limit = min(ceil(endpoints / count), share)
-                if exploratory and len(active) > 1 and not served[pid]:
+                if exploratory and len(parents) > 1 and not served[pid]:
                     limit = 1
                 work = self.out / "networks" / f"g{n:04d}-{wave}-{round_no:03d}-{pid}"
                 # A failed multi-edge preflight can still identify complete paths.
@@ -840,7 +861,10 @@ class Search:
                     max_endpoints=limit,
                     intermediate_pose=lambda name, mol, p=p: self._bridge(p, name, mol),
                 )
-                reasons = self.audit.collect(work, records) if self.audit else {}
+                route_base = base if exploratory else None
+                reasons = (
+                    self.audit.collect(work, records, route_base=route_base) if self.audit else {}
+                )
                 if job is None:
                     if prefer_history and "retry_with_history" in reasons.values():
                         continue
@@ -876,7 +900,9 @@ class Search:
                     # newly failed pair and re-export the whole input afresh.
                     if any(frozenset((e["a"], e["b"])) in blocked for e in issues):
                         raise ValueError("Rejected mapping reappeared in native preflight")
-                    self.audit.record_rejections(work, origin, records, issues)
+                    self.audit.record_rejections(
+                        work, origin, records, issues, route_base=route_base
+                    )
                     pending = _requeue(queue, targets, records)
                     self.runtime.emit("preparation_replan", endpoints=pending, parent=pid)
                     continue
@@ -957,7 +983,7 @@ class Search:
                     intermediate_pose=lambda *_: None,
                 )
                 if self.audit:
-                    self.audit.collect(work, records)
+                    self.audit.collect(work, records, route_base=self._route_base(parent, fit))
                 if (
                     job is not None
                     or not self.audit

@@ -34,7 +34,9 @@ docker run --rm --init --stop-timeout 210 --network=none --gpus all --shm-size=1
 標準出力に JSON 1 件、進捗は標準エラーと `events.jsonl`、各ツールの出力は
 `logs/` に記録します。終了コードは正常 0、実行障害 1、入力・環境不備 2、
 一部未解決または中断 3 です。最終候補ゼロも正常終了し得ます。
-結果の確認には `summary.json`、`final.csv`、`final.sdf` を使います。
+設定 v2 では、まず `summary.json` と `recommended.csv`・`recommended.sdf` で
+探索中に得た上位候補を確認できます。物性・構造条件とシード比の RBFE 改善条件を
+すべて満たした候補は `final.csv`・`final.sdf` にまとめます。
 中断後は同じ入力・設定・イメージ・出力先で `--resume` を付けます。
 完了済みの実行では出力ハッシュを照合し、保存済みの結果を返します。
 
@@ -72,7 +74,7 @@ cp examples/leadopt.biohop.smoke.yaml input/constraints.yaml
 部分を再編集できます。元の親から大きく離れた変換体も生成起点に使えます。
 変換体自身と追加生成物を評価するときは、元の親に対して類似度・重原子数差を検査し、
 事前フィルターを通過した分子だけをドッキングします。ドッキングの参照ポーズと
-昇格判定の RBFE 比較親は、すべての枝で世代開始時の親です。
+親比の RBFE の比較対象は、すべての枝で世代開始時の親です。
 
 BioHop で立体が未確定の変換体は既定で除外します。
 `biohop.enumerate_new_stereocenters: true` にすると、固定部の外に新しくできた
@@ -165,42 +167,75 @@ uv sync --locked
 
 2 番目の CLI 呼び出しでは JSON Schema と既定値を補完した設定を返します。
 未知キー、重複キー、不正な範囲や SMARTS は終了コード 2 で拒否します。
-[設定例](examples/leadopt.example.yaml) の各上限は独立して変更できます。
+[設定例](examples/leadopt.example.yaml) は `schema_version: 2` を明示します。
+既存の YAML で版が未指定、または `schema_version: 1` の場合は、親比の改善を必須とする
+選抜と固定の FEP 枠を維持します。v1 の既定は最大 3 親、毎世代 6 終点・8 辺、合計 48 辺です。
+v2 に移行するときは、以前の数値上限を残すか、親数に応じて増やしたい項目を
+`auto` に変更するかを決め、新しい出力先を指定してください。
+
+### v2 の主な上限
 
 | YAML キー | 既定値 | 対象 |
 |---|---:|---|
 | `search.max_generations` | 6 | 探索世代の上限 |
-| `search.parents_per_generation` | 3 | 次世代の親数の上限。1〜3 件 |
+| `search.parents_per_generation` | 10 | 次世代の親数の上限 |
 | `search.max_children_per_lineage` | 2 | 同じ初代の子に由来する系列からの親数 |
+| `search.recommended_count` | 10 | 全世代を通じて推薦する構造数の上限 |
 | `generation.proposals_per_generation` | 30,000 | 全親・再生成を含む新規構造数 |
 | `generation.proposals_per_parent` | 30,000 | 1 親の新規構造数 |
 | `generation.max_attempts_per_parent` | 240,000 | 1 親の試行上限。重複や不適合も含む |
-| `generation.resample_proposals_per_parent` | 128 | 昇格ゼロ時の追加生成用に親の配分内で確保する件数 |
+| `generation.resample_proposals_per_parent` | 128 | 親比の改善を確認できない場合の追加生成用に各親の配分内で確保する件数 |
 | `docking.max_candidates_per_parent` | 128 | 1 バッチの候補上限。1 件以上通過したときだけ対照を追加 |
 | `docking.shortlist_per_parent` | 12 | 各親の全バッチからマッピングに進める件数 |
-| `rbfe.max_new_endpoints_per_generation` | 6 | 全親の新規終点数。初回 5 件と予備 1 件 |
-| `rbfe.reserved_repair_edges_per_generation` | 2 | 補修・閉路・再検証の優先枠 |
-| `budget.max_rbfe_edges_per_generation` | 8 | 1 世代の計算辺数 |
-| `budget.max_rbfe_edges_total` | 48 | 全体の計算辺数 |
+| `rbfe.initial_endpoints` / `rbfe.initial_edges` | 6 / 8 | 初代の新規評価候補数（終点）と計算辺数 |
+| `rbfe.endpoints_per_parent` / `rbfe.edges_per_parent` | 2 / 3 | 第 2 世代以降に実際の親数を掛ける終点数と辺数 |
+| `rbfe.max_new_endpoints_per_generation` | `auto` | 数値で指定すると全親の終点数をさらに制限 |
+| `rbfe.reserved_repair_edges_per_generation` | `auto` | 補修・閉路・再検証の優先枠。既定はその世代の辺数枠と終点枠の差 |
+| `budget.max_rbfe_edges_per_generation` | `auto` | 数値で指定すると各世代の辺数をさらに制限 |
+| `budget.max_rbfe_edges_total` | `auto` | 全世代の辺数上限。既定の 6 世代で最大 158 辺 |
 | `budget.max_docking_evaluations` | 200,000 | 全候補、対照、中間体、再試行を含む |
 
-3 親で 30,000 件なら 1 親 10,000 件のうち 9,872 件を初回に割り当て、
+10 親で 30,000 件なら 1 親 3,000 件のうち 2,872 件を初回に割り当て、
 128 件を再生成用に残します。小さい配分では予備枠を半分以下に抑えます。
 `search.max_resamples_without_promotion: 0` で全枠を初回に回せます。
 件数は上限です。生成可能な近傍が足りない場合や、対照と候補を予約できない場合は
 目標未達のまま終了します。
+
+第 2 世代以降に実際の親が 4 件なら最大 8 終点・12 辺、10 件なら最大 20 終点・30 辺です。
+5 世代で毎回 10 親に到達すると最大 `8 + 4 × 30 = 128` 辺です。
+たとえば `budget.max_rbfe_edges_total: 48` を残せば、全世代の計算は最大 48 辺です。
+[世代枠と予備枠の計算](docs/runtime.md#世代ごとの-fep-予算)も参照してください。
 
 ## 計算候補と次世代の親を選ぶ
 
 マッピング候補を親ごとに 1 件に絞る場合は、親内の最上位を維持します。
 2 件以上選べる場合は、対照よりドッキング得点の良い物性未達候補があれば 1 枠を確保します。
 
-次世代の親には、生成元に対する品質検査済みの RBFE 改善が必要です。
-最初の 1 件はシード比の ΔΔG に不確かさの幅を足した値が最も小さい候補です。
-以降は未選択の系列を優先し、系列上限と類似度上限を満たす非劣解の中から、
-その値、final 違反量、選択済み親との最大類似度の順位和が最も小さい候補を選びます。
-各指標は小さいほど上位で、同値は同順位です。同点は構造 ID、ポーズ ID の順で解決します。
-物性未達でも親になれます。最終判定は全世代を対象に行います。
+v2 では有効な親対照と検査済みの 3D ポーズがある候補から、次世代の親を上限まで選びます。
+マッピング候補に入らなかった分子や物性未達の分子も対象です。対照、事前除外、ポーズ不合格、
+中継専用の分子は選びません。親比の改善が 0 件でも探索を続けられます。
+
+| 選ぶ順番 | `selection_reason` | その時点の親比 |
+|---|---|---|
+| 1 | `rbfe_favorable` | 品質検査を通った ΔΔG が負。誤差を考慮すると改善を確定できない場合も含む |
+| 2 | `docking_rank` | 未評価、品質保留、未接続、または ΔΔG がほぼ 0 |
+| 3 | `rbfe_unfavorable` | 品質検査を通った ΔΔG が正 |
+
+改善方向の候補があれば、その中で `ΔΔG + k × SE` が最小の候補を最初に選びます。
+他の枠では同じ区分内で未選択の系列を優先し、結合の指標、物性、構造多様性を
+等しく順位に反映します。比較保留などの場合、同じバッチで測った親対照の得点を
+候補の得点から引き、各親内での `docking_score − control_score` の相対順位を使います。
+物性は final と target の
+違反量の順位を平均し、多様性は選択済み分子との最大類似度で評価します。
+同順位は構造 ID、ポーズ ID の順で解決します。初代の子ごとに系列が分かれ、
+同系列の親数、親間の類似度、重複構造の制限によって採用数が上限を下回ることがあります。
+
+全世代の推薦では初期シード比で同じ 3 区分を作り、系列数の制限を外して再選抜します。
+`recommended.csv` の `rank` と `recommendation_reason` が最新の推薦順位と根拠です。
+FEP 未評価の分子は採用したドッキング座標を、評価した終点は検証済みの RBFE 入力座標を
+`recommended.sdf` に保存します。`summary.json` の `n_recommended` と `best_recommended`
+で推薦を、`n_final` と `best` で厳格な最終条件を満たした候補を確認できます。
+たとえば推薦が 10 件あっても、最終適合が 0 件なら `best` は `null` です。
 
 ## 世代別 CSV
 
@@ -226,17 +261,19 @@ JSON 配列で残し、ドッキング得点と FEP の計算値は空欄とし�
 対照と仮想中間体は候補の一覧に含めません。
 生成候補の `fep_role` は評価終点なら `endpoint`、中継だけなら
 `intermediate_only` です。後者はその位置までの計算 ID と品質を表示し、
-昇格・最終選抜の対象から外します。`direct_mapping_reason` は直接辺の棄却理由、
+次世代の親・推薦・最終候補の対象から外します。`direct_mapping_reason` は直接辺の棄却理由、
 `mapping_rescued=1` は代替経路で親比を品質検査まで確認できたことを示します。
 改善の判定は別に行います。原子の対応差と計画経路は `mapping_diagnostics.jsonl`
 で確認できます。
 `generator`、`edit_site`、`generation_attempt` は生成元、変更部位、試行番号、
-`fep_path` は仮想中間体を含む経路です。昇格した時点の親比の根拠は
-`promotion_ddg_vs_parent` と `promotion_se_vs_parent` に残します。
+`fep_path` は仮想中間体を含む経路です。v2 では、候補を生成した親を
+`parent_pose_id`、新たに計算する経路の起点を `fep_origin` に残します。
+親がシードと未接続なら、シードや接続済みのポーズから子を評価できます。
+この場合に親比を計算できなければ、親比の欄は空欄にします。
 重複のため新しい枠を使わなかった構造の由来は `lineage.json` の `other_origins` で追えます。
 
 BioHop 有効時は同じ世代の `generation_seeds.csv` に元の親と変換体の一覧を残します。
-未使用・除外の理由、変換規則と部位、物性、配分数、生成数、ドッキング・FEP・昇格の
+未使用・除外の理由、変換規則と部位、物性、配分数、生成数、ドッキング・FEP・親採用の
 件数を確認できます。`generation_seed_id` で世代別の 3 表と照合でき、
 `is_biohop_product` で変換体そのものと追加生成物を区別できます。
 
@@ -251,12 +288,19 @@ QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_al
 各 1 辺を使うと仮定した件数から、実際に計上した辺数を引いた参考値です。
 全件で直接変換が成立する保証はなく、実行時間の節約量も表しません。
 
-`selected` は `is_template` と `is_final` の論理和です。再評価時も親に採用した
-履歴は維持し、最終候補フラグと比較値を更新します。`fep_executed` と `fep_reused`
-で新規実行と再利用を区別します。ドッキング得点は昇格判定に使いません。
+`selected` は `is_template` と `is_final` の論理和です。推薦だけでは 1 になりません。
+v2 の `selection_rank` は親に採用した時点の 1 始まりの順位です。
+`rbfe_improvement_confirmed=1` は、採用時に親比が品質条件を満たし、
+`ΔΔG + k × SE < −min_gain_vs_parent_kcal_mol` を満たしたことを示します。
+例えば既定の `k = 1`、改善幅 0 で `−0.05 ± 0.10 kcal/mol` なら、選択理由は
+`rbfe_favorable` でも、判定値が +0.05 のため `rbfe_improvement_confirmed=0` です。
+当時の親比は `promotion_ddg_vs_parent` と `promotion_se_vs_parent` に残します。
+再評価時も採用履歴は維持し、最終候補フラグと比較値を更新します。
+`fep_executed` と `fep_reused` で新規実行と再利用を区別します。
 `fep_reason` の `not_shortlisted` は親内での絞り込みで落ちた候補、
 `shortlisted_not_run` は絞り込みを通過し、予算枠などにより未実行の候補です。
-昇格条件と最終条件の未達理由は `promotion_failures` と `final_failures` に分かれます。
+最新のネットワークで親比の改善条件と最終条件を満たさない理由は
+`promotion_failures` と `final_failures` に分かれます。
 
 ## 開発者向け検証
 

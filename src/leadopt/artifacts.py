@@ -13,7 +13,7 @@ from rdkit import Chem
 
 from leadopt.chemistry.generate import canonical
 from leadopt.generation import GenerationResult
-from leadopt.generation_csv import GenerationRecord, generation_columns
+from leadopt.generation_csv import GenerationRecord, _array, generation_columns
 from leadopt.network import NetworkFit
 from leadopt.selection import selection_reason
 
@@ -52,13 +52,58 @@ def _edges(edges, fit):
     return sorted(rows, key=lambda r: (int(r["generation"] or 0), r["calculation_id"] or ""))
 
 
-def _write_pose(writer, poses, row):
+def _check_provenance(row, record: GenerationRecord, fit: NetworkFit):
+    """Bind generated CSV route fields to the actual attempts, including helper prefixes."""
+    attempts = record.fep_attempt_ids or record.helper_attempt_ids
+    endpoint = bool(record.fep_attempt_ids or record.fep_reused)
+    role = "endpoint" if endpoint else "intermediate_only" if attempts else ""
+    reason = record.fep_reason
+    if not reason:
+        if not role:
+            reason = "not_run"
+        else:
+            seed = fit.contrast(fit.nodes[0], record.candidate.pose_id)
+            if seed.ddg is None:
+                reason = seed.status
+    rescued = bool(
+        record.direct_mapping_reason
+        and len(record.fep_path) > 2
+        and endpoint
+        and not record.fep_reason
+        and fit.contrast(record.candidate.parent_pose_id, record.candidate.pose_id).status
+        in {"checked", "unchecked"}
+    )
+    if (
+        row["fep_role"] != role
+        or row["fep_attempt_ids"] != _array(attempts)
+        or row["fep_path"] != _array(record.fep_path)
+        or row["fep_reused_ids"] != _array(record.reused_ids)
+        or row["fep_reused"] != str(int(record.fep_reused))
+        or row["fep_executed"] != str(int(bool(attempts)))
+        or row["fep_reason"] != reason
+        or row["direct_mapping_reason"] != record.direct_mapping_reason
+        or row["mapping_rescued"] != str(int(rescued))
+    ):
+        raise ValueError("Generation FEP provenance mismatch")
+
+
+def _write_pose(writer, poses, row, selected):
     key = row["pose_id"]
     mol = poses.get(key)
     if mol is None or mol.GetNumConformers() != 1 or not mol.GetConformer().Is3D():
         raise ValueError(f"Missing verified 3D pose {key}")
     if canonical(mol) != row["smiles"] or not np.isfinite(mol.GetConformer().GetPositions()).all():
         raise ValueError(f"Invalid pose or inconsistent structure for {key}")
+    # Both objects describe the same accepted input before any SDF rounding.
+    # Matching SMILES alone would permit a different binding mode to inherit a score.
+    if (
+        selected.GetNumConformers() != 1
+        or not selected.GetConformer().Is3D()
+        or not np.array_equal(
+            mol.GetConformer().GetPositions(), selected.GetConformer().GetPositions()
+        )
+    ):
+        raise ValueError(f"Ranked pose coordinates differ from the accepted input for {key}")
     mol = Chem.Mol(mol)
     mol.SetProp("_Name", row["structure_id"])
     for name in mol.GetPropNames():
@@ -135,7 +180,7 @@ def _ranked(directory, name, columns, decisions, rows, fit, poses, docking_poses
             # endpoint the original, checked RBFE input must still be present.
             verified[key] = poses.get(key) if endpoint else docking_poses.get(key)
             writer.writerow(ranked)
-            _write_pose(sdf, verified, ranked)
+            _write_pose(sdf, verified, ranked, candidate.mol)
     _check_sdf(sdf_path, verified, decisions)
 
 
@@ -220,6 +265,7 @@ def publish(
                             or row["pose_id"] != record.candidate.pose_id
                         ):
                             raise ValueError("Generation CSV mismatch")
+                        _check_provenance(row, record, fit)
                         if biohop and (
                             any(row[k] != v for k, v in record.seed_csv().items())
                             or (record.generator and record.generator != row["generator"])
@@ -256,12 +302,6 @@ def publish(
                                 or record.docking_reason
                                 or record.fep_reason == "invalid_control"
                                 or row["docking_score"] != str(record.docking_score)
-                                or row["fep_role"]
-                                != (
-                                    "endpoint"
-                                    if record.fep_attempt_ids or record.fep_reused
-                                    else ""
-                                )
                             ):
                                 raise ValueError("Recommendation provenance mismatch")
                             recommended_rows[key] = row

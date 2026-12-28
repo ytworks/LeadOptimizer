@@ -34,9 +34,14 @@ def docking_only():
     )
 
 
-def _publish(out, records, fit, poses):
+def _publish(out, records, fit, poses, *, schema_version=2):
     result = finish_generation(
-        out, 1, records, previous={}, fit=fit, config=Config(schema_version=2, properties={})
+        out,
+        1,
+        records,
+        previous={},
+        fit=fit,
+        config=Config(schema_version=schema_version, properties={}),
     )
     run = {
         "result": result,
@@ -44,7 +49,7 @@ def _publish(out, records, fit, poses):
         "fit": fit,
         "poses": poses,
         "edges": [],
-        "schema_version": 2,
+        "schema_version": schema_version,
     }
     publish(out, **run)
     return run
@@ -129,6 +134,79 @@ def test_recommendation_and_final_use_their_own_rank_and_verify_identity(tmp_pat
     del poses["A"]
     with pytest.raises(ValueError, match="Missing verified"):
         publish(tmp_path, **run)
+
+
+@pytest.mark.parametrize("version,ddg", [(1, -0.8), (2, -0.8), (2, 0.8)])
+def test_same_structure_at_a_different_position_cannot_replace_a_ranked_pose(
+    tmp_path, docking_only, version, ddg
+):
+    fit = fit_network("seed", [Observation("edge", "seed", "A", ddg, 0.2, "p")], protocol="p")
+    row = replace(
+        docking_only,
+        fep_attempt_ids=("edge",),
+        fep_path=("seed", "A"),
+        fep_origin="seed",
+        fep_reason="",
+    )
+    run = _publish(tmp_path, [row], fit, {"A": row.candidate.mol}, schema_version=version)
+    filename = "final.sdf" if ddg < 0 else "recommended.sdf"
+    original = (tmp_path / filename).read_bytes()
+    displaced = Chem.Mol(row.candidate.mol)
+    conf = displaced.GetConformer()
+    for i, (x, y, z) in enumerate(conf.GetPositions()):
+        conf.SetAtomPosition(i, (x + 35, y, z))
+    run["poses"]["A"] = displaced
+    with pytest.raises(ValueError, match="pose|coordinates"):
+        publish(tmp_path, **run)
+    assert (tmp_path / filename).read_bytes() == original
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(
+    "column,value",
+    [
+        ("fep_path", '["wrong","A"]'),
+        ("fep_attempt_ids", '["unrelated"]'),
+        ("fep_reused_ids", '["other"]'),
+        ("fep_reused", "0"),
+        ("fep_executed", "0"),
+        ("fep_reason", "few_samples"),
+        ("direct_mapping_reason", "mismatch"),
+        ("mapping_rescued", "1"),
+    ],
+)
+def test_altered_generation_route_cannot_enter_cross_generation_outputs(
+    tmp_path, docking_only, version, column, value
+):
+    fit = fit_network(
+        "seed",
+        [
+            Observation("prior", "seed", "B", 0.2, 0.1, "p"),
+            Observation("new", "B", "A", -1, 0.1, "p"),
+        ],
+        protocol="p",
+    )
+    row = replace(
+        docking_only,
+        fep_attempt_ids=("new",),
+        fep_path=("seed", "B", "A"),
+        fep_origin="B",
+        fep_reused=True,
+        reused_ids=("prior",),
+        fep_reason="",
+    )
+    run = _publish(tmp_path, [row], fit, {"A": row.candidate.mol}, schema_version=version)
+    original = (tmp_path / "lineage.json").read_bytes()
+    table = run["result"].files[1]["all"]
+    (data,) = _rows(table)
+    data[column] = value
+    with table.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, tuple(data))
+        writer.writeheader()
+        writer.writerow(data)
+    with pytest.raises(ValueError, match="mismatch"):
+        publish(tmp_path, **run)
+    assert (tmp_path / "lineage.json").read_bytes() == original
 
 
 def test_recommendation_tracks_latest_evidence_while_selection_stays_historical(
