@@ -3,6 +3,8 @@
 Set LEADOPT_TEST_BOLTZ_GPU=1, LEADOPT_GPU_IMAGE and LEADOPT_CUFEP_SOURCE
 to run. LEADOPT_BOLTZ_RESULT selects an empty persistent output directory.
 Setting only LEADOPT_BOLTZ_RESULT checks an existing run without launching Docker.
+LEADOPT_TEST_BOLTZ_REJECTIONS=1 exercises two generations with simulated
+standardization changes. LEADOPT_REJECTIONS_RESULT selects its output or replay.
 """
 
 import csv
@@ -10,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -98,7 +101,29 @@ with patch("leadopt.adapters.native.plan", return_value=None) as planner:
 """
 
 
-def _docker_command(inputs, out, count, *, no_route=False):
+_REJECT_ALL = """
+from importlib.util import module_from_spec, spec_from_file_location
+from unittest.mock import patch
+spec = spec_from_file_location("boltz_worker", "/opt/leadopt/src/leadopt/adapters/boltz_worker.py")
+boltz_worker = module_from_spec(spec)
+spec.loader.exec_module(boltz_worker)
+with patch.object(boltz_worker, "_same_molecule", return_value=False):
+    boltz_worker.main()
+"""
+
+
+def _rejection_launcher(tmp_path):
+    # Keep the image's worker, isolated interpreter, asset checks and CUDA probe.
+    script = (ROOT / "docker/boltz2/entrypoint.sh").read_text()
+    worker = "/opt/leadopt/src/leadopt/adapters/boltz_worker.py"
+    assert script.count(worker) == 1
+    launcher = tmp_path / "leadopt-boltz2"
+    launcher.write_text(script.replace(worker, f"-c {shlex.quote(_REJECT_ALL)}"))
+    launcher.chmod(0o755)
+    return launcher
+
+
+def _docker_command(inputs, out, count, *, no_route=False, launcher=None):
     devices = os.getenv("CUDA_VISIBLE_DEVICES")
     if devices:
         assert len(devices.split(",")) == count
@@ -109,6 +134,8 @@ def _docker_command(inputs, out, count, *, no_route=False):
         # hard_quality governs optional repairs. It cannot forbid direct
         # mappings. Simulate an empty plan only in the resampling test.
         entry = ["--entrypoint", "/opt/leadopt/env/bin/python", image, "-I", "-c", _NO_ROUTE]
+    elif launcher:
+        entry = ["-v", f"{launcher}:/usr/local/bin/leadopt-boltz2:ro", image]
     return [
         "docker",
         "run",
@@ -165,8 +192,10 @@ def test_offline_boltz2_screening_to_analyzed_tyk2_edge(tmp_path):
     (inputs / "constraints.yaml").write_text(yaml.safe_dump(cfg))
     out.mkdir(parents=True, exist_ok=True)
     assert not any(out.iterdir()), "Select a new result directory or unset LEADOPT_TEST_BOLTZ_GPU"
-    command = _docker_command(inputs, out, count)
+    _run_and_resume(_docker_command(inputs, out, count), out, _verify)
 
+
+def _run_and_resume(command, out, verify):
     def invoke(*args):
         result = subprocess.run(
             [*command, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
@@ -175,7 +204,7 @@ def test_offline_boltz2_screening_to_analyzed_tyk2_edge(tmp_path):
         return result.stdout
 
     stdout = invoke()
-    assert json.loads(stdout) == _verify(out)
+    assert json.loads(stdout) == verify(out)
     files = [
         out / "state.sqlite",
         out / "events.jsonl",
@@ -198,6 +227,30 @@ def test_two_generations_resample_after_ineligible_mappings(tmp_path):
     if os.getenv("LEADOPT_TEST_BOLTZ_RESAMPLE") != "1":
         _verify_resample(out)
         return
+    inputs = _resample_inputs(tmp_path, out)
+    command = _docker_command(inputs, out, 4, no_route=True)
+    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    assert result.returncode == 0, (result.stdout, result.stderr[-4000:])
+    assert json.loads(result.stdout) == _verify_resample(out)
+
+
+@pytest.mark.skipif(
+    os.getenv("LEADOPT_TEST_BOLTZ_REJECTIONS") != "1"
+    and not os.getenv("LEADOPT_REJECTIONS_RESULT"),
+    reason="Needs the GPU permanent rejection test or its stored results",
+)
+def test_two_generations_resample_after_permanent_rejections(tmp_path):
+    """Reject every molecule before inference, leaving the real FEP planner untouched."""
+    out = Path(os.getenv("LEADOPT_REJECTIONS_RESULT") or tmp_path / "run03").resolve()
+    if os.getenv("LEADOPT_TEST_BOLTZ_REJECTIONS") != "1":
+        _verify_resample(out, rejected=True)
+        return
+    inputs = _resample_inputs(tmp_path, out)
+    command = _docker_command(inputs, out, 4, launcher=_rejection_launcher(tmp_path))
+    _run_and_resume(command, out, lambda path: _verify_resample(path, rejected=True))
+
+
+def _resample_inputs(tmp_path, out):
     inputs = tmp_path / "input"
     _inputs(inputs, _read(ROOT / "docker/dependencies.lock.json"))
     cfg = yaml.safe_load((ROOT / "examples/leadopt.boltz2.smoke.yaml").read_text())
@@ -212,14 +265,10 @@ def test_two_generations_resample_after_ineligible_mappings(tmp_path):
     config.write_text(yaml.safe_dump(cfg))
     out.mkdir(parents=True, exist_ok=True)
     assert not any(out.iterdir())
-    command = _docker_command(inputs, out, 4, no_route=True)
-    result = subprocess.run(command, check=False, capture_output=True, text=True)
-    assert result.returncode == 0, (result.stdout, result.stderr[-4000:])
-    assert json.loads(result.stdout) == _read(out / "summary.json")
-    _verify_resample(out)
+    return inputs
 
 
-def _verify_resample(out):
+def _verify_resample(out, *, rejected=False):
     summary = _read(out / "summary.json")
     for name, checksum in summary["output_sha256"].items():
         assert _digest(out / name) == checksum, name
@@ -230,7 +279,22 @@ def _verify_resample(out):
     assert not any(e["stage"] == "rbfe" for e in events)
     assert sum(e["stage"] == "boltz2" and e.get("status") == "completed" for e in events) == 4
     ranked = [e for e in events if e["stage"] == "boltz2_ranked"]
-    assert all(e["scored"] == 4 and e["shortlisted"] == 2 for e in ranked)
+    if rejected:
+        assert summary["stop_reason"] == "max_generations"
+        completed = [e["stage"] for e in events if e.get("status") == "completed"]
+        assert "boltz2_check" in completed and "docking" in completed
+        assert sum(e["stage"] == "boltz2" and e.get("status") == "starting" for e in events) == 4
+        compounds = _rows(out / "compounds.csv")
+        assert sum(r["boltz2_reason"] == "standardization_changed" for r in compounds) == 16
+        batches = [e for e in events if e["stage"] == "boltz2_batch"]
+        assert [(e["attempt"], e["candidates"]) for e in batches] == [(0, 4)] * 4
+        assert all(e["scored"] == e["shortlisted"] == 0 and e["failed"] == 4 for e in ranked)
+        for stats in summary["generations"]:
+            assert stats["boltz2_candidates"] == stats["boltz2_failed"] == 8
+            assert stats["boltz2_scored"] == stats["boltz2_shortlisted"] == 0
+            assert stats["fep_endpoints"] == stats["new_edges"] == 0
+    else:
+        assert all(e["scored"] == 4 and e["shortlisted"] == 2 for e in ranked)
     assert [(e["generation"], e["resample"]) for e in ranked] == [
         (1, False),
         (1, True),
@@ -241,9 +305,18 @@ def _verify_resample(out):
     for n in (1, 2):
         rows = _rows(out / f"generations/{n:04d}/all.csv")
         assert {r["parent_pose_id"] for r in rows} == {parent}
+        assert not _rows(out / f"generations/{n:04d}/fep.csv")
         for wave in (0, 1):
-            scored = [r for r in rows if f"-r{wave}-" in r["batch_id"] and r["boltz2_rank"]]
+            scored = [r for r in rows if f"-r{wave}-" in r["batch_id"] and r["docking_rank"]]
+            if rejected:
+                assert sorted(int(r["docking_rank"]) for r in scored) == [1, 2, 3, 4]
+                for row in scored:
+                    assert row["boltz2_reason"] == "standardization_changed"
+                    assert not row["boltz2_rank"] and not row["boltz2_affinity"]
+                    assert row["fep_reason"] == "boltz2_failed" and row["fep_executed"] == "0"
+                continue
             scored.sort(key=lambda r: (float(r["boltz2_affinity"]), int(r["docking_rank"])))
             assert [int(r["boltz2_rank"]) for r in scored] == [1, 2, 3, 4]
             assert [r["boltz2_reason"] for r in scored[2:]] == ["outside_shortlist"] * 2
         (parent,) = [r["pose_id"] for r in rows if r["is_template"] == "1"]
+    return summary
