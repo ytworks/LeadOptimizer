@@ -1,8 +1,8 @@
 # FLOWR.ROOT を使う
 
-`rdkit_local` は標準の GPU イメージで動く。ポケット内の 3D 生成を使う場合は、
-同じコミットから重みを含むイメージをビルドする。実行時の入力は PDB、1 分子の
-SDF、YAML のままで、実験値やネットワーク接続は必要ない。
+生成器を `rdkit_local` から `flowr_root` または `hybrid` に変更するときは、
+同じコミットから FLOWR.ROOT の重みを含むイメージをビルドする。
+入力は PDB、1 分子の SDF、YAML のまま。生成器と Boltz-2 による選別は個別に設定できる。
 
 ## ビルド
 
@@ -28,10 +28,22 @@ SPINDR の配布ファイル名は `flowr_root_base_spindr.ckpt`。ビルドス�
 は組み込まない。上記タグはローカル用で、重みを含むイメージの第三者への配布条件は未確認。
 上流の `uv.lock` と `gpu` extra で専用環境を作成し、物性計算と FEP の Python から分離する。
 
+### Boltz-2 と併用する
+
+[通常設定](../examples/leadopt.example.yaml) と [Boltz-2 小規模設定](../examples/leadopt.boltz2.smoke.yaml)
+はドッキング後の選別に Boltz-2 を使う。上記の FLOWR.ROOT イメージに推論環境を追加する。
+
+```bash
+BASE_IMAGE=leadopt:dev-flowr IMAGE=leadopt:dev-flowr-boltz2 docker/boltz2/build.sh
+```
+
+初回の配列データベース取得にはネットワークと大容量の空きが必要になる。
+[Boltz-2 のセットアップ](boltz2.md) を参照。探索中は外部サーバーに接続しない。
+
 ## 生成方法を選ぶ
 
-[小規模設定](../examples/leadopt.smoke.yaml) の `generation` 内に次の行を加える。
-[通常設定](../examples/leadopt.example.yaml) を使う場合は既存の行を書き換える。
+使う YAML を `input/constraints.yaml` にコピーし、`generation` 内に次の行を加える。
+同名のキーがある場合は既存の行を書き換える。
 
 ```yaml
   provider: hybrid
@@ -54,8 +66,16 @@ RDKit で補う。構造検査や重複除外があるので、この値は出�
 | `fragment_growing` | 親を残し、1〜5 個かつ重原子数差の範囲内で伸長する |
 | `scaffold_hopping` | モデルが官能基を抽出して骨格を生成する。親との類似度と固定部の検査は継続する |
 
-[通常の起動例](../README.md) のイメージ名を `leadopt:dev-flowr` に替えて
-`run` を起動する。GPU を使わない `--dry-run` では推論を省く。
+Boltz-2 を併用する場合は、両モデルを含むローカルイメージを指定して起動する。
+
+```bash
+LEADOPT_GPU_IMAGE=leadopt:dev-flowr-boltz2 scripts/run-screening.sh \
+  input/target.pdb input/seed.sdf input/constraints.yaml results/flowr01
+```
+
+[従来の小規模設定](../examples/leadopt.smoke.yaml) など `boltz2.enabled` が無効なら、
+追加ビルドを省き、上の `LEADOPT_GPU_IMAGE` に `leadopt:dev-flowr` を指定する。
+GPU を使わない `--dry-run` では推論を省く。
 通常の起動時は `leadopt-flowr --check` を内部から実行し、CUDA への配置と
 重みの読込を検査する。GPU 不足、モデル不在、ハッシュ不一致では混合モードも開始しない。
 
@@ -89,7 +109,9 @@ GPU ベースに含まれ、モデル用イメージへ継承される。
 [受け取り側](../src/leadopt/adapters/flowr.py) は、保存した SDF のハッシュ、
 ID と試行範囲、構造・電荷・固定部の RMSD を検査する。候補として受け入れた構造は
 親別のテンプレートドッキングに渡し、採用ポーズはその工程で改めて選ぶ。
-昇格と最終候補の判定には品質検査済み RBFE が必要になる。
+Boltz-2 有効時は一次選別後に親和性を予測し、上位をマッピングに回す。
+v2 では RBFE 未評価の候補も次世代の親に使える。最終候補には品質検査済みの
+RBFE で初期シード比の改善を確認し、物性と構造の最終条件も満たす必要がある。
 
 以下の独立試験では、固定した cuFEP チェックアウト内の TYK2 データを使用する。
 最初の 1 分子だけを切り出し、4 モードで 1 試行ずつ実行する。MD は開始しない。

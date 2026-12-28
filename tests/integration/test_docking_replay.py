@@ -119,10 +119,10 @@ class _RecordedConfig(Config):
     @model_serializer(mode="wrap")
     def preserve_recorded_sections(self, serialize):
         result = serialize(self)
-        for name in ("predock_filter", "biohop"):
+        for name in ("predock_filter", "biohop", "boltz2"):
             if name not in self.model_fields_set:
                 result.pop(name, None)
-        for section in ("generation", "biohop", "search", "rbfe", "budget"):
+        for section in ("generation", "biohop", "search", "rbfe", "budget", "resources"):
             if section in result:
                 fields = getattr(self, section).model_fields_set
                 result[section] = {k: v for k, v in result[section].items() if k in fields}
@@ -219,6 +219,14 @@ def test_recordings_before_biohop_preserve_exact_settings_hash(screening):
     config = _replay_config(saved)
     assert not config.biohop.enabled and config.predock_filter.enabled is screening
     assert key(config.model_dump(mode="json")) == key(saved)
+
+
+def test_recordings_before_boltz2_preserve_exact_settings_hash():
+    saved = Config().model_dump(mode="json")
+    del saved["boltz2"], saved["resources"]["boltz2_gpu_limit"]
+    cfg = _replay_config(saved)
+    assert not cfg.boltz2.enabled
+    assert key(cfg.model_dump(mode="json")) == key(saved)
 
 
 def test_only_legacy_docking_replays_use_the_unscreened_checkpoint_identity():

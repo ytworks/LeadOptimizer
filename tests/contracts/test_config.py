@@ -13,9 +13,9 @@ from leadopt.config import Config, load_config
 EXAMPLE = Path(__file__).parents[2] / "examples" / "leadopt.example.yaml"
 
 
-def test_example_explicitly_lists_every_default_and_matches_the_schema():
+def test_example_lists_every_setting_and_enables_multi_gpu_boltz2():
     config = load_config(EXAMPLE)
-    assert config == Config()
+    assert config == Config(boltz2={"enabled": True}, resources={"boltz2_gpu_limit": 8})
     assert yaml.safe_load(EXAMPLE.read_text(encoding="utf-8")) == config.model_dump()
     schema = json.loads(json.dumps(Config.model_json_schema(), allow_nan=False))
     assert schema["additionalProperties"] is False
@@ -35,7 +35,9 @@ def test_biohop_is_opt_in_and_keeps_the_parent_and_generation_limits():
     ordinary = load_config(EXAMPLE.with_name("leadopt.smoke.yaml"))
     assert not ordinary.biohop.enabled
     enabled = load_config(EXAMPLE.with_name("leadopt.biohop.yaml"))
-    assert enabled == Config(biohop={"enabled": True})
+    assert enabled == Config(
+        biohop={"enabled": True}, boltz2={"enabled": True}, resources={"boltz2_gpu_limit": 8}
+    )
     assert not enabled.biohop.enumerate_new_stereocenters
     assert enabled.biohop.max_seeds_per_parent is None
     small = load_config(EXAMPLE.with_name("leadopt.biohop.smoke.yaml"))
@@ -45,6 +47,22 @@ def test_biohop_is_opt_in_and_keeps_the_parent_and_generation_limits():
     assert small.generation.proposals_per_generation == small.generation.proposals_per_parent == 24
     assert small.docking.max_candidates_per_parent == 24
     assert small.resources.gpu_count == 8
+
+
+@pytest.mark.parametrize("text", ["seed: 1", "schema_version: 1", "schema_version: 2"])
+def test_existing_yaml_keeps_the_original_docking_shortlist(tmp_path, text):
+    cfg = parse(tmp_path, text + "\ndocking: {shortlist_per_parent: 36}")
+    assert not cfg.boltz2.enabled and cfg.resources.boltz2_gpu_limit == 1
+    assert cfg.docking.shortlist_per_parent == 36
+
+
+def test_boltz2_accepts_equal_pool_and_shortlist_sizes(tmp_path):
+    cfg = parse(
+        tmp_path,
+        "schema_version: 2\nboltz2: {enabled: true}\ndocking: {shortlist_per_parent: 24}",
+    )
+    assert cfg.boltz2.candidates_per_parent == cfg.docking.shortlist_per_parent == 24
+    assert cfg.boltz2.msa_database_dir == "/data/colabfold"
 
 
 @pytest.mark.parametrize(("fraction", "conformers"), [(0, 1), (1, 64)])
@@ -113,6 +131,14 @@ def test_off_is_a_string_and_scientific_notation_is_numeric(tmp_path):
         "docking: {engine: vina}",
         "docking: {shortlist_per_parent: 0}",
         "docking: {max_candidates_per_parent: 0}",
+        "boltz2: {enabled: true}",
+        "schema_version: 1\nboltz2: {enabled: true}",
+        "schema_version: 2\nboltz2: {enabled: true, candidates_per_parent: 11}",
+        "schema_version: 2\nboltz2: {candidates_per_parent: 0}",
+        "schema_version: 2\nboltz2: {enabled: 1}",
+        "schema_version: 2\nboltz2: {msa_database_dir: relative}",
+        "schema_version: 2\nresources: {boltz2_gpu_limit: 0}",
+        "schema_version: 2\nresources: {boltz2_gpu_limit: 9}",
         "generation: {proposals_per_generation: 0}",
         "generation: {resample_proposals_per_parent: 0}",
         "biohop: {enabled: 1}",

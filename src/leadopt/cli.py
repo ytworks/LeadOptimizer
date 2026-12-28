@@ -196,7 +196,14 @@ def _check_ledger(out, prior):
     usage = prior.get("budget_used", {})
     if prior or (out / "events.jsonl").exists():
         times = json.loads((out / "runtime.json").read_bytes())
-        for name in ("wall_hours", "gpu_hours", "analysis_extra_hours"):
+        for name in (
+            "wall_hours",
+            "gpu_hours",
+            "analysis_extra_hours",
+            "boltz2_gpu_hours",
+            "boltz2_wall_hours",
+            "msa_wall_hours",
+        ):
             if times.get(name, 0) < usage.get(name, 0):
                 raise ValueError(f"Regressed {name} in runtime.json")
     path = out / "state.sqlite"
@@ -295,6 +302,8 @@ def _run(args, summary):
         code = 0
         try:
             if args.dry_run:
+                if cfg.boltz2.enabled:
+                    summary["warnings"].append("Dry run skips MSA and Boltz-2. Check with doctor.")
                 if cfg.generation.provider == "rdkit_local":
                     count = _preview(out, cfg, seed, core, runtime, box)
                     summary["artifacts"]["preview.csv"] = "preview.csv"
@@ -465,6 +474,36 @@ class _Parser(argparse.ArgumentParser):
         raise ValueError(f"{self.prog}: {message}")
 
 
+def report_error(command: str | None, exc: Exception, *, compact: bool) -> int:
+    """Share the CLI error document with the launcher's offline config check."""
+    if isinstance(exc, (OSError, ValueError, ImportError)):
+        code = 2
+        status = (
+            "invalid_environment"
+            if isinstance(exc, (DiagnosticError, ImportError))
+            else "invalid_input"
+        )
+    else:
+        import traceback
+
+        traceback.print_exception(exc, file=sys.stderr)
+        code, status = 1, "failed"
+    data = {"status": status, "error": str(exc)}
+    if command == "run":
+        data.update(
+            stop_reason=status,
+            run_id=None,
+            generations_completed=0,
+            n_final=0,
+            best=None,
+            budget_used={},
+            warnings=[data["error"]],
+            artifacts={},
+        )
+    print(json.dumps(data, indent=None if compact else 2, ensure_ascii=False, allow_nan=False))
+    return code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _Parser(prog="leadopt", allow_abbrev=False)
     commands = parser.add_subparsers(required=True, dest="command")
@@ -492,30 +531,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(arguments)
         with redirect_stdout(sys.stderr):
             code, data = _main(args)
-    except (OSError, ValueError, ImportError) as exc:
-        code = 2
-        status = (
-            "invalid_environment"
-            if isinstance(exc, (DiagnosticError, ImportError))
-            else "invalid_input"
-        )
-        data = {"status": status, "error": str(exc)}
     except Exception as exc:  # noqa: BLE001 - last-resort CLI JSON boundary
-        import traceback
-
-        traceback.print_exc(file=sys.stderr)
-        code, data = 1, {"status": "failed", "error": str(exc)}
-    if args.command == "run" and "run_id" not in data:
-        data.update(
-            stop_reason=data["status"],
-            run_id=None,
-            generations_completed=0,
-            n_final=0,
-            best=None,
-            budget_used={},
-            warnings=[data["error"]],
-            artifacts={},
-        )
+        return report_error(args.command, exc, compact=args.json)
     print(json.dumps(data, indent=None if args.json else 2, ensure_ascii=False, allow_nan=False))
     return code
 

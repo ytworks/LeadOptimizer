@@ -316,6 +316,8 @@ def main(argv=None):
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
+    # This benchmark starts with precomputed networks and only diagnoses the MD stack.
+    cfg.boltz2.enabled = False
     out = args.out.resolve()
     if out.exists():
         raise FileExistsError(out)

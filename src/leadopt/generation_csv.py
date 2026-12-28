@@ -141,11 +141,22 @@ _SELECTION_COLUMNS = (
     "parent_improvement_confirmed",
     "seed_improvement_confirmed",
 )
+_BOLTZ2_COLUMNS = (
+    "docking_rank",
+    "boltz2_affinity",
+    "boltz2_probability",
+    "boltz2_ligand_iptm",
+    "boltz2_confidence",
+    "boltz2_rank",
+    "boltz2_reason",
+)
 
 
-def generation_columns(biohop: bool, schema_version: int = 1):
+def generation_columns(biohop: bool, schema_version: int = 1, *, boltz2: bool = False):
     columns = _COLUMNS + _SEED_COLUMNS if biohop else _COLUMNS
-    return columns + _SELECTION_COLUMNS if schema_version == 2 else columns
+    if schema_version == 2:
+        columns += _SELECTION_COLUMNS
+    return columns + _BOLTZ2_COLUMNS if boltz2 else columns
 
 
 @dataclass(frozen=True)
@@ -198,6 +209,13 @@ class GenerationRecord:
     selection_seed_se: float | None = None
     selection_seed_bound_kcal_mol: float | None = None
     seed_improvement_confirmed: bool = False
+    docking_rank: int | None = None
+    boltz2_affinity: float | None = None
+    boltz2_probability: float | None = None
+    boltz2_ligand_iptm: float | None = None
+    boltz2_confidence: float | None = None
+    boltz2_rank: int | None = None
+    boltz2_reason: str = ""
 
     @property
     def parent_improvement_confirmed(self) -> bool:
@@ -213,6 +231,12 @@ class GenerationRecord:
             k: "" if v is None else str(int(v) if isinstance(v, bool) else v)
             for k, v in self.selection_fields().items()
         }
+
+    def boltz2_fields(self):
+        return {name: getattr(self, name) for name in _BOLTZ2_COLUMNS}
+
+    def boltz2_csv(self):
+        return {k: "" if v is None else str(v) for k, v in self.boltz2_fields().items()}
 
     def seed_fields(self):
         """Each rule, atom group and reference group at the same index describe one route."""
@@ -323,6 +347,33 @@ def _validate_selection(record: GenerationRecord, endpoint: bool, config: Config
         raise ValueError("Selection metadata without a template")
 
 
+def _validate_boltz2(record: GenerationRecord, endpoint: bool, config: Config):
+    """A partial snapshot can contain predictions before a wave has been ranked."""
+    rank = record.boltz2_rank
+    initial = record.docking_rank
+    for position in (initial, rank):
+        if position is not None and (
+            type(position) is not int or not 1 <= position <= config.boltz2.candidates_per_parent
+        ):
+            raise ValueError("Invalid Boltz-2 screening rank")
+    if initial is not None and (
+        record.docking_score is None or record.control_score is None or record.docking_reason
+    ):
+        raise ValueError("Boltz-2 needs a valid docking pose and control")
+    affinity = record.boltz2_affinity
+    scores = (record.boltz2_probability, record.boltz2_ligand_iptm, record.boltz2_confidence)
+    prediction = rank is not None or affinity is not None or any(s is not None for s in scores)
+    if prediction and (
+        initial is None
+        or affinity is None
+        or not isfinite(affinity)
+        or any(s is None or not 0 <= s <= 1 for s in scores)
+    ):
+        raise ValueError("Invalid Boltz-2 prediction")
+    if endpoint and (rank is None or rank > config.docking.shortlist_per_parent):
+        raise ValueError("FEP endpoint outside Boltz-2 shortlist")
+
+
 def _row(
     record: GenerationRecord, fit: NetworkFit, config: Config, final_pose_ids: set[str], rules
 ):
@@ -348,6 +399,8 @@ def _row(
         raise ValueError("Empty FEP attempt ID")
     if config.schema_version == 2:
         _validate_selection(record, endpoint, config, fit.nodes[0])
+    if config.boltz2.enabled:
+        _validate_boltz2(record, endpoint, config)
 
     decision = assess(c, fit, config, rules=rules)
     final = c.pose_id in final_pose_ids
@@ -424,6 +477,7 @@ def _row(
         **{f"{name}_target_penalty": score for name, score in props.target.penalties.items()},
         **(record.seed_csv() if config.biohop.enabled else {}),
         **(record.selection_csv() if config.schema_version == 2 else {}),
+        **(record.boltz2_csv() if config.boltz2.enabled else {}),
     }
 
 
@@ -493,7 +547,9 @@ def write_generation_csv(
         return r.candidate.parent_pose_id, r.batch_id, r.proposal_id
 
     seen, posed = set(), set()
-    columns = generation_columns(config.biohop.enabled, config.schema_version)
+    columns = generation_columns(
+        config.biohop.enabled, config.schema_version, boltz2=config.boltz2.enabled
+    )
     with TemporaryDirectory(dir=directory) as tmp:
         with ExitStack() as stack:
             writers = {}

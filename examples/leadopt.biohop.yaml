@@ -15,3 +15,9 @@ biohop:
   template_fraction: 0.5
   max_seeds_per_parent: null
   num_conformers: 4
+boltz2:
+  enabled: true
+  candidates_per_parent: 24
+  msa_database_dir: /data/colabfold
+resources:
+  boltz2_gpu_limit: 8

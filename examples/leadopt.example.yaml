@@ -207,7 +207,7 @@ docking:
 
   # 有効な生成物は全件ドッキングする。1親をこの件数ずつ分割する（対照は別枠）。
   max_candidates_per_parent: 128
-  # 全バッチを合わせた親あたりのマッピング候補数
+  # 全バッチを合わせた親あたりのマッピング候補数。Boltz-2 有効時は予測順位で絞る。
   shortlist_per_parent: 12
 
   # null の場合は明示固定部の重原子数、固定部がなければ ankyra の既定値
@@ -219,6 +219,13 @@ docking:
 
   # 受容体座標系のまま計算する
   max_parent_core_rmsd_A: 1.0
+
+boltz2:
+  # 既存の YAML でこの節を省略した場合は無効
+  enabled: true
+  # 初回と再生成でそれぞれ親あたり最大 24 件を予測し、上位 12 件をマッピングへ
+  candidates_per_parent: 24
+  msa_database_dir: /data/colabfold
 
 mapping:
   backend: cpu
@@ -290,6 +297,9 @@ resources:
 
   # 小バッチは1枚
   docking_gpu_limit: 2
+
+  # 同時に Boltz-2 の予測を実行する GPU の上限
+  boltz2_gpu_limit: 8
 
   # 1つのcuFEPスケジューラに全8枚を渡す
   rbfe_gpu_limit: 8

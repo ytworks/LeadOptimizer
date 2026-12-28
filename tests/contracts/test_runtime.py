@@ -280,3 +280,23 @@ def test_requested_generator_is_actually_probed(tmp_path, environment):
     environment("leadopt-flowr", '{"device": "cpu"}')
     with Runtime(tmp_path, cfg) as rt, pytest.raises(DiagnosticError, match="FLOWR"):
         rt.diagnose()
+
+
+def test_boltz_and_msa_budget_parts_survive_resume(tmp_path, monkeypatch):
+    cfg = Config(boltz2={"enabled": True})
+    now = [0]
+    monkeypatch.setattr("leadopt.runtime.time.monotonic", lambda: now[0])
+    with Runtime(tmp_path, cfg) as rt:
+        rt._stage = "boltz2_msa"
+        now[0] += 3600
+        rt._save()
+        rt._stage, rt._slots = "boltz2", 4
+        now[0] += 1800
+    with Runtime(tmp_path, cfg) as rt:
+        assert rt.usage() == {
+            "gpu_hours": 2,
+            "wall_hours": 1.5,
+            "boltz2_wall_hours": 0.5,
+            "boltz2_gpu_hours": 2,
+            "msa_wall_hours": 1,
+        }

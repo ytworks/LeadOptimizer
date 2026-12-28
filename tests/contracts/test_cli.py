@@ -19,7 +19,8 @@ def test_schema_checks_the_example(capsys):
     assert main(["schema", "--config", str(example), "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["status"] == "ok"
-    assert data["resolved"] == Config().model_dump(mode="json")
+    expected = Config(boltz2={"enabled": True}, resources={"boltz2_gpu_limit": 8})
+    assert data["resolved"] == expected.model_dump(mode="json")
     assert data["schema"] == Config.model_json_schema()
 
 

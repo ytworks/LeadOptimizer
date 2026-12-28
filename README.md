@@ -1,35 +1,55 @@
 # LeadOptimizer
 
 受容体 PDB、結合ポーズ付きの単一分子 SDF、制約 YAML の 3 ファイルから
-低分子リードを探索する開発中の CLI です。[実装計画](docs/plans/2026-12-27-lead-optimization.md)
-と [結合試験・依存の版](docs/engine-contracts.md)、[進捗](PROGRESS.md) を参照してください。
+低分子リードを探索する開発中の CLI です。標準の設定例では、候補生成、ドッキング、
+親ごとの一次選別、[Boltz-2 による親和性予測](docs/boltz2.md)、マッピング、
+cuFEP による相対結合自由エネルギー計算（RBFE）と解析を自動で進めます。
+[結合試験・依存の版](docs/engine-contracts.md) と [進捗](PROGRESS.md) も参照してください。
 
 ## GPU で 1 世代を実行する
 
-Linux/amd64 の NVIDIA GPU 機で、リポジトリの [Dockerfile](docker/Dockerfile)
-から作業用イメージをビルドします。ビルドには Git と Docker BuildKit、依存先への
-ネットワーク接続が必要です。`leadopt:dev-gpu` はローカルタグです。レジストリへの
-[公式リリースの検査と配布手順](docs/release.md)を用意しています。
+Linux/amd64 の NVIDIA GPU 機で、AVX2 対応 CPU、Git、curl と Docker BuildKit を使います。
+`input/target.pdb` と同じ座標系にある中性の単一分子を `input/seed.sdf` に置き、
+リポジトリ直下から次を実行します。
+
+**初回は大容量のダウンロードがあります。** [起動スクリプト](scripts/run-screening.sh)
+がイメージと重みを準備し、配列データベースだけで約 237 GB を取得します。
+空の Docker ボリュームには 940 GB 以上の空きが必要です。セットアップ後は
+データベースを再利用し、入力を扱う探索コンテナはネットワークを切って実行します。
+
+```bash
+scripts/run-screening.sh input/target.pdb input/seed.sdf \
+  examples/leadopt.boltz2.smoke.yaml results/boltz01
+```
+
+[小規模設定](examples/leadopt.boltz2.smoke.yaml) は 8 GPU、1 世代で最大 128 件を生成し、
+最大 24 件を Boltz-2 で評価、上位最大 12 件をマッピングに回します。RBFE は最大 1 辺で、
+複合体と溶媒の両脚に本番の計算条件を使います。通常探索では YAML を
+[探索設定例](examples/leadopt.example.yaml) に替え、新しい出力先を指定します。
+標準の生成器は `rdkit_local` です。`flowr_root` と `hybrid` には
+[FLOWR.ROOT を含めた追加ビルド](docs/flowr.md) が必要です。
+
+入力検査と少量の RDKit 生成には、新しい出力先で末尾に `--dry-run` を付けます。
+イメージは用意しますが、GPU と配列データベースは使いません。
+
+### 既存の設定で Boltz-2 を使わずに試す
+
+`boltz2` を省略した既存の YAML と [従来の小規模設定](examples/leadopt.smoke.yaml)
+では、ドッキング後の一次選別から直接マッピングに進みます。以下の例は
+8 GPU、最大 12 候補、1 世代、RBFE 最大 1 辺で、基本イメージだけで実行できます。
 
 ```bash
 scripts/build-docker.sh
-mkdir -p input results
+mkdir -p results
 cp examples/leadopt.smoke.yaml input/constraints.yaml
-```
-
-`input/target.pdb` と同じ座標系にある中性の単一分子を `input/seed.sdf` に
-置きます。[小規模設定](examples/leadopt.smoke.yaml) は 8 GPU、最大 12 候補、
-1 世代、RBFE 最大 1 辺です。複合体と溶媒の両脚で本番設定の計算が走ります。
-GPU を使わず入力検査と小規模な生成だけを試す場合、下のコマンドから
-`--gpus all` を外して末尾に `--dry-run` を付け、別の出力先を指定してください。
-
-```bash
 docker run --rm --init --stop-timeout 210 --network=none --gpus all --shm-size=16g \
   --user "$(id -u):$(id -g)" \
   -v "$PWD/input:/input:ro" -v "$PWD/results:/results" \
   leadopt:dev-gpu run --protein /input/target.pdb --ligand /input/seed.sdf \
   --config /input/constraints.yaml --out /results/run01 --json
 ```
+
+### 結果の確認と再開
 
 標準出力に JSON 1 件、進捗は標準エラーと `events.jsonl`、各ツールの出力は
 `logs/` に記録します。終了コードは正常 0、実行障害 1、入力・環境不備 2、
@@ -45,29 +65,22 @@ docker run --rm --init --stop-timeout 210 --network=none --gpus all --shm-size=1
 実時間が残っているか上限がなければ、`--resume` で CPU 解析を回収できます。
 `max_wall_hours: null` の場合、この回収に追加時間を指定しても警告だけで計上しません。
 実時間を使い切った後で解析に 15 分追加する場合は、元のコマンドに
-`--resume --analysis-extra-hours 0.25` を加えます。この延長で実行できるのは
+`--resume --analysis-extra-hours 0.25` を加えます。起動スクリプトはこの場合も
+GPU を使いません。この延長で実行できるのは
 [保存結果の照合、CPU 解析と出力](docs/runtime.md#中断後の計算と解析)だけです。
-
-通常探索では `input/constraints.yaml` を [探索設定例](examples/leadopt.example.yaml)
-に置き換えて新しい出力先で起動します。標準の生成器は `rdkit_local` です。
-`flowr_root` と `hybrid` は [専用環境と重みを含めたビルド](docs/flowr.md) で使えます。
-通常版で指定すると開始前の診断で停止します。
 配置や結合の良否は予測であり、実測活性を示すものではありません。
 
 ## バイオアイソスターからも生成する
 
 各世代の親を BioIsosterHopping で変換し、元の親と各変換体から同じ生成器で
-候補を作れます。上の起動例で、YAML を次のファイルに置き換えます。
+候補を作れます。起動スクリプトの YAML を [通常探索用の例](examples/leadopt.biohop.yaml)
+に替えると、全親で世代あたり最大 3 万件を生成し、Boltz-2 で選別します。
 
-```bash
-cp examples/leadopt.biohop.smoke.yaml input/constraints.yaml
-```
-
-この試験例は 1 世代、24 件、RBFE 最大 1 辺です。適格な変換体が 2 件以上あり、
+[小規模の BioHop 設定](examples/leadopt.biohop.smoke.yaml) は Boltz-2 無効で、
+1 世代、24 件、RBFE 最大 1 辺です。適格な変換体が 2 件以上あり、
 全枠を使える場合、元の親から 12 件、変換体ごとに自身 1 件と追加生成 5 件を
 評価します。変換体を増やしてもドッキングや計算の上限は変わりません。
-[通常探索用の例](examples/leadopt.biohop.yaml) は全親で世代あたり最大 3 万件です。
-既存の YAML では無効です。[設定項目](docs/settings.md#バイオアイソスターを起点とする生成)
+`biohop` を省略した YAML では変換を行いません。[設定項目](docs/settings.md#バイオアイソスターを起点とする生成)
 で標準 239 方向への MMP 追加、逆変換、生成配分、起点数を変更できます。
 
 固定骨格を指定すると変換時と追加生成時の両方で保持します。指定がなければ導入した
@@ -168,6 +181,8 @@ uv sync --locked
 2 番目の CLI 呼び出しでは JSON Schema と既定値を補完した設定を返します。
 未知キー、重複キー、不正な範囲や SMARTS は終了コード 2 で拒否します。
 [設定例](examples/leadopt.example.yaml) は `schema_version: 2` を明示します。
+Boltz-2 は v2 で `boltz2.enabled: true` を指定すると有効になります。
+標準の探索設定例では有効、項目を省略したときの既定値は `false` です。
 既存の YAML で版が未指定、または `schema_version: 1` の場合は、親比の改善を必須とする
 選抜と固定の FEP 枠を維持します。v1 の既定は最大 3 親、毎世代 6 終点・8 辺、合計 48 辺です。
 v2 に移行するときは、以前の数値上限を残すか、親数に応じて増やしたい項目を
@@ -187,7 +202,8 @@ v2 に移行するときは、以前の数値上限を残すか、親数に応�
 | `generation.max_attempts_per_parent` | 240,000 | 1 親の試行上限。重複や不適合も含む |
 | `generation.resample_proposals_per_parent` | 128 | 改善を確認できない場合の追加生成用に各親の配分内で確保する件数 |
 | `docking.max_candidates_per_parent` | 128 | 1 バッチの候補上限。1 件以上通過したときだけ対照を追加 |
-| `docking.shortlist_per_parent` | 12 | 各親の全バッチからマッピングに進める件数 |
+| `boltz2.candidates_per_parent` | 24 | 有効時に親ごとに予測する構造数。マッピング候補数以上に設定 |
+| `docking.shortlist_per_parent` | 12 | 親ごとのマッピング候補数。Boltz-2 有効時は予測順位で選別 |
 | `rbfe.initial_endpoints` / `rbfe.initial_edges` | 6 / 8 | 初代の新規評価候補数（終点）と計算辺数 |
 | `rbfe.endpoints_per_parent` / `rbfe.edges_per_parent` | 2 / 3 | 第 2 世代以降に実際の親数を掛ける終点数と辺数 |
 | `rbfe.max_new_endpoints_per_generation` | `auto` | 数値で指定すると全親の終点数をさらに制限 |
@@ -216,8 +232,12 @@ v2 に移行するときは、以前の数値上限を残すか、親数に応�
 
 ## 計算候補と次世代の親を選ぶ
 
-マッピング候補を親ごとに 1 件に絞る場合は、親内の最上位を維持します。
-2 件以上選べる場合は、対照よりドッキング得点の良い物性未達候補があれば 1 枠を確保します。
+各親のドッキング結果をまとめ、親対照との得点差、物性、構造多様性で一次選別します。
+1 件なら最上位を選び、2 件以上なら対照より得点の良い物性未達候補があれば 1 枠を確保します。
+Boltz-2 有効時は、この候補群を `affinity_pred_value` の小さい順に並べ、
+同点は一次選別順でマッピングに進めます。再生成時も別に同じ手順を適用します。
+予測に失敗した候補は除外し、その回の全予測が失敗した場合は FEP に進まず中断します。
+FEP には検査済みのドッキング座標を使います。実際の計算件数は経路と予算に依存します。
 
 v2 では有効な親対照と検査済みの 3D ポーズがある候補から、次世代の親を上限まで選びます。
 マッピング候補に入らなかった分子や物性未達の分子も対象です。対照、事前除外、ポーズ不合格、
@@ -275,7 +295,10 @@ JSON 配列で残し、ドッキング得点と FEP の計算値は空欄とし�
 `docking_poses` は入力との対応を照合できた全ポーズの番号、SDF レコード番号、
 得点、棄却理由を JSON 配列で保持します。`raw_best_docking_score` は検査前の最低値です。
 `docking_score` は検査を通ったポーズの最低値で、全ポーズ棄却時は空欄です。
-測定できなかった数値は空欄とし、理由を `docking_reason` または `fep_reason` に記録します。
+Boltz-2 有効時は `docking_rank` に一次選別順位、`boltz2_affinity` に予測値、
+`boltz2_rank` に予測順位、`boltz2_reason` に選外・失敗の理由を記録します。
+計算できなかった数値は空欄とし、各段階の理由を `docking_reason`、`boltz2_reason`、
+`fep_reason` で確認できます。
 対照と仮想中間体は候補の一覧に含めません。
 生成候補の `fep_role` は評価終点なら `endpoint`、中継だけなら
 `intermediate_only` です。後者はその位置までの計算 ID と品質を表示し、
@@ -359,8 +382,9 @@ git -C .engines/BioIsosterHopping checkout --detach 090a0ba2aac4fd64eddb711875aa
 
 CPU 試験には模擬した Uni-Dock2 の出力と cuFEP の準備データを含みます。
 BioIsosterHopping の変換、FastMapper のマッピングと出力の再読込には実コードを使います。
-公式 Docker では [ビルドスクリプト](scripts/build-docker.sh) が固定版を取得します。
+基本イメージでは [ビルドスクリプト](scripts/build-docker.sh) が固定版を取得します。
 実行時に追加のリポジトリや規則ファイルを渡す必要はありません。
+[基本イメージのリリース検査と配布手順](docs/release.md) も参照してください。
 
 実機用の試験は CUDA・cuPotential が使える環境で、固定した cuFEP と FastMapper、
 `fastmapper-fep`、pytest を導入してから明示的に実行します。

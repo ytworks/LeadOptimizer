@@ -12,18 +12,26 @@ FEP-executed CSVs per generation, retaining every screened proposal and reason.
 When enabled, use BioIsosterHopping products as both candidates and generation
 seeds. Preserve the generating parent for docking and comparison, and record
 the actual FEP origin if only another anchor is connected to the seed.
+In standard v2 examples, use Boltz-2 with a local MSA to prioritize FEP
+without changing the rules for exploratory parents or final hits.
 
 ## Current Status
+
+[Boltz-2 review fixes](docs/plans/2026-12-28-boltz2-review.md) are complete.
+Both stereo modes passed 1,168 tests. Image 85aff2d verified the 36 files
+of the legacy database and ran a fresh TYK2 screen. All 24 predictions
+on eight GPUs succeeded and 12 advanced. One production edge passed both
+legs and QC. The compound missed the fraction_csp3 condition. Resume
+preserved stdout, the ledger and reports. Simulating 16 changed ligands
+on four GPUs allowed two generations and both resamples to finish with
+zero retries or FEP edges. The [original test](docs/plans/2026-12-28-boltz2-screening.md)
+also covered unavailable mappings. Multi-generation MD, another full DB
+download and the combined FLOWR.ROOT image remain untested after review.
 
 [Seed-relative ranking](docs/plans/2026-12-28-seed-ranking.md) keeps the
 generating parent's direction and ranks measured candidates within each tier
 against the seed. V2 records both improvement flags and allows six stale
 generations by default. Image e6e91eb passed 316 offline tests. No new MD ran.
-
-[Continuous search review](docs/plans/2026-12-28-continuous-review.md) fixed
-seed-based ranking for disconnected parents, unused FEP capacity and legacy
-configuration checks. Image 0650502 passed 277 offline tests. Reranking
-changed only the second pick in generation five. No new MD ran.
 
 [Continuous search](docs/plans/2026-12-28-continuous-search.md) supports
 ten exploratory templates, variable MD limits and separate recommendations.
@@ -82,12 +90,6 @@ new MD. Native preflight validated a separate two-edge intermediate route.
 All four FLOWR.ROOT modes ran on CUDA. Hybrid mode docked 24 proposals and
 stopped at the configured time budget before MD.
 
-The 1/2/4 GPU docking pilot compared 512 proposals per layout. The user
-requested small development tests. We stopped the optional 30,000-candidate
-trial after two complete batches, retaining the production YAML limits.
-The image fixes a reproducible 64 KiB SDF read error. Both original affected
-files and a minimal two-record fixture passed the corrected reader.
-
 No full-scale six-generation search or independent multi-network RBFE
 layout comparison was performed. The [release checks](docs/release.md)
 generated an SPDX inventory and checked 13 license and notice files.
@@ -95,6 +97,46 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Confirm recovery after permanent rejections
+
+The [review tests](docs/plans/2026-12-28-boltz2-review.md) finished on
+four GPUs with only the ligand identity check simulated. All 16 rejections
+retained their reason across resume. One MSA served both generations.
+All three saved GPU cases passed the integration checks.
+
+### 2026-12-28 — Revalidate the production TYK2 edge
+
+The [revised screening](docs/plans/2026-12-28-boltz2-review.md) selected
+the same endpoint, ranked ninth before prediction. Its RBFE estimate
+was −0.605 kcal/mol relative to the seed (SE 0.056). Both resume and
+the stored-result check passed. The launcher also returned structured
+errors for unsafe database directories in a standalone Docker test.
+
+### 2026-12-28 — Verify the eight review fixes on CPU
+
+The [review fixes](docs/plans/2026-12-28-boltz2-review.md) passed both
+stereo modes and Ruff. The revised checks also accepted both stored TYK2
+runs. A separate GPU test now simulates permanent rejections over two
+generations and checks resume.
+
+### 2026-12-28 — Address Boltz-2 review findings
+
+The [review plan](docs/plans/2026-12-28-boltz2-review.md) covers database
+recovery, launcher errors, MSA integrity and persistent ligand rejections.
+An entirely rejected batch will skip FEP and continue within budget.
+
+### 2026-12-28 — Verify Boltz-2 screening on TYK2
+
+[PR #3](https://github.com/ytworks/LeadOptimizer/pull/3) adds automatic
+local database setup, offline predictions and checkpointed selection.
+Five of the 12 FEP candidates changed after prediction. One production
+edge completed and the separate resampling test kept unmeasured parents.
+
+### 2026-12-28 — Start automated post-docking screening
+
+The [plan](docs/plans/2026-12-28-boltz2-screening.md) adds a local
+affinity prediction step before allocating the existing FEP budget.
 
 ### 2026-12-28 — Verify cumulative ranking and separate evidence
 
@@ -118,38 +160,3 @@ the three-edge limit, including on ledger replay.
 
 [Review fixes](docs/plans/2026-12-28-continuous-review.md) cover three
 PR comments and loss of deferred candidates between evaluation waves.
-
-### 2026-12-28 — Verify five generations on eight GPUs
-
-The [TYK2 pilot](docs/plans/2026-12-28-continuous-search.md) completed
-all five generations even with no confirmed gains. Verified 120 proposals,
-84 accepted poses, both MD legs per edge, exported rankings and resume.
-
-### 2026-12-28 — Honor first choices and verify ranking evidence
-
-The [replay](docs/plans/2026-12-28-continuous-search.md) verified 22,980
-accepted poses. A three-edge route gets a second chance before another
-parent's second endpoint. Validate output coordinates and FEP provenance,
-retain rejection reasons and cap replay telemetry at the run-wide balance.
-
-### 2026-12-28 — Rank exploratory templates and allocate FEP per active parent
-
-[Version 2](docs/plans/2026-12-28-continuous-search.md) preserves the docking
-parent and records a connected FEP origin for children of unmeasured parents.
-The 5-generation CPU replay produced recommendations with no confirmed hits.
-
-### 2026-12-28 — Start continuous search
-
-Separate exploratory picks from confirmed hits and plan parent-based budgets.
-See the [implementation plan](docs/plans/2026-12-28-continuous-search.md).
-
-### 2026-12-27 — Recheck prepared routes against the remaining budget
-
-Four [three-parent cases](docs/plans/2026-12-27-retry-budget.md) verified
-normal fallback and partial recovery after the budget fell from four edges
-to two. No stale target was submitted. The tests used simulated admissions.
-
-### 2026-12-27 — Reproduce a stale retry after redistribution
-
-The [retry plan](docs/plans/2026-12-27-retry-budget.md) covers the case
-where the queue shrinks after another parent spends the shared budget.

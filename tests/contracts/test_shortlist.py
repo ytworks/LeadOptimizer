@@ -117,3 +117,14 @@ def test_single_slot_is_never_overwritten_by_off_range_reservation():
     rows = [row("A", "CCO", -7), row("B", "CCCCCCCC", -5.1)]
     assert pick(rows, properties=RULES, limit=1) == ["A"]
     assert pick(rows[1:], properties=RULES, limit=1) == ["B"]
+
+
+def test_boltz2_expands_the_first_pass_without_changing_the_diversity_rules():
+    records = [row(str(i), "CCO", -i) for i in range(30)]
+    records += [row("off-range", "CCCCCCCC", -5.5)]
+    options = {"parent": Chem.MolFromSmiles("CCC"), "controls": {"batch": -5.0}, "sites": {}}
+    first = shortlist(records, config=Config(boltz2={"enabled": True}, properties=RULES), **options)
+    assert len(first) == 24 and first[-1] == "off-range"
+    assert first == pick(records[::-1], properties=RULES, limit=24)
+    legacy = shortlist(records, config=Config(properties=RULES), **options)
+    assert len(legacy) == 12 and legacy[-1] == "off-range"

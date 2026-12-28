@@ -34,14 +34,14 @@ def docking_only():
     )
 
 
-def _publish(out, records, fit, poses, *, schema_version=2):
+def _publish(out, records, fit, poses, *, schema_version=2, boltz2=False):
     result = finish_generation(
         out,
         1,
         records,
         previous={},
         fit=fit,
-        config=Config(schema_version=schema_version, properties={}),
+        config=Config(schema_version=schema_version, properties={}, boltz2={"enabled": boltz2}),
     )
     run = {
         "result": result,
@@ -50,6 +50,7 @@ def _publish(out, records, fit, poses, *, schema_version=2):
         "poses": poses,
         "edges": [],
         "schema_version": schema_version,
+        "boltz2": boltz2,
     }
     publish(out, **run)
     return run
@@ -64,6 +65,7 @@ def test_docking_only_template_is_recommended_but_never_an_rbfe_result(tmp_path,
     assert not _rows(folder / "fep.csv") and not _rows(tmp_path / "final.csv")
     assert (tmp_path / "final.sdf").read_bytes() == b""
     assert template["selection_rank"] == "1" and template["selection_reason"] == "docking_rank"
+    assert "boltz2_rank" not in template and "docking_rank" not in template
     assert template["selection_evidence_origin"] == "docking"
     assert template["selection_ddg"] == template["selection_se"] == ""
     assert float(template["control_score"]) == -7
@@ -459,6 +461,72 @@ def _check_tampering(tmp_path, run, column, value):
     with pytest.raises(ValueError, match="mismatch"):
         publish(tmp_path, **run)
     assert (tmp_path / "lineage.json").read_bytes() == original
+
+
+@pytest.fixture
+def predicted(docking_only):
+    return replace(
+        docking_only,
+        docking_rank=24,
+        boltz2_affinity=-1.125,
+        boltz2_probability=0.97,
+        boltz2_ligand_iptm=0.64,
+        boltz2_confidence=0.80,
+        boltz2_rank=12,
+        fep_reason="",
+    )
+
+
+def test_boltz2_and_fep_evidence_are_separate_in_all_views(tmp_path, predicted):
+    endpoint = replace(predicted, fep_attempt_ids=("new",))
+    fit = fit_network("seed", [Observation("new", "seed", "A", -0.8, 0.1, "p")], protocol="p")
+    run = _publish(tmp_path, [endpoint], fit, {"A": endpoint.candidate.mol}, boltz2=True)
+    files = run["result"].files[1]
+    (row,) = _rows(files["all"])
+    assert _rows(files["fep"]) == _rows(files["selected"]) == [row]
+    assert _rows(tmp_path / "compounds.csv") == _rows(tmp_path / "templates.csv") == [row]
+    assert row["docking_rank"] == "24" and row["boltz2_rank"] == "12"
+    assert row["boltz2_affinity"] == "-1.125" and row["boltz2_probability"] == "0.97"
+    assert row["boltz2_ligand_iptm"] == "0.64" and row["boltz2_confidence"] == "0.8"
+    assert float(row["ddg_vs_seed"]) == pytest.approx(-0.8)
+    for name in ("recommended", "final"):
+        (ranked,) = _rows(tmp_path / f"{name}.csv")
+        assert {k: ranked[k] for k in row} == row
+    (proposal,) = json.loads((tmp_path / "lineage.json").read_text())["proposals"]
+    assert proposal["boltz2_rank"] == 12 and proposal["boltz2_probability"] == 0.97
+    _check_tampering(tmp_path, run, "boltz2_affinity", "-1.25")
+
+
+@pytest.mark.parametrize("reason", ["not_shortlisted", "prediction_failed"])
+def test_missing_boltz2_prediction_does_not_remove_exploratory_template(
+    tmp_path, docking_only, reason
+):
+    initial_rank = 1 if reason == "prediction_failed" else None
+    row = replace(docking_only, docking_rank=initial_rank, boltz2_reason=reason)
+    fit = fit_network("seed", [], protocol="p")
+    _publish(tmp_path, [row], fit, {}, boltz2=True)
+    (saved,) = _rows(tmp_path / "templates.csv")
+    assert saved["boltz2_rank"] == saved["boltz2_affinity"] == ""
+    assert saved["boltz2_reason"] == reason
+    assert saved["selection_evidence_origin"] == "docking" and not _rows(tmp_path / "final.csv")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"boltz2_rank": None},
+        {"boltz2_rank": 13},
+        {"docking_rank": 25},
+        {"docking_rank": None},
+        {"boltz2_affinity": float("nan")},
+        {"boltz2_probability": 1.1},
+        {"boltz2_ligand_iptm": None},
+    ],
+)
+def test_fep_endpoint_requires_successful_boltz2_shortlist(tmp_path, predicted, fields):
+    row = replace(predicted, fep_attempt_ids=("a",), **fields)
+    with pytest.raises(ValueError, match="Boltz-2"):
+        _publish(tmp_path, [row], fit_network("seed", [], protocol="p"), {}, boltz2=True)
 
 
 def test_recommendation_tracks_latest_evidence_while_selection_stays_historical(

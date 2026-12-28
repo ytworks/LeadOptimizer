@@ -195,6 +195,7 @@ def publish(
     other_origins=(),
     biohop: bool = False,
     schema_version: int = 1,
+    boltz2: bool = False,
 ) -> dict[str, str]:
     """Stage all views before replacement. Stream nonfinal rows to bound memory."""
     out.mkdir(parents=True, exist_ok=True)
@@ -210,7 +211,7 @@ def publish(
     if set(generations) != set(files):
         raise ValueError("Incomplete generation exports")
     graph = _edges(edges, fit)
-    columns = generation_columns(biohop, schema_version)
+    columns = generation_columns(biohop, schema_version, boltz2=boltz2)
     origin_columns = (*_ORIGIN, "generation_seed_id") if biohop else _ORIGIN
     with TemporaryDirectory(dir=out) as tmp:
         directory = Path(tmp)
@@ -266,6 +267,8 @@ def publish(
                         ):
                             raise ValueError("Generation CSV mismatch")
                         _check_provenance(row, record, fit)
+                        if boltz2 and any(row[k] != v for k, v in record.boltz2_csv().items()):
+                            raise ValueError("Generation Boltz-2 prediction mismatch")
                         if biohop and (
                             any(row[k] != v for k, v in record.seed_csv().items())
                             or (record.generator and record.generator != row["generator"])
@@ -312,6 +315,8 @@ def publish(
                             proposal.update(record.seed_fields())
                         if exploratory:
                             proposal.update(record.selection_fields())
+                        if boltz2:
+                            proposal.update(record.boltz2_fields())
                         proposal["generation"] = generation
                         proposal["fep_attempt_ids"] = json.loads(row["fep_attempt_ids"] or "[]")
                         proposal["fep_path"] = json.loads(row["fep_path"] or "[]")

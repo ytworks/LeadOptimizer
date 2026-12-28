@@ -230,6 +230,19 @@ class Docking(_Section):
     max_parent_core_rmsd_A: NonNegativeFloat = 1.0
 
 
+class Boltz2(_Section):
+    enabled: bool = False
+    candidates_per_parent: PositiveInt = 24
+    msa_database_dir: str = "/data/colabfold"
+
+    @field_validator("msa_database_dir")
+    @classmethod
+    def absolute_directory(cls, path):
+        if not Path(path).is_absolute() or "\x00" in path:
+            raise ValueError("msa_database_dir must be an absolute path")
+        return path
+
+
 class Mapping(_Section):
     backend: Literal["cpu"] = "cpu"
     intermediates: Literal["off", "bridge", "auto"] = "auto"
@@ -276,6 +289,7 @@ class Resources(_Section):
     scheduling: Literal["stage_exclusive"] = "stage_exclusive"
     generation_gpu_limit: NonNegativeInt = 1
     docking_gpu_limit: PositiveInt = 2
+    boltz2_gpu_limit: PositiveInt = 1
     rbfe_gpu_limit: PositiveInt = 8
     cpu_workers: Literal["auto"] | Annotated[int, Field(ge=1, le=1024)] = "auto"
 
@@ -290,6 +304,7 @@ class Config(_Section):
     structural_filters: StructuralFilters = StructuralFilters()
     predock_filter: PredockFilter = PredockFilter()
     docking: Docking = Docking()
+    boltz2: Boltz2 = Boltz2()
     mapping: Mapping = Mapping()
     rbfe: RBFE = RBFE()
     budget: Budget = Budget()
@@ -314,6 +329,13 @@ class Config(_Section):
 
     @model_validator(mode="after")
     def validate_limits(self) -> Self:
+        if self.boltz2.enabled:
+            if self.schema_version != 2:
+                raise ValueError("Boltz-2 screening requires schema_version 2")
+            if self.boltz2.candidates_per_parent < self.docking.shortlist_per_parent:
+                raise ValueError(
+                    "boltz2.candidates_per_parent is below docking.shortlist_per_parent"
+                )
         if self.schema_version == 1:
             if self.search.recommended_count != Search.model_fields["recommended_count"].default:
                 raise ValueError("Changing search.recommended_count requires schema_version 2")
@@ -359,7 +381,8 @@ class Config(_Section):
                 "reserved_repair_edges_per_generation exceeds max_rbfe_edges_per_generation"
             )
         r = self.resources
-        if max(r.generation_gpu_limit, r.docking_gpu_limit, r.rbfe_gpu_limit) > r.gpu_count:
+        limits = (r.generation_gpu_limit, r.docking_gpu_limit, r.boltz2_gpu_limit, r.rbfe_gpu_limit)
+        if max(limits) > r.gpu_count:
             raise ValueError("GPU limits cannot exceed gpu_count")
         if self.generation.provider != "rdkit_local" and not r.generation_gpu_limit:
             raise ValueError("FLOWR.ROOT requires a positive generation_gpu_limit")
