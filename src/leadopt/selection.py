@@ -170,7 +170,8 @@ class Decision:
     smiles: str
 
 
-def _bound(result: Contrast, multiplier: float) -> float | None:
+def conservative_bound(result: Contrast, multiplier: float) -> float | None:
+    """Return the one-sided ranking value for a usable network contrast."""
     if result.status not in ("checked", "unchecked") or result.ddg is None or result.se is None:
         return None
     if not isfinite(result.ddg) or not isfinite(result.se) or result.se <= 0:
@@ -180,7 +181,7 @@ def _bound(result: Contrast, multiplier: float) -> float | None:
 
 def improved(result: Contrast, multiplier: float, threshold: float) -> bool:
     """Test strict evidence of improvement independently of the ranking."""
-    bound = _bound(result, multiplier)
+    bound = conservative_bound(result, multiplier)
     if bound is None:
         return False
     # Do not turn equality into a promotion through QR roundoff.
@@ -236,7 +237,7 @@ def assess(
         data.pains,
         vs_parent,
         vs_seed,
-        _bound(vs_seed, k),
+        conservative_bound(vs_seed, k),
         tuple(common),
         tuple(final),
         data.smiles,
@@ -357,7 +358,7 @@ def percentiles(values: Iterable[float]) -> dict[float, float]:
 
 def selection_reason(contrast: Contrast) -> str:
     """The sign is a ranking aid. Only improved can confirm a gain."""
-    value = _bound(contrast, 0.0)
+    value = conservative_bound(contrast, 0.0)
     if value is None or abs(value) <= 16 * ulp(max(1.0, abs(value))):
         return "docking_rank"
     return "rbfe_favorable" if value < 0 else "rbfe_unfavorable"
@@ -381,7 +382,7 @@ def _template_origin(candidate: Candidate, fit: NetworkFit) -> str:
 
 
 def selection_evidence(decision: Decision, fit: NetworkFit) -> tuple[str, Contrast]:
-    """Freeze only the comparison that actually determined this template's rank."""
+    """Freeze the comparison that assigned this template to its selection tier."""
     parent = _template_origin(decision.candidate, fit) == decision.candidate.parent_pose_id
     contrast = decision.parent if parent else decision.seed
     if selection_reason(contrast) == "docking_rank":
@@ -447,9 +448,10 @@ def has_template_gain(
 def _options(records, fit, config, recommend):
     """Keep only scalar scores alongside cached molecules, even for the full history."""
     grouped = defaultdict(list)
+    seed = fit.nodes[0]
     for row, data in _eligible(records, config):
         c = row.candidate
-        origin = fit.nodes[0] if recommend else _template_origin(c, fit)
+        origin = seed if recommend else _template_origin(c, fit)
         contrast = fit.contrast(origin, c.pose_id)
         reason = selection_reason(contrast)
         delta = row.docking_score - row.control_score
@@ -457,7 +459,12 @@ def _options(records, fit, config, recommend):
         if reason != "docking_rank":
             if not (row.fep_attempt_ids or row.fep_reused):
                 raise ValueError("Missing FEP provenance for a ranked pose")
-            signal = _bound(contrast, config.rbfe.uncertainty_multiplier)
+            # Local gains decide the tier. All parents must share an origin
+            # for the first pick and the subsequent within-tier percentiles.
+            cumulative = contrast if origin == seed else fit.contrast(seed, c.pose_id)
+            signal = conservative_bound(cumulative, config.rbfe.uncertainty_multiplier)
+            if signal is None:
+                raise ValueError("Missing seed contrast for a measured ranking")
         grouped[c.generation, c.parent_pose_id].append(
             _Option(c, reason, delta, signal, data.final_total, data.target_total)
         )
@@ -488,10 +495,10 @@ def _pick(eligible: list[_Option], first_gain: bool) -> Candidate:
 def ranked_candidates(
     records: Iterable["GenerationRecord"], fit: NetworkFit, config: Config, *, recommend=False
 ) -> list[Decision]:
-    """Rank against the connected generator or seed. Recommendations always use the seed.
+    """Use parent-relative tiers for templates and seed-relative tiers for recommendations.
 
-    Maintain each pose's nearest selected neighbour in linear memory. The
-    previously selected origin and FEP signal never change during a sweep.
+    Rank measured candidates within either tier by the same seed-relative bound.
+    Maintain each pose's nearest selected neighbour in linear memory.
     """
     search = config.search
     limit = search.recommended_count if recommend else search.parents_per_generation

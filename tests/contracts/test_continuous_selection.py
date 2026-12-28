@@ -216,7 +216,7 @@ def test_unconnected_parent_orders_both_measured_directions_around_unmeasured(tm
     assert all(r.promotion_ddg is None for r in result.records)
 
 
-def test_mixed_origins_use_the_same_difference_for_sign_and_ranking(tmp_path):
+def test_mixed_origins_determine_direction_but_rank_by_seed(tmp_path):
     # A improves on X but is worse than seed. B has no measured parent.
     # C improves on seed but is worse than its own parent Y.
     fit = network(
@@ -233,7 +233,7 @@ def test_mixed_origins_use_the_same_difference_for_sign_and_ranking(tmp_path):
         posed("D", "CCC", parent="Z"),
     ]
     result = select(tmp_path, rows, fit=fit, previous={1: ()})
-    assert names(result.templates) == ["A", "B", "D", "C"]
+    assert names(result.templates) == ["B", "A", "D", "C"]
     assert names(result.recommended) == ["C", "B", "D", "A"]
     assert names(result.finals) == ["C", "B"]
     assert [r.selection_evidence_origin for r in result.records] == [
@@ -242,6 +242,91 @@ def test_mixed_origins_use_the_same_difference_for_sign_and_ranking(tmp_path):
         "parent",
         "docking",
     ]
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+def test_favorable_children_compete_on_cumulative_gain_across_parents(tmp_path, limit):
+    fit = network(
+        ("P", "strong", -2.5, 0.1),
+        ("strong", "best", -0.3, 0.1),
+        ("P", "mid", -1.0, 0.1),
+        ("P", "weak", 2.0, 0.1),
+        ("weak", "behind", -0.8, 0.1),
+    )
+    rows = [
+        posed("behind", "CCO", parent="weak", fep_attempt_ids=("weakbehind",)),
+        posed("mid", "CCN", parent="open", fep_attempt_ids=("Pmid",)),
+        posed("best", "CCF", parent="strong", fep_attempt_ids=("strongbest",)),
+    ]
+    config = Config(search={"parents_per_generation": limit}, properties={})
+    for batch in (rows, reversed(rows)):
+        result = select(tmp_path, batch, fit=fit, previous={1: ()}, config=config)
+        assert names(result.templates) == ["best", "mid", "behind"][:limit]
+        assert result.templates[0].seed.ddg == pytest.approx(-2.8)
+        assert result.templates[0].parent.ddg == pytest.approx(-0.3)
+        assert names(result.finals) == ["best", "mid"]
+
+
+@pytest.mark.parametrize("k,winner", [(0.0, "A"), (1.0, "B")])
+def test_seed_uncertainty_includes_the_entire_path(tmp_path, k, winner):
+    fit = network(
+        ("P", "X", -1.5, 0.9),
+        ("X", "A", -0.9, 0.1),
+        ("P", "Y", -1.2, 0.1),
+        ("Y", "B", -0.7, 0.1),
+    )
+    rows = [
+        posed("A", "CCO", parent="X", fep_attempt_ids=("XA",)),
+        posed("B", "CCN", parent="Y", fep_attempt_ids=("YB",)),
+    ]
+    config = Config(rbfe={"uncertainty_multiplier": k}, properties={})
+    result = select(tmp_path, rows, fit=fit, previous={1: ()}, config=config)
+    assert names(result.templates)[0] == winner
+    assert result.templates[0].seed_bound == pytest.approx(result.finals[0].seed_bound)
+
+
+def test_default_ten_slots_fill_in_order_across_all_three_tiers(tmp_path):
+    rows = []
+    edges = []
+    for i in range(12):
+        name, parent = f"C{i}", f"X{i}"
+        ids = ()
+        if i < 4 or i >= 8:
+            ids = (parent + name,)
+            edges.append(("P", parent, -i / 10, 0.1))
+            edges.append((parent, name, -0.5 if i < 4 else 0.5, 0.1))
+        rows.append(posed(name, "C" * (i + 1) + "O", parent=parent, fep_attempt_ids=ids))
+    cfg = Config(properties={}, generation={"max_tanimoto_between_templates": 1.0})
+    fit = network(*edges)
+    result = select(tmp_path, rows, fit=fit, previous={1: ()}, config=cfg)
+    assert len(result.templates) == 10
+    assert names(result.templates)[0] == "C3"
+    picked = sorted((r for r in result.records if r.is_template), key=lambda r: r.selection_rank)
+    assert [r.selection_reason for r in picked] == (
+        ["rbfe_favorable"] * 4 + ["docking_rank"] * 4 + ["rbfe_unfavorable"] * 2
+    )
+    replay = select(tmp_path, reversed(rows), fit=fit, previous={1: ()}, config=cfg)
+    assert names(replay.templates) == names(result.templates)
+
+
+def test_parent_loss_competes_on_seed_within_its_tier_and_can_still_be_final(tmp_path):
+    fit = network(
+        ("P", "strong", -2.5, 0.1),
+        ("strong", "hit", 0.15, 0.1),
+        ("P", "weak", 1.8, 0.1),
+        ("weak", "miss", 0.02, 0.1),
+    )
+    rows = [
+        posed("miss", "CCO", parent="weak", fep_attempt_ids=("weakmiss",)),
+        posed("hit", "CCF", parent="strong", fep_attempt_ids=("stronghit",)),
+        posed("pending", "CCN", parent="other"),
+    ]
+    result = select(tmp_path, rows, fit=fit, previous={1: ()})
+    assert names(result.templates) == ["pending", "hit", "miss"]
+    assert result.records[1].selection_reason == "rbfe_unfavorable"
+    assert names(result.recommended)[0] == "hit"
+    assert names(result.finals) == ["hit"]
+    assert result.finals[0].seed.ddg == pytest.approx(-2.35)
 
 
 @pytest.mark.parametrize(
