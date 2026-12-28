@@ -9,9 +9,11 @@ import shutil
 import stat
 import sys
 import tarfile
-import time
+import threading
+import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import contextmanager
 from http.client import IncompleteRead
 from pathlib import Path
 
@@ -73,7 +75,85 @@ LEGACY_COMPONENTS = tuple(
 )
 
 
-def download(root, name):
+class _Transfers:
+    """Share the first failure across both archive and part executors."""
+
+    def __init__(self):
+        self.stopped = threading.Event()
+        self._lock = threading.Lock()
+        self._error = None
+
+    def check(self):
+        if self.stopped.is_set():
+            raise CancelledError()
+
+    def _stop(self, exc):
+        with self._lock:
+            if self._error is None:
+                self._error = exc
+                self.stopped.set()
+
+    @contextmanager
+    def ordered(self, workers, function, items):
+        def run(item):
+            self.check()
+            try:
+                return function(item)
+            except BaseException as exc:
+                # Signal before this thread can pick up the next queued item.
+                self._stop(exc)
+                raise
+
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = []
+            for item in items:
+                self.check()
+                futures.append(pool.submit(run, item))
+            yield (task.result() for task in futures)
+        except BaseException as exc:
+            self._stop(exc)
+            if self._error is not exc:
+                raise self._error from None
+            raise
+        finally:
+            # Join active writers before closing the archive descriptor.
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def backoff(self, attempt):
+        self.stopped.wait(2**attempt)
+
+
+def _fetch(request, start, end, size, transfers):
+    expected = f"bytes {start}-{end - 1}/{size}"
+    for attempt in range(6):
+        transfers.check()
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                if response.status != 206 or response.headers.get("Content-Range") != expected:
+                    raise ValueError("Server did not honor requested range")
+                data = bytearray()
+                while len(data) <= end - start:
+                    transfers.check()
+                    chunk = response.read(min(2**20, end - start + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+            if len(data) != end - start:
+                raise OSError(f"Incomplete response for {expected}")
+            return data
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if attempt == 5 or (exc.code != 429 and not 500 <= exc.code < 600):
+                raise
+        except (OSError, IncompleteRead):
+            if attempt == 5:
+                raise
+        transfers.backoff(attempt)
+
+
+def download(root, name, transfers=None):
+    transfers = transfers or _Transfers()
     size, etag = ASSETS[name]
     url = f"https://steineggerlab.s3.amazonaws.com/colabfold/{name}.tar.gz"
     path = root / f"{name}.tar.gz"
@@ -98,33 +178,25 @@ def download(root, name):
                 digest = hashlib.md5(data, usedforsecurity=False).digest()
                 if digest == marker.read_bytes():
                     return digest
+                marker.unlink()
             req = urllib.request.Request(
                 url, headers={"Range": f"bytes={start}-{end - 1}", "If-Match": f'"{etag}"'}
             )
-            for attempt in range(6):
-                try:
-                    with urllib.request.urlopen(req, timeout=120) as response:
-                        if response.status != 206 or response.headers.get("Content-Range") != (
-                            f"bytes {start}-{end - 1}/{size}"
-                        ):
-                            raise ValueError("Server did not honor requested range")
-                        data = response.read(end - start + 1)
-                    if len(data) != end - start:
-                        raise OSError(f"Incomplete response for {name}, part {i}")
-                    break
-                except (OSError, IncompleteRead):
-                    if attempt == 5:
-                        raise
-                    time.sleep(2**attempt)
-            if os.pwrite(fd, data, start) != len(data):
-                raise OSError("Incomplete archive write")
+            data = _fetch(req, start, end, size, transfers)
+            remaining = memoryview(data)
+            while remaining:
+                transfers.check()
+                written = os.pwrite(fd, remaining, end - len(remaining))
+                if written <= 0:
+                    raise OSError("Incomplete archive write")
+                remaining = remaining[written:]
             digest = hashlib.md5(data, usedforsecurity=False).digest()
             marker.write_bytes(digest)
             return digest
 
         checksum = hashlib.md5(usedforsecurity=False)
-        with ThreadPoolExecutor(max_workers=24) as pool:
-            for i, digest in enumerate(pool.map(get, range(parts)), 1):
+        with transfers.ordered(24, get, range(parts)) as digests:
+            for i, digest in enumerate(digests, 1):
                 checksum.update(digest)
                 if i % 100 == 0 or i == parts:
                     print(name, i, "/", parts, flush=True)
@@ -191,30 +263,53 @@ def verify(root):
     return saved
 
 
+class _ArchiveStream:
+    """Stop a long extraction if a different archive fails mid-member."""
+
+    def __init__(self, source, transfers):
+        self.source = source
+        self.transfers = transfers
+
+    def read(self, size):
+        self.transfers.check()
+        return self.source.read(size)
+
+
+def _cleanup(root, name):
+    (root / f"{name}.tar.gz").unlink(missing_ok=True)
+    parts = root / f"{name}.parts"
+    if parts.exists():
+        shutil.rmtree(parts)
+
+
 def setup(root):
     manifest = root / MANIFEST
     if manifest.is_file():
         verify(root)
         return
+    pending = []
+    for name in ASSETS:
+        if (root / f".{name}.ready").is_file():
+            _cleanup(root, name)
+        else:
+            pending.append(name)
     _check_space(root)
     # Download independent archives concurrently. Extract in order because
     # the taxonomy update replaces files in the UniRef database.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        pending = {
-            name: pool.submit(download, root, name)
-            for name in ASSETS
-            if not (root / f".{name}.ready").is_file()
-        }
-        for name, task in pending.items():
-            path = task.result()
+    transfers = _Transfers()
+    with transfers.ordered(2, lambda name: download(root, name, transfers), pending) as paths:
+        for name, path in zip(pending, paths, strict=True):
+            transfers.check()
             print("Extracting", name, flush=True)
             with (
                 _reader(path) as source,
-                tarfile.open(fileobj=source, mode="r|", bufsize=2**20) as tar,
+                tarfile.open(
+                    fileobj=_ArchiveStream(source, transfers), mode="r|", bufsize=2**20
+                ) as tar,
             ):
                 tar.extractall(root, filter="data")
             (root / f".{name}.ready").touch()
-            path.unlink()
+            _cleanup(root, name)
     files = _files(root)
     # The archives can carry restrictive modes. Screening runs as the caller.
     for name in files:

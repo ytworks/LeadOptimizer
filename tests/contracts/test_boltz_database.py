@@ -5,9 +5,11 @@ import importlib.util
 import io
 import json
 import tarfile
+import threading
 from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 
@@ -18,7 +20,7 @@ def setup_db(monkeypatch):
     spec = importlib.util.spec_from_file_location("setup_db", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    monkeypatch.setattr(module._Transfers, "backoff", lambda self, attempt: None)
     monkeypatch.setattr(module.urllib.request, "urlopen", pytest.fail)
     return module
 
@@ -76,8 +78,11 @@ def installed(setup_db, monkeypatch, tmp_path):
     assert set(setup_db.COMPONENTS) == set(sizes)
     monkeypatch.setattr(setup_db, "COMPONENTS", sizes)
 
-    def archive(root, name):
+    def archive(root, name, *_):
         path = root / f"{name}.tar.gz"
+        markers = root / f"{name}.parts"
+        markers.mkdir()
+        (markers / "0").write_bytes(b"verified")
         with tarfile.open(path, "w:gz") as tar:
             for component, size in sizes.items():
                 source = component.split("_db")[0] + ".db"
@@ -100,6 +105,7 @@ def installed(setup_db, monkeypatch, tmp_path):
 def test_manifest_allows_offline_reuse_only_at_the_same_version(setup_db, installed):
     content = installed.read_bytes()
     assert not list(installed.parent.glob("*.tar.gz"))
+    assert not list(installed.parent.glob("*.parts"))
     setup_db.setup(installed.parent)
     assert installed.read_bytes() == content
     data = json.loads(content)
@@ -233,3 +239,160 @@ def test_resume_uses_only_verified_parts(setup_db, monkeypatch, tmp_path):
     (parts / "1").write_bytes(_md5(b"efgh").digest())
     assert setup_db.download(tmp_path, "example").read_bytes() == data
     assert sorted(calls) == [4, 8, 12]
+
+
+@pytest.mark.parametrize("code", [403, 404, 412, 429, 500, 503])
+def test_only_retry_transient_http_errors(setup_db, monkeypatch, tmp_path, code):
+    etag = _asset(setup_db, b"good", 4)
+    calls = []
+
+    def fetch(request, timeout):
+        calls.append(request)
+        if len(calls) == 1:
+            raise HTTPError(request.full_url, code, "HTTP error", {}, None)
+        return _server(b"good", etag, [])(request, timeout)
+
+    monkeypatch.setattr(setup_db.urllib.request, "urlopen", fetch)
+    if code in (429, 500, 503):
+        assert setup_db.download(tmp_path, "example").read_bytes() == b"good"
+        assert len(calls) == 2
+    else:
+        with pytest.raises(HTTPError) as failure:
+            setup_db.download(tmp_path, "example")
+        assert failure.value.code == code and len(calls) == 1
+        assert not (tmp_path / "example.parts/0").exists()
+
+
+@pytest.mark.parametrize("stalled", [False, True])
+def test_short_write_finishes_locally_before_marking_the_part(
+    setup_db, monkeypatch, tmp_path, stalled
+):
+    etag = _asset(setup_db, b"data", 4)
+    calls = []
+    monkeypatch.setattr(setup_db.urllib.request, "urlopen", _server(b"data", etag, calls))
+    write = setup_db.os.pwrite
+    offsets = []
+
+    def partial(fd, data, offset):
+        offsets.append(offset)
+        if stalled and offset:
+            return 0
+        return write(fd, data[:2], offset)
+
+    monkeypatch.setattr(setup_db.os, "pwrite", partial)
+    marker = tmp_path / "example.parts/0"
+    if stalled:
+        with pytest.raises(OSError, match="archive write"):
+            setup_db.download(tmp_path, "example")
+        assert not marker.exists()
+    else:
+        assert setup_db.download(tmp_path, "example").read_bytes() == b"data"
+        assert marker.read_bytes() == _md5(b"data").digest()
+    assert calls == [0] and offsets == [0, 2]
+
+
+@pytest.mark.parametrize("failing", [0, 1])
+def test_worker_failure_cancels_other_archive_and_queued_downloads(
+    setup_db, monkeypatch, tmp_path, failing
+):
+    # Rendezvous makes the failing archive deterministic regardless of scheduling.
+    names = list(setup_db.ASSETS)
+    entered = threading.Barrier(2)
+    started = []
+
+    def download(root, name, transfers):
+        started.append(name)
+        if name == names[2]:
+            pytest.fail("Started a queued archive")
+        entered.wait()
+        if name == names[failing]:
+            raise ValueError("first archive failure")
+        transfers.stopped.wait()
+        transfers.check()
+
+    monkeypatch.setattr(setup_db.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**12))
+    monkeypatch.setattr(setup_db, "download", download)
+    with pytest.raises(ValueError, match="first archive failure"):
+        setup_db.setup(tmp_path)
+    assert sorted(started) == sorted(names[:2])
+
+
+def test_extraction_failure_interrupts_other_parts_and_keeps_resume_data(
+    setup_db, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(setup_db.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**12))
+    monkeypatch.setattr(setup_db._Transfers, "backoff", lambda self, _: self.stopped.wait())
+    monkeypatch.setattr(setup_db, "_reader", lambda path: setup_db.gzip.open(path, "rb"))
+    setup_db.ASSETS.clear()
+    _asset(setup_db, b"data", 4)
+    setup_db.ASSETS["other"] = setup_db.ASSETS["example"]
+    setup_db.ASSETS["last"] = setup_db.ASSETS["example"]
+    etag = setup_db.ASSETS["example"][1]
+    fetching = threading.Event()
+    attempts = []
+
+    def fetch(request, timeout):
+        if "example.tar.gz" in request.full_url:
+            fetching.wait()
+            return _server(b"data", etag, [])(request, timeout)
+        attempts.append(request.full_url)
+        fetching.set()
+        raise IncompleteRead(b"da")
+
+    monkeypatch.setattr(setup_db.urllib.request, "urlopen", fetch)
+    with pytest.raises(OSError, match="Not a gzipped file"):
+        setup_db.setup(tmp_path)
+    assert (tmp_path / "example.parts/0").read_bytes() == _md5(b"data").digest()
+    assert not (tmp_path / ".example.ready").exists()
+    assert not (tmp_path / setup_db.MANIFEST).exists()
+    assert 1 <= len(attempts) <= 2 and len(set(attempts)) == len(attempts)
+
+
+def test_ready_archive_cleanup_on_restart(setup_db, installed):
+    root = installed.parent
+    name = next(iter(setup_db.ASSETS))
+    parts = root / f"{name}.parts"
+    parts.mkdir(exist_ok=True)
+    (parts / "0").write_bytes(b"verified")
+    path = root / f"{name}.tar.gz"
+    path.write_bytes(b"old")
+    installed.unlink()
+    setup_db.setup(root)
+    assert installed.exists() and not parts.exists() and not path.exists()
+
+
+def test_failed_repair_does_not_leave_a_stale_verification_marker(setup_db, monkeypatch, tmp_path):
+    etag = _asset(setup_db, b"data", 4)
+    (tmp_path / "example.tar.gz").write_bytes(b"bad!")
+    parts = tmp_path / "example.parts"
+    parts.mkdir()
+    (parts / "0").write_bytes(_md5(b"data").digest())
+    monkeypatch.setattr(setup_db.urllib.request, "urlopen", _server(b"data", etag, []))
+    monkeypatch.setattr(setup_db.os, "pwrite", lambda *_: 0)
+    with pytest.raises(OSError, match="archive write"):
+        setup_db.download(tmp_path, "example")
+    assert not (parts / "0").exists()
+
+
+def test_later_part_failure_interrupts_retry_before_ordered_checksum(
+    setup_db, monkeypatch, tmp_path
+):
+    setup_db.PART = 8
+    _asset(setup_db, b"12345678", 4)
+    first_attempt = threading.Event()
+    requests = []
+
+    def fetch(request, timeout):
+        header = request.get_header("Range")
+        requests.append(header)
+        if header == "bytes=0-3":
+            first_attempt.set()
+            raise IncompleteRead(b"1")
+        first_attempt.wait()
+        raise HTTPError(request.full_url, 412, "changed", {}, None)
+
+    monkeypatch.setattr(setup_db._Transfers, "backoff", lambda self, _: self.stopped.wait())
+    monkeypatch.setattr(setup_db.urllib.request, "urlopen", fetch)
+    with pytest.raises(HTTPError, match="412"):
+        setup_db.download(tmp_path, "example")
+    assert sorted(requests) == ["bytes=0-3", "bytes=4-7"]
