@@ -374,10 +374,24 @@ class _Option:
     similarity: float = 0.0
 
 
-def _options(records, fit, config, recommend):
-    """Keep only scalar scores alongside cached molecules, even for the full history."""
+def _template_origin(candidate: Candidate, fit: NetworkFit) -> str:
+    """Prefer the generator even if its child was calculated via a different anchor."""
+    parent = candidate.parent_pose_id
+    return parent if parent in fit.estimates else fit.nodes[0]
+
+
+def selection_evidence(decision: Decision, fit: NetworkFit) -> tuple[str, Contrast]:
+    """Freeze only the comparison that actually determined this template's rank."""
+    parent = _template_origin(decision.candidate, fit) == decision.candidate.parent_pose_id
+    contrast = decision.parent if parent else decision.seed
+    if selection_reason(contrast) == "docking_rank":
+        return "docking", Contrast(None, None, "pending")
+    return ("parent" if parent else "seed"), contrast
+
+
+def _eligible(records, config):
+    """Shared pose, control and chemical gates for v2 ranking and resampling."""
     rules = chemical_rules(config)
-    grouped = defaultdict(list)
     seen = set()
     for row in records:
         c = row.candidate
@@ -408,7 +422,34 @@ def _options(records, fit, config, recommend):
             or not isfinite(data.final_total + data.target_total)
         ):
             continue
-        origin = fit.nodes[0] if recommend else c.parent_pose_id
+        yield row, data
+
+
+def has_template_gain(
+    records: Iterable["GenerationRecord"], fit: NetworkFit, config: Config
+) -> bool:
+    """Release the held slot on a strict gain, even outside the final property range."""
+    rbfe = config.rbfe
+    endpoints = (r for r in records if r.fep_attempt_ids or r.fep_reused)
+    for row, _ in _eligible(endpoints, config):
+        c = row.candidate
+        origin = _template_origin(c, fit)
+        threshold = (
+            rbfe.min_gain_vs_parent_kcal_mol
+            if origin == c.parent_pose_id
+            else rbfe.min_gain_vs_seed_kcal_mol
+        )
+        if improved(fit.contrast(origin, c.pose_id), rbfe.uncertainty_multiplier, threshold):
+            return True
+    return False
+
+
+def _options(records, fit, config, recommend):
+    """Keep only scalar scores alongside cached molecules, even for the full history."""
+    grouped = defaultdict(list)
+    for row, data in _eligible(records, config):
+        c = row.candidate
+        origin = fit.nodes[0] if recommend else _template_origin(c, fit)
         contrast = fit.contrast(origin, c.pose_id)
         reason = selection_reason(contrast)
         delta = row.docking_score - row.control_score
@@ -447,7 +488,7 @@ def _pick(eligible: list[_Option], first_gain: bool) -> Candidate:
 def ranked_candidates(
     records: Iterable["GenerationRecord"], fit: NetworkFit, config: Config, *, recommend=False
 ) -> list[Decision]:
-    """Select parents against their generator, or recommendations against the seed.
+    """Rank against the connected generator or seed. Recommendations always use the seed.
 
     Maintain each pose's nearest selected neighbour in linear memory. The
     previously selected origin and FEP signal never change during a sweep.

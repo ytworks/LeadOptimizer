@@ -129,6 +129,9 @@ _SELECTION_COLUMNS = (
     "control_score",
     "selection_rank",
     "selection_reason",
+    "selection_evidence_origin",
+    "selection_ddg",
+    "selection_se",
     "rbfe_improvement_confirmed",
     "fep_origin",
 )
@@ -182,6 +185,9 @@ class GenerationRecord:
     selection_reason: str = ""
     rbfe_improvement_confirmed: bool = False
     fep_origin: str = ""
+    selection_evidence_origin: str = ""
+    selection_ddg: float | None = None
+    selection_se: float | None = None
 
     def selection_fields(self):
         """Keep the selection-time evidence independent of the latest fit."""
@@ -216,7 +222,22 @@ def _array(items: tuple) -> str:
     return json.dumps(items, ensure_ascii=False, separators=(",", ":")) if items else ""
 
 
-def _validate_selection(record: GenerationRecord, endpoint: bool, config: Config):
+def _historical_contrast(ddg: float | None, se: float | None, endpoint: bool) -> Contrast:
+    if ddg is None and se is None:
+        return Contrast(None, None, "pending")
+    if (
+        endpoint
+        and ddg is not None
+        and se is not None
+        and isfinite(ddg)
+        and isfinite(se)
+        and se > 0
+    ):
+        return Contrast(ddg, se, "unchecked")
+    raise ValueError("Invalid historical FEP evidence")
+
+
+def _validate_selection(record: GenerationRecord, endpoint: bool, config: Config, seed: str):
     if record.control_score is not None and not isfinite(record.control_score):
         raise ValueError("Non-finite docking control")
     if record.fep_origin and (
@@ -240,32 +261,33 @@ def _validate_selection(record: GenerationRecord, endpoint: bool, config: Config
             raise ValueError("Missing template selection rank or reason")
         # Later network revisions may change the comparison. Validate the
         # original decision only against the evidence retained at selection.
-        ddg, se = record.promotion_ddg, record.promotion_se
-        if ddg is None and se is None:
-            evidence = Contrast(None, None, "pending")
-        elif (
-            endpoint
-            and ddg is not None
-            and se is not None
-            and isfinite(ddg)
-            and isfinite(se)
-            and se > 0
-        ):
-            evidence = Contrast(ddg, se, "unchecked")
+        parent = _historical_contrast(record.promotion_ddg, record.promotion_se, endpoint)
+        evidence = _historical_contrast(record.selection_ddg, record.selection_se, endpoint)
+        reason = selection_reason(evidence)
+        if selection_reason(parent) != "docking_rank":
+            valid = record.selection_evidence_origin == "parent" and evidence == parent
+        elif reason != "docking_rank":
+            valid = (
+                record.selection_evidence_origin == "seed"
+                and record.candidate.parent_pose_id != seed
+                and parent.ddg is None
+            )
         else:
-            raise ValueError("Invalid historical FEP evidence")
+            valid = record.selection_evidence_origin == "docking" and evidence.ddg is None
         rbfe = config.rbfe
-        confirmed = improved(
-            evidence, rbfe.uncertainty_multiplier, rbfe.min_gain_vs_parent_kcal_mol
-        )
+        confirmed = improved(parent, rbfe.uncertainty_multiplier, rbfe.min_gain_vs_parent_kcal_mol)
         if (
-            record.selection_reason != selection_reason(evidence)
+            not valid
+            or record.selection_reason != reason
             or record.rbfe_improvement_confirmed != confirmed
         ):
             raise ValueError("Selection conflicts with historical FEP evidence")
     elif (
         record.selection_rank is not None
         or record.selection_reason
+        or record.selection_evidence_origin
+        or record.selection_ddg is not None
+        or record.selection_se is not None
         or record.rbfe_improvement_confirmed
         or record.promotion_ddg is not None
         or record.promotion_se is not None
@@ -297,7 +319,7 @@ def _row(
     if any(not key for key in attempts):
         raise ValueError("Empty FEP attempt ID")
     if config.schema_version == 2:
-        _validate_selection(record, endpoint, config)
+        _validate_selection(record, endpoint, config, fit.nodes[0])
 
     decision = assess(c, fit, config, rules=rules)
     final = c.pose_id in final_pose_ids

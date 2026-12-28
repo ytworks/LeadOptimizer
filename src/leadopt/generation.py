@@ -12,6 +12,7 @@ from leadopt.selection import (
     final_candidates,
     next_templates,
     ranked_candidates,
+    selection_evidence,
     selection_reason,
 )
 
@@ -71,18 +72,24 @@ def finish_generation(
                     promotion_se=None,
                     selection_rank=None,
                     selection_reason="",
+                    selection_evidence_origin="",
+                    selection_ddg=None,
+                    selection_se=None,
                     rbfe_improvement_confirmed=False,
                 )
             return record
         rank, decision = selection
-        evidence = decision.parent
+        origin, evidence = selection_evidence(decision, fit) if exploratory else ("", None)
         return replace(
             record,
             is_template=True,
-            promotion_ddg=evidence.ddg,
-            promotion_se=evidence.se,
+            promotion_ddg=decision.parent.ddg,
+            promotion_se=decision.parent.se,
             selection_rank=rank if exploratory else None,
-            selection_reason=selection_reason(evidence) if exploratory else "",
+            selection_reason=selection_reason(evidence) if evidence else "",
+            selection_evidence_origin=origin,
+            selection_ddg=evidence.ddg if evidence else None,
+            selection_se=evidence.se if evidence else None,
             rbfe_improvement_confirmed=exploratory and not decision.promotion_failures,
         )
 

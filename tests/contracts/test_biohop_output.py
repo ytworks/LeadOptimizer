@@ -93,16 +93,22 @@ def test_seed_identity_reaches_each_view_and_does_not_become_the_comparison_pare
     )
     (final,) = _rows(tmp_path / "final.csv")
     assert {k: final[k] for k in active} == active
+    evidence = {"selection_evidence_origin", "selection_ddg", "selection_se"}
     if schema_version == 2:
         (rec,) = _rows(tmp_path / "recommended.csv")
         assert {k: rec[k] for k in active} == active
         assert rec["selection_reason"] == rec["recommendation_reason"] == "rbfe_favorable"
+        assert rec["selection_evidence_origin"] == "parent"
+        assert all(filtered[key] == "" for key in evidence)
     else:
         assert "selection_reason" not in active and not (tmp_path / "recommended.csv").exists()
+        assert evidence.isdisjoint(active)
     assert Chem.SDMolSupplier(str(tmp_path / "final.sdf"))[0].GetProp("generation_seed_id") == "B1"
     lineage = json.loads((tmp_path / "lineage.json").read_text())
     assert lineage["other_origins"][0]["generation_seed_id"] == "B2"
     first, second = lineage["proposals"]
+    if schema_version == 1:
+        assert evidence.isdisjoint(first)
     assert first["is_biohop_product"] is True and second["is_biohop_product"] is False
     assert second["biohop_rule_ids"] == ["R1", "R1"]
     assert second["biohop_reference_ids"] == [["X", "Y"], ["X", "Y"]]

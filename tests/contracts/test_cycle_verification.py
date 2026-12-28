@@ -57,6 +57,7 @@ def held(tmp_path):
             "C",
             "b",
             -8.0,
+            control_score=-7.0,
             fep_attempt_ids=("p1", "c"),
             fep_path=("seed", "X", "C"),
         )

@@ -1,4 +1,4 @@
-"""Opt-in reranking of three archived first generations, without rerunning engines."""
+"""Opt-in reranking of archived TYK2 generations, without rerunning engines."""
 
 import csv
 import json
@@ -20,12 +20,16 @@ from leadopt.selection import Candidate
 from leadopt.state import digest, key
 
 
-def _network(db, source, config, qc_count):
-    ledger = set(db.execute("SELECT id, a, b, protocol FROM calculations WHERE generation=1"))
+def _network(db, source, config, qc_count, generation=1):
+    ledger = set(
+        db.execute("SELECT id, a, b, protocol FROM calculations WHERE generation<=?", (generation,))
+    )
     (protocol,) = {row[3] for row in ledger}
     observations = []
     with (source / "edges.csv").open(newline="") as stream:
         for row in csv.DictReader(stream):
+            if int(row["generation"]) > generation:
+                continue
             calc, a, b = (row[k] for k in ("calculation_id", "a", "b"))
             ledger.remove((calc, a, b, row["protocol"]))
             if not row["reason"]:
@@ -36,30 +40,45 @@ def _network(db, source, config, qc_count):
     return fit_network("seed", observations, protocol=protocol, cycle_z_max=config.rbfe.cycle_z_max)
 
 
-def _docking(db):
+def _docking(db, generation):
     controls, accepted = {}, {}
-    for batch, retained, value, sha in db.execute("""
+    for batch, retained, value, sha in db.execute(
+        """
         SELECT batch_id, retained, value, sha256 FROM docking_batches
         JOIN checkpoints ON batch_id = checkpoints.id
-        WHERE kind='candidate' AND state='started'
-    """):
+        WHERE kind='candidate' AND state='started' AND batch_id GLOB ?
+    """,
+        (f"g{generation:04d}-*",),
+    ):
         entries = json.loads(value)
         assert key(entries) == sha and set(entries) == set(json.loads(retained))
-        controls[batch] = entries.pop(f"{batch}-control-seed").get("score")
+        (control,) = (k for k in entries if k.startswith(f"{batch}-control-"))
+        controls[control] = entries.pop(control).get("score")
         for name, entry in entries.items():
             if "score" in entry:
                 accepted[batch, name] = entry
     return controls, accepted
 
 
-def _records(db, source, fit):
-    controls, accepted = _docking(db)
-    endpoints = {pose for (pose,) in db.execute("SELECT pose FROM endpoints WHERE generation=1")}
-    with (source / "generations/0001/all.csv").open(newline="") as stream:
+def _records(db, source, fit, generation=1):
+    controls, accepted = _docking(db, generation)
+    endpoints = {
+        pose
+        for (pose,) in db.execute("SELECT pose FROM endpoints WHERE generation=?", (generation,))
+    }
+    with (source / f"generations/{generation:04d}/all.csv").open(newline="") as stream:
         for row in csv.DictReader(stream):
             batch, proposal, pose = (row[k] for k in ("batch_id", "proposal_id", "pose_id"))
-            assert row["generation"] == "1" and row["parent_pose_id"] == "seed"
-            assert row["selected"] == "0" and row["structure_id"] == "S" + key(row["smiles"])[:24]
+            parent = row["parent_pose_id"]
+            assert int(row["generation"]) == generation
+            if generation == 1:
+                assert parent == "seed"
+            if "selection_rank" not in row:
+                assert row["selected"] == "0"
+            assert row["structure_id"] == "S" + key(row["smiles"])[:24]
+            control = controls.get(f"{batch}-control-{parent}")
+            if row.get("control_score"):
+                assert control == float(row["control_score"])
             score = None
             if pose:
                 assert proposal == pose
@@ -80,12 +99,14 @@ def _records(db, source, fit):
                     assert contrast.ddg == pytest.approx(float(row["ddg_vs_seed"]))
                     assert contrast.se == pytest.approx(float(row["se_vs_seed"]))
             yield GenerationRecord(
-                Candidate(row["structure_id"], pose, "seed", 1, row["lineage"], mol),
+                Candidate(row["structure_id"], pose, parent, generation, row["lineage"], mol),
                 proposal,
                 batch,
                 score,
                 docking_reason=row["docking_reason"],
-                control_score=controls.get(batch),
+                control_score=control,
+                fep_path=tuple(json.loads(row["fep_path"] or "[]")),
+                fep_origin=row.get("fep_origin", ""),
                 fep_reason=row["fep_reason"],
                 fep_attempt_ids=attempts,
                 filter_reasons=tuple(json.loads(row["filter_reasons"] or "[]")),
@@ -128,3 +149,61 @@ def test_continues_from_real_docking_with_no_confirmed_gain(tmp_path, seed, tota
         assert all(d.candidate.pose_id and d.candidate.mol.GetConformer().Is3D() for d in ranking)
     assert sum(r.is_template for r in result.records) == 10
     assert not any(r.rbfe_improvement_confirmed for r in result.records)
+
+
+@pytest.mark.skipif(
+    not os.getenv("LEADOPT_CONTINUOUS_GPU_RESULT"), reason="Needs archived five-generation TYK2 run"
+)
+def test_seed_relative_loss_changes_only_the_last_generation_parent(tmp_path):
+    source = Path(os.environ["LEADOPT_CONTINUOUS_GPU_RESULT"])
+    summary = json.loads((source / "summary.json").read_text())
+    for file in ("resolved.json", "edges.csv", "templates.csv", "recommended.csv", "final.csv"):
+        assert digest(source / file) == summary["output_sha256"][file]
+    config = Config.model_validate_json((source / "resolved.json").read_text())
+    assert config.schema_version == 2
+    assert len(summary["generations"]) == summary["generations_completed"] == 5
+
+    with (source / "templates.csv").open(newline="") as stream:
+        original = {
+            (int(r["generation"]), int(r["selection_rank"])): r["pose_id"]
+            for r in csv.DictReader(stream)
+        }
+    old = "g0005-p000-r0-b00000-00001"
+    replacement = "g0005-p000-r0-b00000-00003"
+    assert original[5, 1] == "g0005-p001-r0-b00000-00007" and original[5, 2] == old
+    history = {}
+    parents = {"seed"}
+    passed = 0
+    uri = (source / "state.sqlite").resolve().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        for n, stats in enumerate(summary["generations"], 1):
+            file = f"generations/{n:04d}/all.csv"
+            assert digest(source / file) == summary["output_sha256"][file]
+            passed += stats["qc_passed_edges"]
+            fit = _network(db, source, config, passed, n)
+            records = tuple(_records(db, source, fit, n))
+            assert len(records) == 24 and {r.candidate.parent_pose_id for r in records} == parents
+            result = finish_generation(
+                tmp_path, n, records, previous=history, fit=fit, config=config, write_csv=False
+            )
+            selected = [d.candidate.pose_id for d in result.templates]
+            if n == 5:
+                former = next(r for r in records if r.candidate.pose_id == old)
+                assert former.candidate.parent_pose_id not in fit.estimates
+                contrast = fit.contrast("seed", old)
+                assert (contrast.ddg, contrast.se) == pytest.approx((7.56, 0.17), abs=0.005)
+            assert selected == [original[n, 1], replacement if n == 5 else original[n, 2]]
+            parents = set(selected)
+            history[n] = result.records
+
+    substitute = next(r for r in history[5] if r.candidate.pose_id == replacement)
+    assert substitute.is_template and substitute.selection_rank == 2
+    assert not substitute.fep_attempt_ids and not substitute.rbfe_improvement_confirmed
+    assert substitute.selection_evidence_origin == "docking"
+    assert substitute.selection_ddg is substitute.selection_se is None
+    with (source / "recommended.csv").open(newline="") as stream:
+        assert [d.candidate.pose_id for d in result.recommended] == [
+            r["pose_id"] for r in csv.DictReader(stream)
+        ]
+    with (source / "final.csv").open(newline="") as stream:
+        assert not list(csv.DictReader(stream)) and not result.finals

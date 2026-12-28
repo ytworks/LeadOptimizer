@@ -184,7 +184,7 @@ v2 に移行するときは、以前の数値上限を残すか、親数に応�
 | `generation.proposals_per_generation` | 30,000 | 全親・再生成を含む新規構造数 |
 | `generation.proposals_per_parent` | 30,000 | 1 親の新規構造数 |
 | `generation.max_attempts_per_parent` | 240,000 | 1 親の試行上限。重複や不適合も含む |
-| `generation.resample_proposals_per_parent` | 128 | 親比の改善を確認できない場合の追加生成用に各親の配分内で確保する件数 |
+| `generation.resample_proposals_per_parent` | 128 | 改善を確認できない場合の追加生成用に各親の配分内で確保する件数 |
 | `docking.max_candidates_per_parent` | 128 | 1 バッチの候補上限。1 件以上通過したときだけ対照を追加 |
 | `docking.shortlist_per_parent` | 12 | 各親の全バッチからマッピングに進める件数 |
 | `rbfe.initial_endpoints` / `rbfe.initial_edges` | 6 / 8 | 初代の新規評価候補数（終点）と計算辺数 |
@@ -215,7 +215,12 @@ v2 では有効な親対照と検査済みの 3D ポーズがある候補から�
 マッピング候補に入らなかった分子や物性未達の分子も対象です。対照、事前除外、ポーズ不合格、
 中継専用の分子は選びません。親比の改善が 0 件でも探索を続けられます。
 
-| 選ぶ順番 | `selection_reason` | その時点の親比 |
+原則として生成した親との ΔΔG で評価します。親がシードのネットワークに未接続で、
+子のシード比が品質検査を通っている場合は、シード比を使います。下表の区分と
+区分内の順位には同じ比較値を使います。親比が得られる場合は、親比がほぼ 0 でも
+シード比には切り替えません。
+
+| 選ぶ順番 | `selection_reason` | 採用時に使った比較 |
 |---|---|---|
 | 1 | `rbfe_favorable` | 品質検査を通った ΔΔG が負。誤差を考慮すると改善を確定できない場合も含む |
 | 2 | `docking_rank` | 未評価、品質保留、未接続、または ΔΔG がほぼ 0 |
@@ -290,6 +295,10 @@ QC 合格辺数、採用数を確認できます。`direct_edge_difference_vs_al
 
 `selected` は `is_template` と `is_final` の論理和です。推薦だけでは 1 になりません。
 v2 の `selection_rank` は親に採用した時点の 1 始まりの順位です。
+`selection_evidence_origin` に比較元（`parent`、`seed`、`docking`）を残します。
+`selection_ddg` と `selection_se` はその時点で使った ΔΔG と SE（kcal/mol）です。
+ドッキング順位を使った場合は両方とも空欄です。採用されなかった候補は比較元も空欄です。
+シード比だけで改善を確認しても親比の改善フラグは付きません。
 `rbfe_improvement_confirmed=1` は、採用時に親比が品質条件を満たし、
 `ΔΔG + k × SE < −min_gain_vs_parent_kcal_mol` を満たしたことを示します。
 例えば既定の `k = 1`、改善幅 0 で `−0.05 ± 0.10 kcal/mol` なら、選択理由は

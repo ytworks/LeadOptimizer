@@ -8,6 +8,7 @@ from test_generation_csv import network, record
 
 from leadopt.config import Config
 from leadopt.generation import finish_generation
+from leadopt.search import Search
 
 
 def posed(name, smiles, *, control=-6, **kwargs):
@@ -170,7 +171,8 @@ def test_seed_connected_child_with_unconnected_parent_can_be_recommended(tmp_pat
     assert names(result.recommended) == ["B", "A"]
     assert names(result.finals) == ["B"]
     assert result.templates[0].parent.ddg is None
-    assert result.records[0].selection_reason == "docking_rank"
+    assert result.records[0].selection_reason == "rbfe_favorable"
+    assert result.records[0].selection_evidence_origin == "seed"
     assert not result.records[0].rbfe_improvement_confirmed
 
 
@@ -192,3 +194,78 @@ def test_reranking_a_current_batch_replaces_obsolete_selection_evidence(tmp_path
     assert names(updated.templates) == ["B"]
     assert updated.records[0] == rows[0]
     assert updated.records[1].is_template and updated.records[1].selection_rank == 1
+
+
+def test_unconnected_parent_orders_both_measured_directions_around_unmeasured(tmp_path):
+    rows = [
+        posed("bad", "CCO", parent="X", score=-10.5, fep_attempt_ids=("Pbad",)),
+        posed("good", "CCN", parent="X", score=-9, fep_attempt_ids=("Pgood",)),
+        posed("unmeasured", "CCF", parent="X", score=-10),
+    ]
+    fit = network(("P", "bad", 7.56, 0.17), ("P", "good", -3.0, 0.1))
+    cfg = Config(search={"max_children_per_lineage": 3}, properties={})
+    result = select(tmp_path, rows, fit=fit, previous={1: ()}, config=cfg)
+    assert names(result.templates) == ["good", "unmeasured", "bad"]
+    assert names(result.finals) == ["good"]
+    assert names(result.recommended) == ["good", "unmeasured", "bad"]
+    bad, good, unmeasured = result.records
+    assert bad.selection_reason == "rbfe_unfavorable"
+    assert good.selection_reason == "rbfe_favorable"
+    assert unmeasured.selection_reason == "docking_rank"
+    assert not any(r.rbfe_improvement_confirmed for r in result.records)
+    assert all(r.promotion_ddg is None for r in result.records)
+
+
+def test_mixed_origins_use_the_same_difference_for_sign_and_ranking(tmp_path):
+    # A improves on X but is worse than seed. B has no measured parent.
+    # C improves on seed but is worse than its own parent Y.
+    fit = network(
+        ("P", "X", 4, 0.1),
+        ("X", "A", -2, 0.1),
+        ("P", "B", -1, 0.1),
+        ("P", "Y", -3, 0.1),
+        ("Y", "C", 1, 0.1),
+    )
+    rows = [
+        posed("A", "CCO", parent="X", fep_attempt_ids=("XA",)),
+        posed("B", "CCN", parent="Z", fep_attempt_ids=("PB",)),
+        posed("C", "CCF", parent="Y", fep_attempt_ids=("YC",)),
+        posed("D", "CCC", parent="Z"),
+    ]
+    result = select(tmp_path, rows, fit=fit, previous={1: ()})
+    assert names(result.templates) == ["A", "B", "D", "C"]
+    assert names(result.recommended) == ["C", "B", "D", "A"]
+    assert names(result.finals) == ["C", "B"]
+    assert [r.selection_evidence_origin for r in result.records] == [
+        "parent",
+        "seed",
+        "parent",
+        "docking",
+    ]
+
+
+@pytest.mark.parametrize(
+    "parent,delta,expected",
+    [
+        ("X", -0.9, True),  # only seed is connected
+        ("X", -0.6, False),  # -0.6 + 0.1 equals the seed threshold
+        ("X", 0, False),
+        ("X", 0.9, False),
+        ("Y", -0.9, False),  # favorable vs seed but below the parent threshold
+        ("P", -0.9, False),  # seed as generator still uses the parent threshold
+    ],
+)
+def test_resampling_uses_origin_threshold_even_for_off_range_endpoints(parent, delta, expected):
+    config = Config(rbfe={"min_gain_vs_parent_kcal_mol": 1.0, "min_gain_vs_seed_kcal_mol": 0.5})
+    fit = network(("P", "Y", -0.1, 0.1), ("P", "A", delta, 0.1))
+    row = posed("A", "CCO", parent=parent, fep_attempt_ids=("PA",))
+    search = object.__new__(Search)
+    search.config = config
+    search._fit = lambda: fit
+    assert bool(search._admissible({"A": row})) == expected
+    reused = replace(row, fep_attempt_ids=(), fep_reused=True, reused_ids=("PA",))
+    assert bool(search._admissible({"A": reused})) == expected
+    assert not search._admissible({"A": replace(row, control_score=None)})
+    search.config = Config(schema_version=1)
+    if parent == "X":
+        assert not search._admissible({"A": row})

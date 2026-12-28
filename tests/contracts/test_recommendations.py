@@ -64,6 +64,8 @@ def test_docking_only_template_is_recommended_but_never_an_rbfe_result(tmp_path,
     assert not _rows(folder / "fep.csv") and not _rows(tmp_path / "final.csv")
     assert (tmp_path / "final.sdf").read_bytes() == b""
     assert template["selection_rank"] == "1" and template["selection_reason"] == "docking_rank"
+    assert template["selection_evidence_origin"] == "docking"
+    assert template["selection_ddg"] == template["selection_se"] == ""
     assert float(template["control_score"]) == -7
     assert template["rbfe_improvement_confirmed"] == template["fep_executed"] == "0"
     assert template["ddg_vs_seed"] == template["promotion_se_vs_parent"] == ""
@@ -84,6 +86,85 @@ def test_docking_only_template_is_recommended_but_never_an_rbfe_result(tmp_path,
     assert graph["recommended_pose_ids"] == ["A"] and graph["final_pose_ids"] == []
     (row,) = graph["proposals"]
     assert row["selection_rank"] == 1 and row["rbfe_improvement_confirmed"] is False
+    assert row["selection_evidence_origin"] == "docking"
+    assert row["selection_ddg"] is row["selection_se"] is None
+
+
+@pytest.mark.parametrize("ddg,reason", [(-3.0, "rbfe_favorable"), (7.56, "rbfe_unfavorable")])
+def test_seed_evidence_survives_later_parent_connection(tmp_path, docking_only, ddg, reason):
+    child = replace(
+        docking_only,
+        candidate=replace(docking_only.candidate, parent_pose_id="unmeasured", generation=2),
+        fep_attempt_ids=("new",),
+        fep_path=("seed", "bridge", "A"),
+        fep_origin="bridge",
+        reused_ids=("paid",),
+        fep_reused=True,
+        fep_reason="",
+    )
+    observations = [
+        Observation("paid", "seed", "bridge", 0.1, 0.06, "p"),
+        Observation("new", "bridge", "A", ddg - 0.1, 0.08, "p"),
+    ]
+    config = Config(schema_version=2, properties={})
+    fit = fit_network("seed", observations, protocol="p")
+    history = {1: ()}
+    result = finish_generation(tmp_path, 2, [child], previous=history, fit=fit, config=config)
+    (row,) = _rows(result.files[2]["selected"])
+    assert row["selection_reason"] == reason
+    assert row["selection_evidence_origin"] == "seed" and row["fep_origin"] == "bridge"
+    assert float(row["selection_ddg"]) == pytest.approx(ddg)
+    assert float(row["selection_se"]) == pytest.approx(0.1)
+    assert row["promotion_ddg_vs_parent"] == row["promotion_se_vs_parent"] == ""
+    assert row["rbfe_improvement_confirmed"] == "0"
+
+    history[2] = result.records
+    observations.append(Observation("other", "seed", "unmeasured", 2 * ddg, 0.1, "p"))
+    revised = fit_network("seed", observations, protocol="p")
+    updated = finish_generation(tmp_path, 3, [], previous=history, fit=revised, config=config)
+    publish(
+        tmp_path,
+        result=updated,
+        history=history,
+        fit=revised,
+        edges=[],
+        poses={"A": child.candidate.mol},
+        schema_version=2,
+    )
+    (template,) = _rows(tmp_path / "templates.csv")
+    assert float(template["ddg_vs_parent"]) == pytest.approx(-ddg)
+    assert template["selection_reason"] == reason
+    assert template["selection_evidence_origin"] == "seed"
+    assert (
+        template["promotion_ddg_vs_parent"] == "" and template["rbfe_improvement_confirmed"] == "0"
+    )
+    (proposal,) = json.loads((tmp_path / "lineage.json").read_text())["proposals"]
+    assert proposal["selection_evidence_origin"] == "seed"
+    assert proposal["selection_ddg"] == pytest.approx(ddg)
+    assert proposal["selection_se"] == pytest.approx(0.1)
+    (mol,) = Chem.SDMolSupplier(str(tmp_path / "recommended.sdf"), removeHs=False)
+    assert mol.GetProp("selection_evidence_origin") == "seed"
+    assert float(mol.GetProp("selection_ddg")) == pytest.approx(ddg)
+    assert not mol.HasProp("promotion_ddg_vs_parent")
+
+
+@pytest.mark.parametrize("ddg,origin", [(0.0, "docking"), (1.0, "parent")])
+def test_rerank_clears_selection_and_preserves_zero_parent_measurement(
+    tmp_path, docking_only, ddg, origin
+):
+    row = replace(docking_only, fep_attempt_ids=("edge",), fep_reason="")
+    fit = fit_network("seed", [Observation("edge", "seed", "A", ddg, 0.2, "p")], protocol="p")
+    config = Config(schema_version=2, properties={})
+    result = finish_generation(tmp_path, 1, [row], previous={}, fit=fit, config=config)
+    (selected,) = result.records
+    assert selected.selection_evidence_origin == origin
+    assert selected.promotion_ddg == ddg
+    if ddg == 0.0:
+        assert selected.selection_ddg is selected.selection_se is None
+    reranked = finish_generation(
+        tmp_path, 1, [replace(selected, control_score=None)], previous={}, fit=fit, config=config
+    )
+    assert reranked.records == (replace(row, control_score=None),)
 
 
 @pytest.mark.parametrize(
@@ -95,14 +176,21 @@ def test_docking_only_template_is_recommended_but_never_an_rbfe_result(tmp_path,
         ({"fep_attempt_ids": ("a",), "rbfe_improvement_confirmed": True}, "evidence"),
         ({"fep_attempt_ids": ("a",), "promotion_se": 0.1}, "evidence"),
         ({"fep_attempt_ids": ("a",), "fep_path": ("seed", "A"), "fep_origin": "B"}, "origin"),
+        ({"selection_evidence_origin": "seed"}, "evidence"),
+        ({"selection_ddg": 1.0, "selection_se": 0.2}, "evidence"),
     ],
 )
 def test_invalid_exploratory_provenance_cannot_be_selected(
     tmp_path, docking_only, changes, message
 ):
-    row = replace(
-        docking_only, is_template=True, selection_rank=1, selection_reason="docking_rank", **changes
+    selected = replace(
+        docking_only,
+        is_template=True,
+        selection_rank=1,
+        selection_reason="docking_rank",
+        selection_evidence_origin="docking",
     )
+    row = replace(selected, **changes)
     with pytest.raises(ValueError, match=message):
         write_generation_csv(
             tmp_path,
@@ -110,6 +198,34 @@ def test_invalid_exploratory_provenance_cannot_be_selected(
             [row],
             fit=fit_network("seed", [], protocol="p"),
             config=Config(schema_version=2),
+            final_pose_ids=set(),
+        )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"selection_evidence_origin": "seed"},
+        {"selection_evidence_origin": "docking"},
+        {"selection_ddg": -1.5},
+        {"selection_ddg": float("nan")},
+        {"selection_se": 0.0},
+        {"selection_se": None},
+        {"selection_se": 0.5},
+    ],
+)
+def test_selection_snapshot_must_match_available_parent(tmp_path, docking_only, changes):
+    fit = fit_network("seed", [Observation("edge", "seed", "A", -0.8, 0.2, "p")], protocol="p")
+    row = replace(docking_only, fep_attempt_ids=("edge",), fep_reason="")
+    config = Config(schema_version=2, properties={})
+    result = finish_generation(tmp_path, 1, [row], previous={}, fit=fit, config=config)
+    with pytest.raises(ValueError, match="evidence"):
+        write_generation_csv(
+            tmp_path,
+            1,
+            [replace(result.records[0], **changes)],
+            fit=fit,
+            config=config,
             final_pose_ids=set(),
         )
 
@@ -128,6 +244,9 @@ def test_recommendation_and_final_use_their_own_rank_and_verify_identity(tmp_pat
     (rec,) = _rows(tmp_path / "recommended.csv")
     (final,) = _rows(tmp_path / "final.csv")
     assert rec["rbfe_improvement_confirmed"] == "1" and rec["fep_origin"] == "seed"
+    assert rec["selection_evidence_origin"] == "parent"
+    assert float(rec["selection_ddg"]) == pytest.approx(-0.8)
+    assert float(rec["selection_se"]) == pytest.approx(0.2)
     assert {key: rec[key] for key in final} == final
     assert rec["recommendation_reason"] == "rbfe_favorable"
     assert float(rec["seed_bound_kcal_mol"]) == pytest.approx(-0.6)
@@ -196,6 +315,24 @@ def test_altered_generation_route_cannot_enter_cross_generation_outputs(
         fep_reason="",
     )
     run = _publish(tmp_path, [row], fit, {"A": row.candidate.mol}, schema_version=version)
+    _check_tampering(tmp_path, run, column, value)
+
+
+@pytest.mark.parametrize(
+    "column,value",
+    [("selection_evidence_origin", "seed"), ("selection_ddg", "-1"), ("selection_se", "0.1")],
+)
+def test_altered_selection_cannot_be_published(tmp_path, docking_only, column, value):
+    run = _publish(
+        tmp_path,
+        [docking_only],
+        fit_network("seed", [], protocol="p"),
+        {"A": docking_only.candidate.mol},
+    )
+    _check_tampering(tmp_path, run, column, value)
+
+
+def _check_tampering(tmp_path, run, column, value):
     original = (tmp_path / "lineage.json").read_bytes()
     table = run["result"].files[1]["all"]
     (data,) = _rows(table)

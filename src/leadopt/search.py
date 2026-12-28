@@ -36,7 +36,13 @@ from leadopt.generation_csv import GenerationRecord, outside_neighborhood, write
 from leadopt.generation_seeds import SeedPool, write_seed_ledger
 from leadopt.network import fit_network
 from leadopt.runtime import BudgetStop, PendingExecution
-from leadopt.selection import Candidate, final_candidates, next_templates, ranked_candidates
+from leadopt.selection import (
+    Candidate,
+    final_candidates,
+    has_template_gain,
+    next_templates,
+    ranked_candidates,
+)
 from leadopt.shortlist import shortlist
 from leadopt.state import State, digest, key
 
@@ -1030,6 +1036,8 @@ class Search:
                 return
 
     def _admissible(self, records):
+        if self.config.schema_version == 2:
+            return has_template_gain(records.values(), self._fit(), self.config)
         return next_templates(
             [r.candidate for r in records.values() if r.fep_attempt_ids], self._fit(), self.config
         )
