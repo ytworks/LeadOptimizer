@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "leadopt"
+version = "0.1.0.dev0"
+description = "Pose-preserving molecular lead optimization"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+dependencies = [
+    "rdkit==2026.9.3",
+    "numpy==2.5.5",
+    "networkx==3.7",
+    "scipy==1.18.1",
+    "pydantic>=2.10,<3",
+    "pyyaml>=6.0.2,<7",
+]
+
+[project.scripts]
+leadopt = "leadopt.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "ruff>=0.15,<1",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

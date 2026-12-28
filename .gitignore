@@ -2,3 +2,11 @@ __pycache__/
 *.py[cod]
 .claude/settings.local.json
 .claude/worktrees/
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+.engines/

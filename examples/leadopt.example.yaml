@@ -1,0 +1,297 @@
+# LeadOpt 設定例 v2
+# 製品のrunが読み、各エンジンの設定は内部で作成する。
+# 経口低分子の探索開始例。数値は標的とシリーズに応じて変更する。
+# 入力SDFは1分子。
+# 現行のFastMapperからcuFEPへの連携では正味電荷0が必須。
+
+schema_version: 2
+seed: 42
+
+search:
+  max_generations: 6
+  # 次世代の親と全世代の推薦候補は別々に上限を設定する。厳格な最終適合には件数上限なし。
+  parents_per_generation: 10
+  max_children_per_lineage: 2
+  recommended_count: 10
+  max_resamples_without_promotion: 1
+  # 初適合後、最良の最終候補が下記の幅以上改善しない世代が続いたら終了
+  stop_after_stale_generations: 6
+  min_best_gain_kcal_mol: 0.20
+  target_vs_seed_kcal_mol: null
+
+generation:
+  # rdkit_local | flowr_root | hybrid
+  provider: rdkit_local
+  # substructure_inpainting | scaffold_elaboration | fragment_growing | scaffold_hopping
+  flowr_mode: substructure_inpainting
+  # 1回の推論要求の上限。hybridでは生成枠のうち次の割合を先にモデルへ割当
+  flowr_batch_size: 128
+  hybrid_flowr_fraction: 0.5
+
+  # 全親・再生成を合わせた1世代の新規構造上限。10親なら各3,000件が目安。
+  proposals_per_generation: 30000
+  # 1親の上限と生成試行の上限。近傍が枯渇したら件数未達でも終了する。
+  proposals_per_parent: 30000
+  max_attempts_per_parent: 240000
+  # 昇格ゼロ時に再生成するため、親ごとの配分内に確保する上限
+  resample_proposals_per_parent: 128
+
+  # 1分子当たりの同時変更箇所
+  edit_sites_per_proposal: 1
+
+  # 近い骨格置換の枠。側鎖だけなら0
+  local_scaffold_hop_fraction: 0.10
+
+  # nullは親ごとに自動判定
+  # 明示時はシード由来の部分を全世代で保持
+  fixed_core_smarts: null
+
+  # SMARTSの代替指定
+  # シードをRemoveHsした順で0始まり
+  fixed_seed_heavy_atom_indices: []
+
+  max_fixed_core_rmsd_A: 0.50
+  max_heavy_atom_delta_from_parent: 5
+
+  # Morgan fingerprint radius 2 / 2048 bit / chirality on
+  min_parent_tanimoto: 0.45
+  max_tanimoto_between_templates: 0.85
+
+# 親ごとの生成枠を共有する。変換体自身も評価対象に含める。
+biohop:
+  enabled: false
+  extended: false  # MMP 由来の規則を追加
+  reverse: false   # 推定した逆方向も追加
+  enumerate_new_stereocenters: false  # 固定部外に新設した四面体中心を最大 2 個まで列挙
+  template_fraction: 0.5  # 元の親から直接生成する割合
+  max_seeds_per_parent: null  # 元の親を含まない変換体起点数の上限
+  num_conformers: 4  # FLOWR.ROOT 用の 3D 配置で試す配座数
+
+# finalは全項目AND・境界を含む。
+# ここから外れた分子も探索に残せる。
+# targetは優先範囲。
+# scaleは違反量の正規化幅。
+# weightは物性間の相対重み。
+# 片側の上限・下限はnullで省略。
+# 行を削除するとその項目の物性制約と優先度を無効化。
+
+properties:
+
+  # 分子量 Da
+  mw:
+    final: [180, 450]
+    target: [250, 400]
+    scale: 50
+    weight: 1.0
+
+  # 脂溶性
+  clogp:
+    final: [0.0, 4.5]
+    target: [1.0, 3.5]
+    scale: 1.0
+    weight: 1.5
+
+  # 極性表面積 Å²
+  tpsa:
+    final: [30, 120]
+    target: [45, 95]
+    scale: 20
+    weight: 1.0
+
+  # 水素結合供与体数
+  hbd:
+    final: [0, 3]
+    target: [0, 2]
+    scale: 1
+    weight: 0.5
+
+  # 水素結合受容体数
+  hba:
+    final: [0, 9]
+    target: [2, 7]
+    scale: 2
+    weight: 0.5
+
+  # 回転可能結合数
+  rotatable_bonds:
+    final: [0, 8]
+    target: [0, 6]
+    scale: 2
+    weight: 1.0
+
+  # 環数
+  rings:
+    final: [1, 5]
+    target: [2, 4]
+    scale: 1
+    weight: 0.5
+
+  # 芳香環数
+  aromatic_rings:
+    final: [0, 3]
+    target: [0, 2]
+    scale: 1
+    weight: 0.5
+
+  # sp3炭素比率
+  fraction_csp3:
+    final: [0.15, 1.0]
+    target: [0.25, 1.0]
+    scale: 0.15
+    weight: 0.5
+
+  # Drug-likeness
+  qed:
+    final: [0.45, 1.0]
+    target: [0.65, 1.0]
+    scale: 0.15
+    weight: 0.5
+
+  # 正味電荷
+  formal_charge:
+    final: [0, 0]
+    target: [0, 0]
+    scale: 1
+    weight: 1.0
+
+  # 重原子数
+  heavy_atoms:
+    final: [12, 34]
+    target: [17, 30]
+    scale: 5
+    weight: 0.5
+
+  # 不斉中心数
+  stereocenters:
+    final: [0, 4]
+    target: [0, 2]
+    scale: 1
+    weight: 0.5
+
+structural_filters:
+
+  # 該当時は生成候補・中間体ともに不採用
+  forbidden_smarts: []
+
+  # 最終候補でのみ全パターン必須
+  required_final_smarts: []
+
+  # report | exclude_final | "off"
+  pains: report
+
+# 生成後・ドッキング前の除外条件。親対照には適用しない。
+# 全判定を無効化するときは enabled: false。数の上限は null で無効化。
+predock_filter:
+  enabled: true
+  max_ring_size: 7
+  charged: true
+  unstable_rings: true
+  quaternary: true
+  imine: true
+  unstable_structure: true
+  bredt_rule: true
+  sulfur_cation: true
+  max_bridgeheads: 2
+  unstable_sulfur: true
+  # 任意の追加除外。final・target の範囲とは独立。
+  exclude_pains: false
+  # 例 {mw: 200, qed: 0.45}。各下限と等しい値は通過。
+  minimums: {}
+
+docking:
+  engine: unidock2
+
+  # 初期SDFから自動計算
+  box_padding_per_side_A: 5.0
+  min_box_edge_A: 20.0
+
+  # 有効な生成物は全件ドッキングする。1親をこの件数ずつ分割する（対照は別枠）。
+  max_candidates_per_parent: 128
+  # 全バッチを合わせた親あたりのマッピング候補数
+  shortlist_per_parent: 12
+
+  # null の場合は明示固定部の重原子数、固定部がなければ ankyra の既定値
+  # 数値を指定すると固定部の有無にかかわらずその下限を使う
+  min_core_atoms: null
+
+  # ankyraとFastMapperの候補全重原子RMSD
+  max_pose_transfer_rmsd_A: 1.0
+
+  # 受容体座標系のまま計算する
+  max_parent_core_rmsd_A: 1.0
+
+mapping:
+  backend: cpu
+
+  # "off" | bridge | auto
+  intermediates: auto
+
+  max_intermediates_per_path: 2
+  hard_quality: 0.45
+
+  # FastMapperのマッピング品質
+  # 活性改善量とは別
+  min_improvement: 0.10
+
+rbfe:
+  protocol: cufep_rbfe_defaults
+
+  require_reliable: true
+  require_sufficient_samples: true
+
+  cycle_z_max: 3.0
+
+  # 片側の保守幅
+  uncertainty_multiplier: 1.0
+
+  # ΔΔG + k×SE < -min_gain
+  # 等号は不合格
+  min_gain_vs_parent_kcal_mol: 0.0
+
+  # 最終候補はシードに対しても同じ判定
+  min_gain_vs_seed_kcal_mol: 0.0
+
+  # 初代は最大6終点・8辺。第2世代以降は実際の親数で計算し、10親なら20終点・30辺。
+  initial_endpoints: 6
+  initial_edges: 8
+  endpoints_per_parent: 2
+  edges_per_parent: 3
+  # 数値を指定すると世代ごとの終点数をさらに制限する。
+  max_new_endpoints_per_generation: auto
+
+  # 中間体追加・閉路・再検証の優先枠
+  # auto は世代の辺数から終点数を引いた値。未使用分は解放する。
+  reserved_repair_edges_per_generation: auto
+
+budget:
+
+  # 候補×テンプレート
+  # 対照・中間体・再試行を含む。残枠で次の対照と候補を予約できなければ新規生成を停止。
+  max_docking_evaluations: 200000
+
+  # 仮想中間体・代替辺・独立再計算を含む。数値を指定すると上限をさらに制限する。
+  # auto の総上限は初代8辺と最大10親×3辺×残り5世代の合計158辺。
+  max_rbfe_edges_per_generation: auto
+  max_rbfe_edges_total: auto
+
+  # nullは上限なし
+  max_gpu_hours: null
+  max_wall_hours: null
+
+  max_transient_retries: 1
+
+resources:
+  gpu_count: 8
+  scheduling: stage_exclusive
+
+  # rdkit_localでは0枚
+  # GPU生成器使用時の上限
+  generation_gpu_limit: 1
+
+  # 小バッチは1枚
+  docking_gpu_limit: 2
+
+  # 1つのcuFEPスケジューラに全8枚を渡す
+  rbfe_gpu_limit: 8
+
+  cpu_workers: auto

@@ -1,0 +1,17 @@
+# 標準の生成件数と物性条件で、各世代の親からバイオアイソスターを展開する。
+# 標準規則の 239 方向を使う。生成枠と計算予算はシード間で共有する。
+schema_version: 2
+seed: 42
+generation:
+  provider: rdkit_local
+  proposals_per_generation: 30000
+  proposals_per_parent: 30000
+  max_attempts_per_parent: 240000
+biohop:
+  enabled: true
+  extended: false
+  reverse: false
+  enumerate_new_stereocenters: false
+  template_fraction: 0.5
+  max_seeds_per_parent: null
+  num_conformers: 4

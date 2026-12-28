@@ -1,0 +1,144 @@
+name: Qualify GPU image
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Request a separate review to publish this exact GPU image to GHCR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: leadopt-release
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.repository == 'ytworks/LeadOptimizer' && github.ref == 'refs/heads/main'
+    environment: leadopt-gpu
+    runs-on: [self-hosted, linux, x64, "${{ vars.LEADOPT_GPU_LABEL || 'leadopt-gpu8' }}"]
+    timeout-minutes: 240
+    outputs:
+      image_id: ${{ steps.image.outputs.id }}
+      sbom_sha256: ${{ steps.verify.outputs.sbom_sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Read locked fixture and engine revisions
+        id: pins
+        run: |
+          jq -er '"ankyra=" + .repositories["ytworks/ankyra"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+          jq -er '"biohop=" + .repositories["ytworks/BioIsosterHopping"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+          jq -er '.repositories | "md=" + .["ytworks/cuFEP"], "mapper=" + .["ytworks/FastMapper"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ytworks/BioIsosterHopping
+          ref: ${{ steps.pins.outputs.biohop }}
+          path: .engines/BioIsosterHopping
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ytworks/cuFEP
+          ref: ${{ steps.pins.outputs.md }}
+          path: .engines/cuFEP
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ytworks/FastMapper
+          ref: ${{ steps.pins.outputs.mapper }}
+          path: .engines/FastMapper
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ytworks/ankyra
+          ref: ${{ steps.pins.outputs.ankyra }}
+          path: .engines/ankyra
+          persist-credentials: false
+      - name: Check CPU contracts
+        env:
+          PYTHONPATH: .engines/FastMapper/src:.engines/BioIsosterHopping/src
+        run: |
+          python3 scripts/check_progress_size.py
+          python3 -m unittest discover -s tests -v
+          python3 -m pip install uv==0.12.23
+          uv sync --locked
+          .venv/bin/python -m pytest -q tests/contracts
+      - name: Build once and select the immutable local ID
+        id: image
+        run: |
+          image="leadopt:qualify-${GITHUB_SHA}"
+          IMAGE="$image" TARGET=gpu scripts/build-docker.sh
+          id=$(docker image inspect --format '{{.Id}}' "$image")
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "LEADOPT_GPU_IMAGE=$id" >> "$GITHUB_ENV"
+      - name: Check dependency notices and generate an SPDX inventory
+        id: verify
+        run: |
+          folder=$(mktemp -d "$RUNNER_TEMP/leadopt-syft.XXXXXX")
+          archive=syft_1.38.2_linux_amd64.tar.gz
+          curl -fsSL --retry 3 -o "$folder/$archive" "https://github.com/anchore/syft/releases/download/v1.38.2/$archive"
+          echo "6aa9a7b9e53c0f06e2d79fb24641cc1c856bb41702c282a577691f54bad94996  $folder/$archive" | sha256sum -c -
+          tar -xzf "$folder/$archive" -C "$folder" syft
+          mkdir -p dist/release
+          SYFT_CHECK_FOR_APP_UPDATE=false "$folder/syft" scan "docker:$LEADOPT_GPU_IMAGE" --quiet -o spdx-json=dist/release/leadopt.spdx.json
+          python3 scripts/release.py qualify
+          jq -er '"sbom_sha256=" + .sbom_sha256' dist/release/qualification.json >> "$GITHUB_OUTPUT"
+      - name: Verify offline Docker run through both production legs and analysis
+        env:
+          LEADOPT_TEST_GPU_RUN: '1'
+          LEADOPT_CUFEP_SOURCE: .engines/cuFEP
+        run: |
+          .venv/bin/python -m pytest -q --tb=no tests/integration/test_gpu_run.py --junitxml="$RUNNER_TEMP/gpu.xml" > "$RUNNER_TEMP/gpu.log" 2>&1
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          report = ET.parse(os.path.join(os.environ['RUNNER_TEMP'], 'gpu.xml'))
+          if not report.findall('.//testcase') or report.findall('.//skipped'):
+              raise SystemExit("GPU verification did not run")
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: qualification-${{ github.sha }}
+          path: |
+            dist/release/leadopt.spdx.json
+            dist/release/qualification.json
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    needs: qualify
+    if: inputs.publish && github.repository == 'ytworks/LeadOptimizer' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, "${{ vars.LEADOPT_GPU_LABEL || 'leadopt-gpu8' }}"]
+    timeout-minutes: 90
+    environment: leadopt-release
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Promote the reviewed image and verify both registry tags
+        env:
+          QUALIFIED_IMAGE_ID: ${{ needs.qualify.outputs.image_id }}
+          QUALIFIED_SBOM_SHA256: ${{ needs.qualify.outputs.sbom_sha256 }}
+          APPROVED_IMAGE_ID: ${{ secrets.LEADOPT_REDISTRIBUTION_IMAGE_ID }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/release.py publish
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: registry-${{ github.sha }}
+          path: dist/release/registry.json
+          if-no-files-found: error
+          retention-days: 90

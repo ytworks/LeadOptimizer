@@ -21,3 +21,66 @@ jobs:
         run: python3 scripts/check_progress_size.py
       - name: Test the harness
         run: python3 -m unittest discover -s tests -v
+
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Read pinned generation, mapping and docking revisions
+        id: mapper
+        run: |
+          jq -er '"ankyra=" + .repositories["ytworks/ankyra"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+          jq -er '"sha=" + .repositories["ytworks/FastMapper"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+          jq -er '"biohop=" + .repositories["ytworks/BioIsosterHopping"]' docker/dependencies.lock.json >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          repository: ytworks/BioIsosterHopping
+          ref: ${{ steps.mapper.outputs.biohop }}
+          path: .engines/BioIsosterHopping
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: ytworks/FastMapper
+          ref: ${{ steps.mapper.outputs.sha }}
+          path: .engines/FastMapper
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: ytworks/ankyra
+          ref: ${{ steps.mapper.outputs.ankyra }}
+          path: .engines/ankyra
+          persist-credentials: false
+      - name: Install CPU test environment
+        run: |
+          python -m pip install uv==0.12.23
+          uv sync --locked --no-dev --no-install-project
+      - name: Check the runtime before adding development tools
+        env:
+          PYTHONPATH: src:.engines/FastMapper/src:.engines/BioIsosterHopping/src
+        run: |
+          .venv/bin/python -c 'from leadopt.adapters import native; import networkx, scipy'
+          .venv/bin/python -m leadopt.cli schema --config examples/leadopt.example.yaml --json >/dev/null
+          .venv/bin/python -m leadopt.cli schema --config examples/leadopt.biohop.yaml --json >/dev/null
+          uv sync --locked
+      - name: Run CPU contracts with modern stereo perception
+        env:
+          PYTHONPATH: .engines/FastMapper/src:.engines/BioIsosterHopping/src
+          RDK_USE_LEGACY_STEREO_PERCEPTION: "0"
+        run: |
+          .venv/bin/python -c 'from rdkit import Chem; assert not Chem.GetUseLegacyStereoPerception()'
+          .venv/bin/ruff check src tests/contracts tests/integration scripts/benchmark_*.py scripts/config_reference.py scripts/release.py scripts/verify_mapping_rescue.py
+          .venv/bin/ruff format --check src tests/contracts tests/integration scripts/benchmark_*.py scripts/config_reference.py scripts/release.py scripts/verify_mapping_rescue.py
+          .venv/bin/python -m pytest -q tests/contracts tests/integration
+      - name: Check legacy stereo in the FastMapper environment
+        env:
+          PYTHONPATH: .engines/FastMapper/src:.engines/BioIsosterHopping/src
+          RDK_USE_LEGACY_STEREO_PERCEPTION: "1"
+        run: |
+          .venv/bin/python -c 'from rdkit import Chem; assert Chem.GetUseLegacyStereoPerception()'
+          .venv/bin/python -m pytest -q tests/contracts tests/integration
