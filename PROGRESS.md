@@ -17,15 +17,16 @@ without changing the rules for exploratory parents or final hits.
 
 ## Current Status
 
-[Boltz-2 review fixes](docs/plans/2026-12-28-boltz2-review.md) are in progress.
+[Boltz-2 review fixes](docs/plans/2026-12-28-boltz2-review.md) are complete.
 Both stereo modes passed 1,168 tests. Image 85aff2d verified the 36 files
 of the legacy database and ran a fresh TYK2 screen. All 24 predictions
 on eight GPUs succeeded and 12 advanced. One production edge passed both
 legs and QC. The compound missed the fraction_csp3 condition. Resume
-preserved stdout, the ledger and reports. The two-generation rejection
-test is running. The [original test](docs/plans/2026-12-28-boltz2-screening.md)
-also covered unavailable mappings. Multi-generation MD and the combined
-FLOWR.ROOT image remain untested with this screening step.
+preserved stdout, the ledger and reports. Simulating 16 changed ligands
+on four GPUs allowed two generations and both resamples to finish with
+zero retries or FEP edges. The [original test](docs/plans/2026-12-28-boltz2-screening.md)
+also covered unavailable mappings. Multi-generation MD, another full DB
+download and the combined FLOWR.ROOT image remain untested after review.
 
 [Seed-relative ranking](docs/plans/2026-12-28-seed-ranking.md) keeps the
 generating parent's direction and ranks measured candidates within each tier
@@ -96,6 +97,13 @@ The registry image has not been published. Model redistribution remains
 unverified. The [CI workflow](.github/workflows/ci.yml) checks CPU contracts.
 
 ## Change Log
+
+### 2026-12-28 — Confirm recovery after permanent rejections
+
+The [review tests](docs/plans/2026-12-28-boltz2-review.md) finished on
+four GPUs with only the ligand identity check simulated. All 16 rejections
+retained their reason across resume. One MSA served both generations.
+All three saved GPU cases passed the integration checks.
 
 ### 2026-12-28 — Revalidate the production TYK2 edge
 
