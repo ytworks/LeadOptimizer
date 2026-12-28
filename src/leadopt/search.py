@@ -1126,6 +1126,7 @@ class Search:
             poses=self.poses,
             other_origins=sorted(self.other_origins),
             biohop=self.config.biohop.enabled,
+            boltz2=self.config.boltz2.enabled,
             schema_version=self.config.schema_version,
         )
         self.files["generations"] = "generations"
