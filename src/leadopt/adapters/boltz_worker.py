@@ -121,11 +121,22 @@ def _same_molecule(smiles):
     return canonical(smiles) == canonical(standardize(smiles))
 
 
-def _result(root, job):
+def _result(root, job, protein_ids):
     name = job["id"]
     record = json.loads((root / "processed/records" / f"{name}.json").read_text())
     if record["id"] != name or not record["affinity"]:
         raise ValueError("Wrong Boltz-2 target")
+    # Boltz can silently substitute a dummy MSA. The ligand normally has
+    # msa_id=-1, and identical protein chains may share a processed MSA.
+    aligned = {
+        c["chain_name"]: c["msa_id"] for c in record["chains"] if c["chain_name"] in protein_ids
+    }
+    for chain in protein_ids:
+        msa = aligned.get(chain)
+        if not isinstance(msa, str) or msa.strip() in {"", "-1"}:
+            raise ValueError(f"Missing processed Boltz-2 MSA for protein {chain}")
+    if not protein_ids <= {t["query_chain"] for t in record["templates"]}:
+        raise ValueError("Missing processed Boltz-2 protein template")
     folder = root / "predictions" / name
     confidence = json.loads((folder / f"confidence_{name}_model_0.json").read_text())
     affinity = json.loads((folder / f"affinity_{name}.json").read_text())
@@ -188,9 +199,10 @@ def _batch(request, device, jobs, output):
             raise ValueError("Boltz-2 substituted a dummy MSA")
         # The CLI skips individual failures even on exit 0. Publish each complete pair.
         root = work / "boltz_results_inputs"
+        protein_ids = {p["id"] for p in request["proteins"]}
         for job in jobs:
             try:
-                result = _result(root, job)
+                result = _result(root, job, protein_ids)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 print(f"Missing Boltz-2 result for {job['id']}: {exc}", file=sys.stderr)
                 continue

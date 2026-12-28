@@ -31,13 +31,26 @@ def batch(tmp_path, monkeypatch):
     }
 
 
-def _write(work, name, *, record_id=None, value=-1.5):
+def _write(work, name, *, record_id=None, value=-1.5, damage=None):
     root = work / "boltz_results_inputs"
     data = root / "processed/records"
     data.mkdir(parents=True, exist_ok=True)
-    (data / f"{name}.json").write_text(
-        json.dumps({"id": record_id or name, "affinity": {"chain_id": 1}})
-    )
+    info = json.loads((work / "inputs" / f"{name}.yaml").read_text())
+    proteins = info["templates"][0]["chain_id"]
+    record = {
+        "id": record_id or name,
+        "affinity": {"chain_id": len(proteins)},
+        "chains": [
+            *({"chain_name": k, "msa_id": f"{name}_0"} for k in proteins),
+            {"chain_name": "L", "msa_id": -1},
+        ],
+        "templates": [
+            {"name": "template", "query_chain": k, "template_chain": k + "1"} for k in proteins
+        ],
+    }
+    if damage is not None:
+        damage(record)
+    (data / f"{name}.json").write_text(json.dumps(record))
     directory = root / "predictions" / name
     directory.mkdir(parents=True)
     (directory / f"confidence_{name}_model_0.json").write_text(
@@ -93,6 +106,29 @@ def test_mismatched_or_invalid_predictions_cannot_escape_worker(batch, monkeypat
     monkeypatch.setattr(worker.subprocess, "run", run)
     worker.predict(batch)
     assert not list(Path("results").iterdir())
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(lambda r: r["chains"][1].pop("msa_id"), id="missing-msa"),
+        pytest.param(lambda r: r["chains"][1].update(msa_id=-1), id="dummy-msa"),
+        pytest.param(lambda r: r["chains"].pop(1), id="missing-protein"),
+        pytest.param(lambda r: r["templates"].clear(), id="no-templates"),
+        pytest.param(lambda r: r["templates"].pop(), id="missing-template-chain"),
+    ],
+)
+def test_require_msa_and_template_for_each_protein_but_allow_shared_msa(batch, monkeypatch, damage):
+    batch["proteins"].append(dict(batch["proteins"][0], id="B"))
+
+    def run(command, *, cwd, **kwargs):
+        for path in Path(command[2]).glob("*.yaml"):
+            _write(cwd, path.stem, damage=damage if path.stem == "p0" else None)
+        return CompletedProcess(command, 0, stdout="")
+
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    worker.predict(batch)
+    assert sorted(p.stem for p in Path("results").iterdir()) == ["p1", "p2"]
 
 
 def test_upstream_dummy_alignment_warning_invalidates_the_batch(batch, monkeypatch):
