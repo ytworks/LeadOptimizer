@@ -188,6 +188,17 @@ class Search:
                     "direct_edge_difference_vs_all": len(rows) - len(charged),
                 }
             )
+            if self.config.boltz2.enabled:
+                stats[-1].update(
+                    boltz2_candidates=sum(r.docking_rank is not None for r in rows),
+                    boltz2_scored=sum(r.boltz2_affinity is not None for r in rows),
+                    boltz2_failed=sum(r.fep_reason == "boltz2_failed" for r in rows),
+                    boltz2_shortlisted=sum(
+                        r.boltz2_rank is not None
+                        and r.boltz2_rank <= self.config.docking.shortlist_per_parent
+                        for r in rows
+                    ),
+                )
         return stats
 
     def _fit(self):
@@ -531,9 +542,24 @@ class Search:
             queues[pid] = shortlist(
                 group, parent=parent.mol, controls=controls, sites=sites, config=cfg
             )
-            for name in queues[pid]:
-                records[name] = replace(records[name], fep_reason="shortlisted_not_run")
+            if not cfg.boltz2.enabled:
+                for name in queues[pid]:
+                    records[name] = replace(records[name], fep_reason="shortlisted_not_run")
         self.offsets = self.attempts.copy()
+        if cfg.boltz2.enabled:
+            from leadopt.adapters.boltz import screen as screen_boltz
+
+            return screen_boltz(
+                queues,
+                records,
+                generation=generation,
+                resample=resample,
+                out=self.out,
+                receptor=self.receptor,
+                config=cfg,
+                db=self.db,
+                runtime=self.runtime,
+            )
         return queues
 
     def _admitted(self, job, generation):

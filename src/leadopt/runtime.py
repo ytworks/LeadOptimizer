@@ -99,6 +99,9 @@ class Runtime:
         self._state = self.out / "runtime.json"
         self._uuids = []
         self._account = {"gpu_hours": 0.0, "wall_hours": 0.0}
+        self._stage = ""
+        if config.boltz2.enabled:
+            self._account.update(boltz2_gpu_hours=0.0, boltz2_wall_hours=0.0, msa_wall_hours=0.0)
         self._start = None
         self._slots = 0
         self._previous = None
@@ -176,19 +179,24 @@ class Runtime:
         reason = "max_gpu_hours" if gpu_spent and not wall_stopped else "max_wall_hours"
         self.analysis_only = AnalysisRecovery(work, reason, extra_hours)
 
+    def _usage_at(self, now):
+        elapsed = 0 if self._start is None else (now - self._start) / 3600
+        account = self._account.copy()
+        account["gpu_hours"] += elapsed * self._slots
+        account["wall_hours"] += elapsed
+        if self._stage in {"boltz2", "boltz2_check"}:
+            account["boltz2_gpu_hours"] += elapsed * self._slots
+            account["boltz2_wall_hours"] += elapsed
+        elif self._stage == "boltz2_msa":
+            account["msa_wall_hours"] += elapsed
+        return account
+
     def usage(self) -> dict:
-        elapsed = 0 if self._start is None else (time.monotonic() - self._start) / 3600
-        return {
-            **self._account,
-            "gpu_hours": self._account["gpu_hours"] + elapsed * self._slots,
-            "wall_hours": self._account["wall_hours"] + elapsed,
-        }
+        return self._usage_at(time.monotonic())
 
     def _save(self):
         now = time.monotonic()
-        elapsed = (now - self._start) / 3600
-        self._account["wall_hours"] += elapsed
-        self._account["gpu_hours"] += elapsed * self._slots
+        self._account = self._usage_at(now)
         self._start = now
         tmp = self._state.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._account, allow_nan=False) + "\n")
@@ -389,6 +397,7 @@ class Runtime:
         check(gpus)
         started = self._start
         self._slots = gpus
+        self._stage = stage
         try:
             with stdout.open("xb") as out, stderr.open("xb") as err:
                 process = subprocess.Popen(
@@ -418,6 +427,7 @@ class Runtime:
         finally:
             self._save()
             self._slots = 0
+            self._stage = ""
         result = subprocess.CompletedProcess(
             argv,
             process.returncode,
@@ -463,6 +473,10 @@ class Runtime:
                 gpus=0,
             )
             self._uuids, driver = _visible(inventory.stdout, self.config.resources.gpu_count)
+            if self.config.boltz2.enabled:
+                from leadopt.adapters.boltz import diagnose
+
+                weights.append(diagnose(self))
             if provider != "rdkit_local":
                 from leadopt.adapters.flowr import verify
 

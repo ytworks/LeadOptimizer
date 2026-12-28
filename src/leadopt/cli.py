@@ -196,7 +196,14 @@ def _check_ledger(out, prior):
     usage = prior.get("budget_used", {})
     if prior or (out / "events.jsonl").exists():
         times = json.loads((out / "runtime.json").read_bytes())
-        for name in ("wall_hours", "gpu_hours", "analysis_extra_hours"):
+        for name in (
+            "wall_hours",
+            "gpu_hours",
+            "analysis_extra_hours",
+            "boltz2_gpu_hours",
+            "boltz2_wall_hours",
+            "msa_wall_hours",
+        ):
             if times.get(name, 0) < usage.get(name, 0):
                 raise ValueError(f"Regressed {name} in runtime.json")
     path = out / "state.sqlite"
@@ -295,6 +302,8 @@ def _run(args, summary):
         code = 0
         try:
             if args.dry_run:
+                if cfg.boltz2.enabled:
+                    summary["warnings"].append("Dry run skips MSA and Boltz-2. Check with doctor.")
                 if cfg.generation.provider == "rdkit_local":
                     count = _preview(out, cfg, seed, core, runtime, box)
                     summary["artifacts"]["preview.csv"] = "preview.csv"

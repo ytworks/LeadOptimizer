@@ -91,6 +91,9 @@ def workload(stage: str, cwd: Path, devices: list[str]):
                 return None
             unit = "explicit_ligands" if jobs[0]["mapping"] is not None else "auto_ligands"
             count = sum(len(job["paths"]) for job in jobs)
+        elif stage == "boltz2":
+            unit = "ligands"
+            count = len(json.loads((cwd / "request.json").read_bytes())["jobs"])
         elif stage == "generation_flowr":
             jobs = json.loads((cwd / "request.json").read_bytes())["jobs"]
             (mode,) = {job["mode"] for job in jobs}
